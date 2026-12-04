@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "product": "AirBridge · 隔空快传",
+  "discovery": {
+    "mdns_service": "_http._tcp.local.",
+    "default_port": 54880,
+    "mdns_hostname_pattern": "<computername>-airbridge.local"
+  },
+  "authentication": {
+    "headers": [
+      "X-Device-Token: ab_<hex>",
+      "Authorization: Bearer ab_<hex>",
+      "Authorization: Basic base64(airbridge:ab_<hex>)"
+    ],
+    "cookie": "airbridge_session=abs_<hex>",
+    "pairing": {
+      "issue": "POST /api/devices/{device_id}/pairing-code",
+      "exchange": "POST /api/devices/exchange",
+      "qr_svg": "GET /api/devices/{device_id}/qr",
+      "code_digits": 6,
+      "ttl_seconds": 600,
+      "single_use": true
+    }
+  },
+  "channels": {
+    "quick_send": {
+      "method": "POST",
+      "path": "/api/quick-send",
+      "modes": [
+        {
+          "content_type": "raw file stream (image/*, video/*, application/pdf, application/octet-stream)",
+          "optional_headers": ["X-File-Name", "X-Transfer-Id", "X-Expected-Sha256"],
+          "shortcut_actions_required": 2
+        },
+        {
+          "content_type": "multipart/form-data",
+          "fields": ["file/files", "preview (optional SDR PNG/JPEG for HEIC)", "transfer_id", "expected_sha256", "expected_size", "text", "title"]
+        },
+        {
+          "content_type": "text/plain or application/json",
+          "description": "Clipboard text or URL instant sync"
+        }
+      ],
+      "idempotency": {
+        "created": 201,
+        "replayed": 200,
+        "conflict": 409
+      }
+    },
+    "quick_pull": {
+      "method": "GET",
+      "path": "/api/quick-pull",
+      "query": {
+        "ack": "1 (default, marks outbound item received)",
+        "latest": "1 (optional fallback to latest outbound item)"
+      },
+      "empty_status": 204,
+      "response_headers": ["X-AirBridge-Id", "X-AirBridge-Kind", "X-AirBridge-Name", "Content-Disposition"]
+    },
+    "webdav": {
+      "mount_path": "/dav",
+      "virtual_folders": {
+        "/dav/来自电脑/": "Read/stream outbound items directly inside iOS Files.app",
+        "/dav/发往电脑/": "Save/PUT files from iOS Files.app or Share Sheet directly to Windows Inbox"
+      }
+    },
+    "mobile_pwa": {
+      "path": "/drop",
+      "realtime": "GET /api/events (SSE)",
+      "media_streaming": "GET /api/transfers/{id}/raw (HTTP 206 Partial Content Range)"
+    }
+  }
+}

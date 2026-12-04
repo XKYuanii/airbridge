@@ -1,0 +1,21 @@
+{
+  "name": "隔空快传 · AirBridge",
+  "short_name": "隔空快传",
+  "description": "iPhone 与 Windows 静默双向文件互传",
+  "start_url": "/drop",
+  "display": "standalone",
+  "background_color": "#F5F5F7",
+  "theme_color": "#007AFF",
+  "icons": [
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-256.png",
+      "sizes": "256x256",
+      "type": "image/png"
+    }
+  ]
+}

@@ -1,0 +1,64 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "隔空快传",
+  "mainBinaryName": "AirBridge",
+  "version": "1.1.0",
+  "identifier": "app.airbridge.desktop",
+  "build": {
+    "devUrl": "http://127.0.0.1:5175",
+    "beforeDevCommand": { "script": "npm run dev", "cwd": "../frontend" },
+    "beforeBuildCommand": { "script": "npm run build", "cwd": "../frontend" },
+    "frontendDist": "../frontend/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "隔空快传",
+        "center": true,
+        "decorations": false,
+        "transparent": true,
+        "shadow": true,
+        "resizable": true,
+        "width": 960,
+        "height": 620,
+        "minWidth": 760,
+        "minHeight": 480,
+        "visible": false,
+        "dragDropEnabled": true
+      },
+      {
+        "label": "capsule",
+        "title": "隔空快传通知",
+        "url": "index.html?window=capsule",
+        "decorations": false,
+        "transparent": false,
+        "shadow": true,
+        "focus": false,
+        "resizable": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "width": 336,
+        "height": 72,
+        "visible": false,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: http://127.0.0.1:*; media-src 'self' blob: http://127.0.0.1:*; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:*; frame-src 'self' blob: http://127.0.0.1:*; object-src 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/256x256.png", "icons/128x128.png", "icons/32x32.png", "icons/icon.ico"],
+    "windows": {
+      "nsis": {
+        "languages": ["SimpChinese"],
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "compression": "zlib"
+      }
+    }
+  }
+}

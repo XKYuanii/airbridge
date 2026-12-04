@@ -1,0 +1,32 @@
+{
+  "identifier": "desktop-default",
+  "description": "AirBridge main and capsule window capabilities",
+  "windows": ["main", "capsule"],
+  "platforms": ["windows"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-emit",
+    "core:event:allow-unlisten",
+    "core:window:allow-is-visible",
+    "allow-get-runtime-info",
+    "allow-minimize-window",
+    "allow-toggle-maximize",
+    "allow-is-maximized",
+    "allow-hide-to-tray",
+    "allow-show-main-window",
+    "allow-present-capsule",
+    "allow-dismiss-capsule",
+    "allow-quit-app",
+    "allow-start-window-drag",
+    "allow-start-native-file-drag",
+    "allow-copy-transfer-to-clipboard",
+    "allow-reveal-transfer-in-explorer",
+    "allow-open-transfer-default",
+    "allow-open-save-dir",
+    "allow-pick-save-dir",
+    "allow-pick-outbox-files",
+    "allow-import-dropped-paths",
+    "allow-get-autostart",
+    "allow-set-autostart"
+  ]
+}

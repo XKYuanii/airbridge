@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-reveal-transfer-in-explorer"
+description = "Enables the reveal_transfer_in_explorer command without any pre-configured scope."
+commands.allow = ["reveal_transfer_in_explorer"]
+
+[[permission]]
+identifier = "deny-reveal-transfer-in-explorer"
+description = "Denies the reveal_transfer_in_explorer command without any pre-configured scope."
+commands.deny = ["reveal_transfer_in_explorer"]

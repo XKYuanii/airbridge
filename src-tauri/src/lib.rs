@@ -1,0 +1,780 @@
+pub mod bark;
+pub mod db;
+pub mod mdns;
+pub mod models;
+pub mod qr;
+pub mod reqlog;
+pub mod server;
+pub mod transfer;
+pub mod webdav;
+pub mod win_shell;
+
+use db::{sha256_hex, Database};
+use models::{CapsulePayload, RuntimeInfo, TransferItem};
+use server::{AppState, AssetLookup, ServerController};
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use tauri::menu::MenuBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, DragDropEvent, Emitter, Manager, State, WebviewWindow, WindowEvent};
+use tokio::sync::broadcast;
+use transfer::TransferEngine;
+use uuid::Uuid;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, OpenProcess, SetEvent, WaitForSingleObject, INFINITE,
+    PROCESS_SYNCHRONIZE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
+use winreg::RegKey;
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_ENTRY: &str = "AirBridgeDesktop";
+
+struct DesktopState {
+    info: RuntimeInfo,
+    app_state: AppState,
+    capsule_seq: Arc<AtomicU64>,
+    _instance_mutex: SendHandle,
+}
+
+struct SendHandle(HANDLE);
+unsafe impl Send for SendHandle {}
+unsafe impl Sync for SendHandle {}
+impl Drop for SendHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn tokio_rt() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to initialize Tokio runtime")
+    })
+}
+
+fn resolve_paths() -> (PathBuf, PathBuf, Option<PathBuf>) {
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let data_dir = if let Some(custom) = env::var_os("AIRBRIDGE_DATA").filter(|s| !s.is_empty()) {
+        PathBuf::from(custom)
+    } else {
+        let local_app = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| exe_dir.clone());
+        local_app.join("AirBridge").join("data")
+    };
+
+    let save_dir = env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .map(|u| u.join("Downloads").join("隔空快传"))
+        .unwrap_or_else(|| data_dir.join("Received"));
+
+    let mut dist_candidates = vec![
+        exe_dir.join("../frontend/dist"),
+        exe_dir.join("../../frontend/dist"),
+        exe_dir.join("../../../frontend/dist"),
+        PathBuf::from("frontend/dist"),
+        PathBuf::from("../frontend/dist"),
+    ];
+    let frontend_dist = dist_candidates
+        .drain(..)
+        .find(|p| p.join("index.html").is_file());
+
+    (data_dir, save_dir, frontend_dist)
+}
+
+fn current_exe_canonical_key() -> String {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok().or(Some(p)))
+        .map(|p| p.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn acquire_single_instance(
+    workspace_hash: &str,
+    data_dir: &Path,
+) -> Option<(SendHandle, SendHandle, SendHandle)> {
+    let _ = std::fs::create_dir_all(data_dir);
+    let marker_path = data_dir.join("running.exe_path");
+    let pid_marker_path = data_dir.join("running.instance");
+    let my_exe = current_exe_canonical_key();
+    let my_pid = std::process::id();
+
+    let wake_name = win_shell::to_wide(&format!(r"Local\AirBridge.Wake.{workspace_hash}"));
+    let quit_name = win_shell::to_wide(&format!(r"Local\AirBridge.Quit.{workspace_hash}"));
+    let mutex_name = win_shell::to_wide(&format!(r"Local\AirBridge.Mutex.{workspace_hash}"));
+    unsafe {
+        let wake = CreateEventW(None, false, false, PCWSTR(wake_name.as_ptr())).ok()?;
+        let quit = CreateEventW(None, false, false, PCWSTR(quit_name.as_ptr())).ok()?;
+        // `bInitialOwner = true`: the primary instance actually owns the mutex until process exit!
+        let mutex = CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let (old_pid, running_exe) = std::fs::read_to_string(&pid_marker_path)
+                .ok()
+                .and_then(|raw| {
+                    let mut lines = raw.lines();
+                    let pid = lines.next()?.trim().parse::<u32>().ok();
+                    let exe = lines.next().unwrap_or("").trim().to_string();
+                    Some((pid, exe))
+                })
+                .unwrap_or_else(|| {
+                    let legacy_exe = std::fs::read_to_string(&marker_path)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    (None, legacy_exe)
+                });
+
+            if !my_exe.is_empty() && !running_exe.is_empty() && running_exe != my_exe {
+                // User launched a different version binary (e.g. comparing v1..v5): ask old instance to exit & wait for full OS termination!
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = SetEvent(quit);
+                if let Some(pid) = old_pid.filter(|&p| p != 0 && p != my_pid) {
+                    if let Ok(proc_h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                        let proc_wait = WaitForSingleObject(proc_h, 4500);
+                        let _ = CloseHandle(proc_h);
+                        if proc_wait != WAIT_OBJECT_0 {
+                            let _ = CloseHandle(wake);
+                            let _ = CloseHandle(quit);
+                            let _ = CloseHandle(mutex);
+                            return None;
+                        }
+                    }
+                }
+                let wait = WaitForSingleObject(mutex, 4500);
+                if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+                    let _ = CloseHandle(wake);
+                    let _ = CloseHandle(quit);
+                    let _ = CloseHandle(mutex);
+                    return None;
+                }
+            } else {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = SetEvent(wake);
+                let _ = CloseHandle(wake);
+                let _ = CloseHandle(quit);
+                let _ = CloseHandle(mutex);
+                return None;
+            }
+        }
+        let _ = std::fs::write(&marker_path, &my_exe);
+        let _ = std::fs::write(&pid_marker_path, format!("{my_pid}\n{my_exe}\n"));
+        Some((SendHandle(mutex), SendHandle(wake), SendHandle(quit)))
+    }
+}
+
+fn focus_main_window(app: &AppHandle, open_transfer_id: Option<String>) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        let _ = w.emit("window-visibility", true);
+        if let Some(tid) = open_transfer_id {
+            let _ = w.emit("focus-transfer", tid);
+        }
+    }
+}
+
+fn window_hwnd_isize(window: &WebviewWindow) -> isize {
+    window.hwnd().map(|h| h.0 as isize).unwrap_or(0)
+}
+
+#[tauri::command]
+fn get_runtime_info(state: State<DesktopState>) -> RuntimeInfo {
+    let (_, port) = state.app_state.controller.current_binding();
+    let save_dir = state
+        .app_state
+        .db
+        .get_settings()
+        .map(|s| s.save_dir)
+        .unwrap_or_else(|_| state.info.save_dir.clone());
+    RuntimeInfo {
+        backend_url: format!("http://127.0.0.1:{port}"),
+        save_dir,
+        ..state.info.clone()
+    }
+}
+
+#[tauri::command]
+fn minimize_window(window: WebviewWindow) -> tauri::Result<()> {
+    window.minimize()
+}
+
+#[tauri::command]
+fn toggle_maximize(window: WebviewWindow) -> tauri::Result<()> {
+    if window.is_maximized()? {
+        window.unmaximize()
+    } else {
+        window.maximize()
+    }
+}
+
+#[tauri::command]
+fn is_maximized(window: WebviewWindow) -> tauri::Result<bool> {
+    window.is_maximized()
+}
+
+#[tauri::command]
+fn hide_to_tray(window: WebviewWindow) -> tauri::Result<()> {
+    window.hide()?;
+    window.emit("window-visibility", false)
+}
+
+#[tauri::command]
+fn show_main_window(
+    transfer_id: Option<String>,
+    notice_id: Option<u64>,
+    app: AppHandle,
+    state: State<DesktopState>,
+) {
+    hide_capsule_for_seq(&app, state.capsule_seq.clone(), notice_id);
+    focus_main_window(&app, transfer_id);
+}
+
+fn hide_capsule_for_seq(app: &AppHandle, seq: Arc<AtomicU64>, notice_id: Option<u64>) {
+    if let Some(id) = notice_id {
+        if seq.load(Ordering::SeqCst) != id {
+            return;
+        }
+    }
+    if let Some(cap) = app.get_webview_window("capsule") {
+        let _ = app.run_on_main_thread(move || {
+            if let Some(id) = notice_id {
+                if seq.load(Ordering::SeqCst) != id {
+                    return;
+                }
+            }
+            let _ = cap.hide();
+            if let Ok(hwnd) = cap.hwnd() {
+                win_shell::hide_capsule_window(hwnd.0 as isize);
+            }
+        });
+    }
+}
+
+#[tauri::command]
+fn present_capsule(notice_id: Option<u64>, app: AppHandle, state: State<DesktopState>) {
+    if let Some(id) = notice_id {
+        if state.capsule_seq.load(Ordering::SeqCst) != id {
+            return;
+        }
+    }
+    let seq = state.capsule_seq.clone();
+    let pos = state
+        .app_state
+        .db
+        .get_settings()
+        .map(|s| s.capsule_position)
+        .unwrap_or_else(|_| "bottom-right".into());
+    if let Some(cap) = app.get_webview_window("capsule") {
+        let _ = app.run_on_main_thread(move || {
+            if let Some(id) = notice_id {
+                if seq.load(Ordering::SeqCst) != id {
+                    return;
+                }
+            }
+            if let Ok(hwnd) = cap.hwnd() {
+                win_shell::show_capsule_no_activate(hwnd.0 as isize, &pos);
+            }
+        });
+    }
+}
+
+#[tauri::command]
+fn dismiss_capsule(notice_id: Option<u64>, app: AppHandle, state: State<DesktopState>) {
+    hide_capsule_for_seq(&app, state.capsule_seq.clone(), notice_id);
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+fn start_window_drag(window: WebviewWindow) -> tauri::Result<()> {
+    window.start_dragging()
+}
+
+#[tauri::command]
+fn start_native_file_drag(
+    transfer_id: String,
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<DesktopState>,
+) -> Result<(), String> {
+    let item = state
+        .app_state
+        .db
+        .get_transfer(&transfer_id)?
+        .ok_or_else(|| "文件记录不存在".to_string())?;
+    let drag_file = win_shell::ensure_clean_named_file(&item, &state.app_state.engine.staging_dir())?;
+    let hwnd = window_hwnd_isize(&window);
+
+    app.run_on_main_thread(move || {
+        let _ = win_shell::perform_native_file_drag(hwnd, &drag_file);
+    })
+    .map_err(|e| format!("启动原生拖拽失败：{e}"))
+}
+
+#[tauri::command]
+async fn copy_transfer_to_clipboard(
+    transfer_id: String,
+    mode: Option<String>,
+    window: WebviewWindow,
+    state: State<'_, DesktopState>,
+) -> Result<String, String> {
+    let item = state
+        .app_state
+        .db
+        .get_transfer(&transfer_id)?
+        .ok_or_else(|| "文件记录不存在".to_string())?;
+    let preview_png = state.app_state.engine.preview_path_for(&item.sha256);
+    let staging = state.app_state.engine.staging_dir();
+    let hwnd = window_hwnd_isize(&window);
+    let mode_str = mode.unwrap_or_else(|| "auto".to_string());
+    tokio::task::spawn_blocking(move || {
+        win_shell::copy_transfer_to_system_clipboard(hwnd, &item, &preview_png, &staging, &mode_str)
+    })
+    .await
+    .map_err(|e| format!("复制任务异常：{e}"))?
+}
+
+#[tauri::command]
+fn reveal_transfer_in_explorer(transfer_id: String, state: State<DesktopState>) -> Result<(), String> {
+    let item = state
+        .app_state
+        .db
+        .get_transfer(&transfer_id)?
+        .ok_or_else(|| "文件记录不存在".to_string())?;
+    let target = item
+        .exported_path
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from(&item.stored_path));
+    win_shell::reveal_in_explorer(&target, true)
+}
+
+#[tauri::command]
+fn open_transfer_default(transfer_id: String, state: State<DesktopState>) -> Result<(), String> {
+    let item = state
+        .app_state
+        .db
+        .get_transfer(&transfer_id)?
+        .ok_or_else(|| "文件记录不存在".to_string())?;
+    let target = win_shell::ensure_clean_named_file(&item, &state.app_state.engine.staging_dir())?;
+    win_shell::open_with_default_app(&target)
+}
+
+#[tauri::command]
+fn open_save_dir(state: State<DesktopState>) -> Result<(), String> {
+    let settings = state.app_state.db.get_settings()?;
+    let dir = PathBuf::from(&settings.save_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败：{e}"))?;
+    win_shell::reveal_in_explorer(&dir, false)
+}
+
+#[tauri::command]
+async fn pick_save_dir(window: WebviewWindow, state: State<'_, DesktopState>) -> Result<Option<String>, String> {
+    let hwnd = window_hwnd_isize(&window);
+    let picked = tokio::task::spawn_blocking(move || win_shell::pick_folder_dialog(hwnd, "选择手机来件默认保存文件夹"))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    if let Some(folder) = picked {
+        let path_str = folder.to_string_lossy().into_owned();
+        let next_dir = path_str.clone();
+        server::update_settings_serialized(&state.app_state, move |prev| {
+            let mut next = prev.clone();
+            next.save_dir = next_dir;
+            Ok(next)
+        })
+        .await
+        .map_err(|(_, body)| body.0.get("error").and_then(|v| v.as_str()).unwrap_or("保存文件夹设置失败").to_string())?;
+        Ok(Some(path_str))
+    } else {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn pick_outbox_files(
+    window: WebviewWindow,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<TransferItem>, String> {
+    let hwnd = window_hwnd_isize(&window);
+    let paths = tokio::task::spawn_blocking(move || win_shell::pick_multiple_files_dialog(hwnd, "选择发往 iPhone 的文件"))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    import_local_files_to_outbox(&state.app_state, paths).await
+}
+
+#[tauri::command]
+async fn import_dropped_paths(
+    paths: Vec<String>,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<TransferItem>, String> {
+    let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    import_local_files_to_outbox(&state.app_state, path_bufs).await
+}
+
+async fn import_local_files_to_outbox(
+    app_state: &AppState,
+    paths: Vec<PathBuf>,
+) -> Result<Vec<TransferItem>, String> {
+    let mut created = Vec::new();
+    for p in paths {
+        if p.is_file() {
+            let item = app_state.engine.ingest_local_path(&p, "desktop").await?;
+            created.push(item);
+        }
+    }
+    if let (Some(first), Ok(settings)) = (created.first(), app_state.db.get_settings()) {
+        if !settings.bark_url.trim().is_empty() {
+            let (_, port) = app_state.controller.current_binding();
+            let lan_ips = mdns::detect_lan_ipv4s();
+            let ip = lan_ips.first().cloned().unwrap_or_else(|| app_state.mdns_host.clone());
+            bark::notify_bark_async(
+                settings.bark_url,
+                first.clone(),
+                format!("http://{ip}:{port}/drop"),
+            );
+        }
+    }
+    Ok(created)
+}
+
+fn autostart_cmd() -> Result<String, String> {
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    Ok(format!("\"{}\" --minimized", exe.display()))
+}
+
+#[tauri::command]
+fn get_autostart() -> Result<bool, String> {
+    let expected = autostart_cmd()?;
+    let res = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(RUN_KEY, KEY_READ)
+        .and_then(|k| k.get_value::<String, _>(RUN_ENTRY));
+    match res {
+        Ok(val) => Ok(val == expected),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("读取开机自启状态失败：{e}")),
+    }
+}
+
+#[tauri::command]
+fn set_autostart(enabled: bool) -> Result<(), String> {
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+        .map_err(|e| format!("写入注册表自启项失败：{e}"))?;
+    if enabled {
+        let cmd = autostart_cmd()?;
+        key.set_value(RUN_ENTRY, &cmd)
+            .map_err(|e| format!("启用开机自启失败：{e}"))?;
+    } else if let Err(e) = key.delete_value(RUN_ENTRY) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("关闭开机自启失败：{e}"));
+        }
+    }
+    Ok(())
+}
+
+pub fn run() {
+    let start_minimized = env::args().any(|a| a == "--minimized" || a == "--silent");
+    let (data_dir, default_save_dir, frontend_dist) = resolve_paths();
+    let workspace_id = sha256_hex(data_dir.to_string_lossy().as_bytes())[..16].to_string();
+
+    let Some((instance_mutex, wake_event, quit_event)) =
+        acquire_single_instance(&workspace_id, &data_dir)
+    else {
+        return;
+    };
+
+    let db = Arc::new(
+        Database::open(&data_dir, &default_save_dir).expect("无法初始化本地 AirBridge 数据库"),
+    );
+    let initial_settings = db.get_settings().expect("无法读取应用设置");
+    let _ = std::fs::create_dir_all(&initial_settings.save_dir);
+
+    let (events_tx, _) = broadcast::channel(256);
+    let instance_token = Uuid::new_v4().to_string();
+    let mdns_host = mdns::default_mdns_hostname();
+    let controller = Arc::new(ServerController::new());
+    let capsule_seq = Arc::new(AtomicU64::new(0));
+
+    tauri::Builder::default()
+        .setup(move |app| {
+            let handle = app.handle().clone();
+
+            // Build inbound hook (serialized HWND clipboard + accurate Capsule notification!)
+            let db_for_hook = db.clone();
+            let handle_for_hook = handle.clone();
+            let data_for_hook = data_dir.clone();
+            let seq_for_hook = capsule_seq.clone();
+            let inbound_hook = Arc::new(move |item: TransferItem| {
+                let Ok(settings) = db_for_hook.get_settings() else {
+                    return;
+                };
+                let _ = handle_for_hook.emit("inbound-arrived", item.clone());
+
+                let preview_png = data_for_hook
+                    .join("previews")
+                    .join(format!("{}.png", item.sha256));
+                let staging = data_for_hook.join("staging");
+                let h_inner = handle_for_hook.clone();
+                let seq_inner = seq_for_hook.clone();
+
+                std::thread::spawn(move || {
+                    let main_hwnd = h_inner
+                        .get_webview_window("main")
+                        .and_then(|w| w.hwnd().ok())
+                        .map(|h| h.0 as isize)
+                        .unwrap_or(0);
+                    let clipboard_copied = if settings.auto_clipboard {
+                        win_shell::copy_transfer_to_system_clipboard(
+                            main_hwnd,
+                            &item,
+                            &preview_png,
+                            &staging,
+                            "auto",
+                        )
+                        .is_ok()
+                    } else {
+                        false
+                    };
+
+                    if settings.capsule_banner {
+                        if let Some(cap) = h_inner.get_webview_window("capsule") {
+                            let notice_id = seq_inner.fetch_add(1, Ordering::SeqCst) + 1;
+                            let payload = CapsulePayload {
+                                notice_id,
+                                item,
+                                theme_mode: settings.theme_mode,
+                                palette: settings.palette,
+                                auto_clipboard: settings.auto_clipboard,
+                                clipboard_copied,
+                            };
+                            let _ = cap.emit("capsule-show", payload);
+                        }
+                    }
+                });
+            });
+
+            let engine = Arc::new(TransferEngine::new(
+                db.clone(),
+                events_tx.clone(),
+                Some(inbound_hook),
+            ));
+
+            // Wire Tauri embedded asset resolver so packaged .exe serves /drop PWA with zero external files!
+            let resolver_handle = handle.clone();
+            let asset_lookup: AssetLookup = Arc::new(move |key: &str| {
+                let clean = key.trim_start_matches('/');
+                resolver_handle
+                    .asset_resolver()
+                    .get(clean.to_string())
+                    .map(|asset| (asset.bytes, asset.mime_type))
+            });
+
+            let logger = Arc::new(reqlog::RequestLogger::new(&data_dir));
+            let app_state = AppState {
+                db: db.clone(),
+                engine,
+                events: events_tx,
+                instance_token: instance_token.clone(),
+                mdns_host: mdns_host.clone(),
+                frontend_dist,
+                asset_lookup: Some(asset_lookup),
+                controller: controller.clone(),
+                logger,
+            };
+
+            let state_for_srv = app_state.clone();
+            let actual_port = tokio_rt()
+                .block_on(async move {
+                    state_for_srv
+                        .controller
+                        .start_or_reload(
+                            state_for_srv.clone(),
+                            initial_settings.listen_lan,
+                            initial_settings.port,
+                        )
+                        .await
+                })
+                .expect("无法启动本地传输引擎");
+
+            let runtime_info = RuntimeInfo {
+                backend_url: format!("http://127.0.0.1:{actual_port}"),
+                instance_token,
+                app_version: env!("CARGO_PKG_VERSION"),
+                data_dir: data_dir.clone(),
+                save_dir: initial_settings.save_dir.clone(),
+                mdns_host,
+                is_tauri: true,
+            };
+
+            app.manage(DesktopState {
+                info: runtime_info,
+                app_state,
+                capsule_seq,
+                _instance_mutex: instance_mutex,
+            });
+
+            // Style windows (Windows 11 rounded corners + Mica + non-activating capsule)
+            if let Some(main_win) = app.get_webview_window("main") {
+                if let Ok(hwnd) = main_win.hwnd() {
+                    win_shell::apply_apple_like_window_style(hwnd.0 as isize, false);
+                }
+                if !start_minimized {
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
+                }
+            }
+            if let Some(cap_win) = app.get_webview_window("capsule") {
+                if let Ok(hwnd) = cap_win.hwnd() {
+                    win_shell::apply_apple_like_window_style(hwnd.0 as isize, true);
+                }
+            }
+
+            // Setup System Tray
+            let tray_menu = MenuBuilder::new(app)
+                .text("open", "打开隔空快传")
+                .text("folder", "打开来件保存目录")
+                .separator()
+                .text("quit", "退出隔空快传")
+                .build()?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .menu(&tray_menu)
+                .tooltip("隔空快传 · iPhone 静默互通就绪")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "open" => focus_main_window(app, None),
+                    "folder" => {
+                        if let Some(st) = app.try_state::<DesktopState>() {
+                            if let Ok(s) = st.app_state.db.get_settings() {
+                                let p = PathBuf::from(s.save_dir);
+                                let _ = std::fs::create_dir_all(&p);
+                                let _ = win_shell::reveal_in_explorer(&p, false);
+                            }
+                        }
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        focus_main_window(tray.app_handle(), None);
+                    }
+                });
+
+            if let Some(default_icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(default_icon);
+            }
+            tray_builder.build(app)?;
+
+            // Single-instance wake listener thread
+            let wake_handle = handle.clone();
+            std::thread::spawn(move || {
+                let wake = wake_event;
+                loop {
+                    let status = unsafe { WaitForSingleObject(wake.0, INFINITE) };
+                    if status != WAIT_OBJECT_0 {
+                        break;
+                    }
+                    let h = wake_handle.clone();
+                    let _ = wake_handle.run_on_main_thread(move || focus_main_window(&h, None));
+                }
+            });
+
+            // Cross-version handover quit listener thread
+            let quit_handle = handle.clone();
+            std::thread::spawn(move || {
+                let quit = quit_event;
+                let status = unsafe { WaitForSingleObject(quit.0, INFINITE) };
+                if status == WAIT_OBJECT_0 {
+                    quit_handle.exit(0);
+                }
+            });
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        let _ = window.emit("window-visibility", false);
+                    }
+                    WindowEvent::DragDrop(drop_ev) => match drop_ev {
+                        DragDropEvent::Enter { .. } | DragDropEvent::Over { .. } => {
+                            let _ = window.emit("native-drag-hover", true);
+                        }
+                        DragDropEvent::Leave => {
+                            let _ = window.emit("native-drag-hover", false);
+                        }
+                        DragDropEvent::Drop { paths, .. } => {
+                            let _ = window.emit("native-drag-hover", false);
+                            let strs: Vec<String> = paths
+                                .iter()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .collect();
+                            let _ = window.emit("native-files-dropped", strs);
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_runtime_info,
+            minimize_window,
+            toggle_maximize,
+            is_maximized,
+            hide_to_tray,
+            show_main_window,
+            present_capsule,
+            dismiss_capsule,
+            quit_app,
+            start_window_drag,
+            start_native_file_drag,
+            copy_transfer_to_clipboard,
+            reveal_transfer_in_explorer,
+            open_transfer_default,
+            open_save_dir,
+            pick_save_dir,
+            pick_outbox_files,
+            import_dropped_paths,
+            get_autostart,
+            set_autostart,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running AirBridge application");
+}

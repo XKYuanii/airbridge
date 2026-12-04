@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pick-outbox-files"
+description = "Enables the pick_outbox_files command without any pre-configured scope."
+commands.allow = ["pick_outbox_files"]
+
+[[permission]]
+identifier = "deny-pick-outbox-files"
+description = "Denies the pick_outbox_files command without any pre-configured scope."
+commands.deny = ["pick_outbox_files"]

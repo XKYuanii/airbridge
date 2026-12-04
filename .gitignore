@@ -1,0 +1,14 @@
+node_modules/
+frontend/dist/
+frontend/.dev/
+frontend/.publish-*/
+src-tauri/target/
+src-tauri/gen/
+.qa_screenshots/
+docs/
+versions/
+*.exe
+data/
+*.log
+.DS_Store
+Thumbs.db
