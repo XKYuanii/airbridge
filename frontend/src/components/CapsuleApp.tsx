@@ -10,6 +10,7 @@ import {
   startNativeFileDrag,
 } from '../desktop'
 import { Icon, kindIconName } from '../icons'
+import { getDict, normalizeLang, setActiveUiLang, type UiLang } from '../i18n'
 
 function applyThemeImmediate(mode?: string, palette?: TraditionalPalette) {
   const mq = window.matchMedia('(prefers-color-scheme: dark)')
@@ -27,6 +28,7 @@ function applyThemeImmediate(mode?: string, palette?: TraditionalPalette) {
 export function CapsuleApp() {
   const [payload, setPayload] = useState<CapsulePayload | null>(null)
   const [baseUrl, setBaseUrl] = useState('')
+  const [lang, setLang] = useState<UiLang>(() => normalizeLang(null))
   const [hovered, setHovered] = useState(false)
   const dragStart = useRef<{ x: number; y: number } | null>(null)
 
@@ -43,9 +45,23 @@ export function CapsuleApp() {
     document.body.className = 'capsule-mode'
     applyThemeImmediate()
 
-    void getRuntimeInfo().then(info => setBaseUrl(info.backend_url))
+    void getRuntimeInfo().then(info => {
+      setBaseUrl(info.backend_url)
+      if (info.language) {
+        const l = normalizeLang(info.language)
+        setActiveUiLang(l)
+        setLang(l)
+      }
+    })
     void apiFetch<AppSettings>('/api/settings')
-      .then(cfg => applyThemeImmediate(cfg.theme_mode, cfg.palette))
+      .then(cfg => {
+        applyThemeImmediate(cfg.theme_mode, cfg.palette)
+        if (cfg.language) {
+          const l = normalizeLang(cfg.language)
+          setActiveUiLang(l)
+          setLang(l)
+        }
+      })
       .catch(() => {})
 
     const params = new URLSearchParams(window.location.search)
@@ -69,6 +85,11 @@ export function CapsuleApp() {
     void onTauriEvent<CapsulePayload>('capsule-show', incoming => {
       setHovered(false)
       applyThemeImmediate(incoming.theme_mode, incoming.palette)
+      if (incoming.language) {
+        const l = normalizeLang(incoming.language)
+        setActiveUiLang(l)
+        setLang(l)
+      }
       setPayload(incoming)
     }).then(fn => {
       if (disposed) fn()
@@ -101,20 +122,22 @@ export function CapsuleApp() {
     return <div className="capsule-blank" />
   }
 
+  const resolvedLang = payload.language ? normalizeLang(payload.language) : lang
+  const t = getDict(resolvedLang)
   const copied = payload.clipboard_copied === true
   const statusLabel = copied
-    ? `${payload.device_name || 'iPhone'} · 已置入剪贴板`
+    ? `${payload.device_name || 'iPhone'} · ${t.capClipboardDone}`
     : payload.auto_clipboard === false
-      ? `${payload.device_name || 'iPhone'} · 新来件`
-      : `${payload.device_name || 'iPhone'} · 已收到`
+      ? `${payload.device_name || 'iPhone'} · ${t.capNewInbound}`
+      : `${payload.device_name || 'iPhone'} · ${t.capReceived}`
 
   const subHint = copied
     ? payload.kind === 'text'
-      ? '可直接 Ctrl+V 粘贴'
-      : '可粘贴或拖出'
+      ? t.capPasteTextHint
+      : t.capPasteOrDragHint
     : payload.kind === 'text'
-      ? '点击查看全文'
-      : '按住图标可拖出'
+      ? t.capClickReadHint
+      : t.capHoldDragHint
 
   return (
     <div
@@ -124,7 +147,7 @@ export function CapsuleApp() {
     >
       <div
         className="capsule-thumb"
-        title={payload.kind === 'text' ? payload.name : '按住可直接拖入微信或桌面'}
+        title={payload.kind === 'text' ? payload.name : t.capDragTip}
         onPointerDown={e => {
           if (e.button === 0 && payload.kind !== 'text' && isTauriDesktop()) {
             dragStart.current = { x: e.clientX, y: e.clientY }
@@ -174,12 +197,12 @@ export function CapsuleApp() {
             }
           }}
         >
-          查看
+          {t.capViewBtn}
         </button>
         <button
           type="button"
           className="icon-btn capsule-close-btn"
-          aria-label="关闭通知"
+          aria-label={t.capCloseAria}
           onClick={() => void closeNow(payload.notice_id)}
         >
           <Icon name="close" size={14} />

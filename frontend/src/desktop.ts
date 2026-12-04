@@ -7,6 +7,7 @@ export interface RuntimeInfo {
   app_version: string
   data_dir: string
   save_dir: string
+  language?: string
   mdns_host: string
   is_tauri: boolean
 }
@@ -76,6 +77,8 @@ export const importDroppedPaths = <T = unknown>(paths: string[]) =>
   invoke<T[]>('import_dropped_paths', { paths })
 export const getAutostart = () => invoke<boolean>('get_autostart')
 export const setAutostart = (enabled: boolean) => invoke<void>('set_autostart', { enabled })
+export const syncNativeLanguage = (lang: 'zh' | 'en') =>
+  invoke<void>('sync_native_language', { lang })
 
 export function onTauriEvent<T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> {
   if (!isTauriDesktop()) return Promise.resolve(() => {})

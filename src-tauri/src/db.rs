@@ -210,7 +210,17 @@ impl Database {
             .map_err(|e| e.to_string())?;
 
         if let Some(json_str) = raw {
-            if let Ok(parsed) = serde_json::from_str::<AppSettings>(&json_str) {
+            if let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&json_str) {
+                // Legacy DB upgrade: preserve ALL user settings, detect OS UI language once, and persist!
+                if !matches!(parsed.language.as_str(), "zh" | "en") {
+                    parsed.language = crate::win_shell::detect_system_ui_language().into();
+                    let serialized = serde_json::to_string(&parsed).map_err(|e| e.to_string())?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO settings (key, value) VALUES ('app_settings', ?1)",
+                        params![serialized],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
                 drop(conn);
                 if let Ok(mut w) = self.settings_cache.write() {
                     *w = Some(parsed.clone());
@@ -229,6 +239,7 @@ impl Database {
             save_dir: self.default_save_dir.clone(),
             theme_mode: "system".into(),
             palette: "apple-blue".into(),
+            language: crate::win_shell::detect_system_ui_language().into(),
             bark_url: String::new(),
             tailscale_domain: String::new(),
             webdav_enabled: true,

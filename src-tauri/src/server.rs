@@ -653,6 +653,9 @@ where
     ) {
         next.palette = "apple-blue".into();
     }
+    if !matches!(next.language.as_str(), "zh" | "en") {
+        next.language = crate::win_shell::detect_system_ui_language().into();
+    }
 
     let need_rebind = prev.listen_lan != next.listen_lan || prev.port != next.port;
     if need_rebind {

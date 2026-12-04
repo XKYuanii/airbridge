@@ -17,9 +17,12 @@ import {
   type TransferItem,
 } from '../api'
 import { Icon, kindIconName } from '../icons'
+import { getInitialMobileLang, setMobileUiLang, type UiLang } from '../i18n'
 import { SlidingSegmented, useAnimatedPresence } from '../motion'
 
 export function MobileDropApp() {
+  const [lang, setLang] = useState<UiLang>(() => getInitialMobileLang())
+  const isEn = lang === 'en'
   const [paired, setPaired] = useState<boolean | null>(null)
   const [deviceName, setDeviceName] = useState('iPhone')
   const [codeDigits, setCodeDigits] = useState('')
@@ -201,7 +204,7 @@ export function MobileDropApp() {
       setDeviceName(res.device.name)
       setPaired(true)
       await loadData()
-      notify('已配对')
+      notify(isEn ? 'Paired' : '已配对')
     } catch (err) {
       notify(formatError(err))
     } finally {
@@ -220,7 +223,7 @@ export function MobileDropApp() {
       if (session.device?.name) setDeviceName(session.device.name)
       setPaired(true)
       await loadData()
-      notify('已连接')
+      notify(isEn ? 'Connected' : '已连接')
     } catch (err) {
       setMobileToken('')
       notify(formatError(err))
@@ -240,7 +243,7 @@ export function MobileDropApp() {
         setProgress(Math.round((loaded / Math.max(1, total)) * 100))
       })
       setRecentSent(prev => [...items, ...prev].slice(0, 20))
-      notify(`已传回电脑 ${items.length} 项`)
+      notify(isEn ? `Sent ${items.length} item(s) to PC` : `已传回电脑 ${items.length} 项`)
     } catch (err) {
       notify(formatError(err))
     } finally {
@@ -264,7 +267,7 @@ export function MobileDropApp() {
         setTextDraft('')
       }
       setRecentSent(prev => [created, ...prev.filter(x => x.id !== created.id)].slice(0, 20))
-      notify('已发送到电脑')
+      notify(isEn ? 'Sent to PC' : '已发送到电脑')
     } catch (err) {
       notify(formatError(err))
     } finally {
@@ -277,10 +280,10 @@ export function MobileDropApp() {
     if (item.text_content !== null) {
       const ok = await copyTextCrossContext(item.text_content)
       if (!ok) {
-        notify('请长按上方文字手动复制')
+        notify(isEn ? 'Long-press the text above to copy manually' : '请长按上方文字手动复制')
         return
       }
-      notify('已复制到剪贴板')
+      notify(isEn ? 'Copied to clipboard' : '已复制到剪贴板')
       void apiFetch(`/api/transfers/${encodeURIComponent(item.id)}/ack`, { method: 'POST' }).catch(() => {})
       return
     }
@@ -292,10 +295,10 @@ export function MobileDropApp() {
       setOutboundItems(prev => prev.map(x => (x.id === item.id ? { ...x, text_content: full } : x)))
       const ok = await copyTextCrossContext(full)
       if (!ok) {
-        notify('完整正文已加载，请再点一次「复制」')
+        notify(isEn ? 'Full text loaded — tap Copy once more' : '完整正文已加载，请再点一次「复制」')
         return
       }
-      notify('已复制完整文本')
+      notify(isEn ? 'Copied full text' : '已复制完整文本')
       void apiFetch(`/api/transfers/${encodeURIComponent(item.id)}/ack`, { method: 'POST' }).catch(() => {})
     } catch (err) {
       notify(formatError(err))
@@ -304,10 +307,18 @@ export function MobileDropApp() {
     }
   }
 
+  function toggleMobileLang() {
+    const next: UiLang = lang === 'en' ? 'zh' : 'en'
+    setMobileUiLang(next)
+    setLang(next)
+  }
+
   if (paired === null) {
     return (
       <div className="mobile-container" style={{ paddingTop: 80, textAlign: 'center' }}>
-        <p style={{ color: 'var(--ink-secondary)' }}>正在连接隔空快传…</p>
+        <p style={{ color: 'var(--ink-secondary)' }}>
+          {isEn ? 'Connecting to AirBridge…' : '正在连接隔空快传…'}
+        </p>
       </div>
     )
   }
@@ -321,18 +332,30 @@ export function MobileDropApp() {
               <Icon name="airdrop" size={17} />
             </div>
             <div>
-              <strong style={{ fontSize: 17 }}>隔空快传</strong>
+              <strong style={{ fontSize: 17 }}>{isEn ? 'AirBridge' : '隔空快传'}</strong>
               <small style={{ display: 'block', fontSize: 12, color: 'var(--ink-secondary)' }}>
-                设备安全配对
+                {isEn ? 'Secure Device Pairing' : '设备安全配对'}
               </small>
             </div>
           </div>
+          <button
+            type="button"
+            className="subtle-action-btn"
+            style={{ height: 32, padding: '0 10px' }}
+            onClick={toggleMobileLang}
+          >
+            {isEn ? '中文' : 'EN'}
+          </button>
         </header>
 
         <section className="mobile-card">
-          <h2 style={{ margin: '0 0 6px', fontSize: 16 }}>输入电脑端 6 位配对码</h2>
+          <h2 style={{ margin: '0 0 6px', fontSize: 16 }}>
+            {isEn ? 'Enter 6-Digit Pairing Code' : '输入电脑端 6 位配对码'}
+          </h2>
           <p style={{ margin: '0 0 16px', fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
-            在电脑端「隔空快传 → 设置」点击扫码配对或生成配对码，验证后持久保持连接。
+            {isEn
+              ? 'Open AirBridge → Settings on your PC and click Scan QR to generate a code.'
+              : '在电脑端「隔空快传 → 设置」点击扫码配对或生成配对码，验证后持久保持连接。'}
           </p>
           <form onSubmit={handleRedeem} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <input
@@ -360,16 +383,18 @@ export function MobileDropApp() {
               disabled={authBusy || codeDigits.length !== 6}
               style={{ height: 46, borderRadius: 12, fontSize: 15 }}
             >
-              {authBusy ? '正在验证…' : '连接电脑'}
+              {authBusy ? (isEn ? 'Verifying…' : '正在验证…') : isEn ? 'Connect to PC' : '连接电脑'}
             </button>
           </form>
 
           <details style={{ marginTop: 16, fontSize: 12.5, color: 'var(--ink-secondary)' }}>
-            <summary style={{ cursor: 'pointer', padding: '4px 0' }}>使用已有设备凭据连接</summary>
+            <summary style={{ cursor: 'pointer', padding: '4px 0' }}>
+              {isEn ? 'Connect with an existing device token' : '使用已有设备凭据连接'}
+            </summary>
             <form onSubmit={handleTokenSave} style={{ display: 'flex', gap: 8, marginTop: 10 }}>
               <input
                 type="password"
-                placeholder="粘贴 ab_ 开头凭据"
+                placeholder={isEn ? 'Paste ab_ token' : '粘贴 ab_ 开头凭据'}
                 value={tokenInput}
                 onChange={e => setTokenInput(e.target.value)}
                 style={{
@@ -383,7 +408,7 @@ export function MobileDropApp() {
                 }}
               />
               <button className="btn btn-secondary" type="submit" style={{ height: 44, padding: '0 16px' }}>
-                验证
+                {isEn ? 'Verify' : '验证'}
               </button>
             </form>
           </details>
@@ -407,37 +432,52 @@ export function MobileDropApp() {
               <Icon name="airdrop" size={18} />
             </div>
             <div>
-              <strong style={{ fontSize: 17 }}>隔空快传</strong>
+              <strong style={{ fontSize: 17 }}>{isEn ? 'AirBridge' : '隔空快传'}</strong>
               <small style={{ display: 'block', fontSize: 12.5, color: 'var(--success)' }}>
-                ● 已连接 · {deviceName}
+                ● {isEn ? 'Connected' : '已连接'} · {deviceName}
               </small>
             </div>
           </div>
 
-          <button
-            type="button"
-            className="subtle-action-btn"
-            style={{ height: 34, padding: '0 10px' }}
-            onClick={() => {
-              void logoutMobileSession().finally(() => {
-                setShortcutUrls(null)
-                setPaired(false)
-              })
-            }}
-          >
-            断开
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <button
+              type="button"
+              className="subtle-action-btn"
+              style={{ height: 34, padding: '0 8px' }}
+              onClick={toggleMobileLang}
+            >
+              {isEn ? '中文' : 'EN'}
+            </button>
+            <button
+              type="button"
+              className="subtle-action-btn"
+              style={{ height: 34, padding: '0 10px' }}
+              onClick={() => {
+                void logoutMobileSession().finally(() => {
+                  setShortcutUrls(null)
+                  setPaired(false)
+                })
+              }}
+            >
+              {isEn ? 'Disconnect' : '断开'}
+            </button>
+          </div>
         </div>
 
         <SlidingSegmented
-          ariaLabel="收发与指令切换"
+          ariaLabel={isEn ? 'Switch mode' : '收发与指令切换'}
           value={tab}
           onChange={setTab}
           buttonStyle={{ height: 38, padding: '0 12px', fontSize: 14 }}
           options={[
-            { value: 'send', label: '发往电脑' },
-            { value: 'receive', label: `来自电脑${unackedCount > 0 ? ` (${unackedCount})` : ''}` },
-            { value: 'shortcut', label: '快捷指令' },
+            { value: 'send', label: isEn ? 'Send to PC' : '发往电脑' },
+            {
+              value: 'receive',
+              label: isEn
+                ? `From PC${unackedCount > 0 ? ` (${unackedCount})` : ''}`
+                : `来自电脑${unackedCount > 0 ? ` (${unackedCount})` : ''}`,
+            },
+            { value: 'shortcut', label: isEn ? 'Shortcuts' : '快捷指令' },
           ]}
         />
       </header>
@@ -461,10 +501,16 @@ export function MobileDropApp() {
               >
                 <Icon name="inbox" size={28} />
                 <strong style={{ fontSize: 15 }}>
-                  {uploading ? `正在上传 ${progress}%…` : '选择照片、视频或文件'}
+                  {uploading
+                    ? isEn
+                      ? `Uploading ${progress}%…`
+                      : `正在上传 ${progress}%…`
+                    : isEn
+                      ? 'Choose Photos, Videos, or Files'
+                      : '选择照片、视频或文件'}
                 </strong>
                 <small style={{ color: 'var(--ink-secondary)', fontSize: 12.5 }}>
-                  原画质直传
+                  {isEn ? 'Original quality LAN transfer' : '原画质直传'}
                 </small>
               </button>
 
@@ -475,7 +521,7 @@ export function MobileDropApp() {
                     textRevRef.current += 1
                     setTextDraft(e.target.value)
                   }}
-                  placeholder="发送文字或链接到电脑…"
+                  placeholder={isEn ? 'Send text or link to PC…' : '发送文字或链接到电脑…'}
                   style={{
                     flex: 1,
                     height: 44,
@@ -492,7 +538,7 @@ export function MobileDropApp() {
                   disabled={!textDraft.trim() || sendingText}
                   style={{ height: 44, padding: '0 18px', borderRadius: 10, fontSize: 15 }}
                 >
-                  发送
+                  {isEn ? 'Send' : '发送'}
                 </button>
               </form>
             </section>
@@ -500,7 +546,7 @@ export function MobileDropApp() {
             {recentSent.length > 0 && (
               <section className="mobile-card">
                 <h3 style={{ margin: '0 0 6px', fontSize: 13, color: 'var(--ink-secondary)' }}>
-                  最近已传到电脑
+                  {isEn ? 'Recently Sent to PC' : '最近已传到电脑'}
                 </h3>
                 {recentSent.slice(0, 8).map(item => (
                   <div className="mobile-item-row" key={item.id}>
@@ -517,7 +563,7 @@ export function MobileDropApp() {
                         {item.name}
                       </div>
                       <small style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
-                        {formatBytes(item.size_bytes)} · {formatRelativeTime(item.created_at)}
+                        {formatBytes(item.size_bytes)} · {formatRelativeTime(item.created_at, lang)}
                       </small>
                     </div>
                   </div>
@@ -529,10 +575,14 @@ export function MobileDropApp() {
 
         {tab === 'receive' && (
           <section className="mobile-card">
-            <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>电脑发来的文件与文本</h3>
+            <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>
+              {isEn ? 'Files & Text from PC' : '电脑发来的文件与文本'}
+            </h3>
             {outboundItems.length === 0 ? (
               <p style={{ color: 'var(--ink-secondary)', textAlign: 'center', padding: '24px 0', fontSize: 13.5 }}>
-                电脑上发送文件或文字后，这里会实时显示。
+                {isEn
+                  ? 'Files and text sent from your PC appear here in real time.'
+                  : '电脑上发送文件或文字后，这里会实时显示。'}
               </p>
             ) : (
               outboundItems.map(item => {
@@ -559,7 +609,7 @@ export function MobileDropApp() {
                         </div>
                       )}
                       <small style={{ display: 'block', marginTop: 4, fontSize: 12, color: 'var(--ink-secondary)' }}>
-                        {formatBytes(item.size_bytes)} · {formatRelativeTime(item.created_at)}
+                        {formatBytes(item.size_bytes)} · {formatRelativeTime(item.created_at, lang)}
                       </small>
                     </div>
 
@@ -572,7 +622,7 @@ export function MobileDropApp() {
                         onClick={() => void handleCopyOutboundText(item)}
                       >
                         <Icon name="copy" size={14} />
-                        {copyingId === item.id ? '加载中' : '复制'}
+                        {copyingId === item.id ? (isEn ? 'Loading' : '加载中') : isEn ? 'Copy' : '复制'}
                       </button>
                     ) : (
                       <a
@@ -582,7 +632,7 @@ export function MobileDropApp() {
                         style={{ height: 40, padding: '0 14px', borderRadius: 9, textDecoration: 'none', flexShrink: 0 }}
                       >
                         <Icon name="download" size={14} />
-                        保存
+                        {isEn ? 'Save' : '保存'}
                       </a>
                     )}
                   </div>
@@ -595,10 +645,18 @@ export function MobileDropApp() {
         {tab === 'shortcut' && (
           <section className="mobile-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div>
-              <h3 style={{ margin: '0 0 6px', fontSize: 15 }}>免请求头快捷指令链接</h3>
-              <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.55 }}>
-                凭据已内嵌在下方路径中，粘贴到「获取 URL 内容」后<strong>无需填写任何请求头</strong>。首次使用请确认 iPhone「设置 → App → 快捷指令 → 本地网络」已开启。
-              </p>
+              <h3 style={{ margin: '0 0 6px', fontSize: 15 }}>
+                {isEn ? 'Zero-Header iOS Shortcut URLs' : '免请求头快捷指令链接'}
+              </h3>
+              {isEn ? (
+                <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.55 }}>
+                  Your token is embedded in the URL path—paste into <em>Get Contents of URL</em> with <strong>Headers left empty</strong>. Ensure iPhone Settings → Apps → Shortcuts → Local Network is enabled.
+                </p>
+              ) : (
+                <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.55 }}>
+                  凭据已内嵌在下方路径中，粘贴到「获取 URL 内容」后<strong>无需填写任何请求头</strong>。首次使用请确认 iPhone「设置 → App → 快捷指令 → 本地网络」已开启。
+                </p>
+              )}
             </div>
 
             {shortcutUrls ? (
@@ -609,12 +667,20 @@ export function MobileDropApp() {
                   style={{ height: 44, borderRadius: 10, width: '100%', fontSize: 14 }}
                   onClick={() =>
                     void copyTextCrossContext(shortcutUrls.send_url).then(ok =>
-                      notify(ok ? '已复制「发往电脑」链接' : '复制失败'),
+                      notify(
+                        isEn
+                          ? ok
+                            ? 'Copied "Send to PC" URL'
+                            : 'Copy failed'
+                          : ok
+                            ? '已复制「发往电脑」链接'
+                            : '复制失败',
+                      ),
                     )
                   }
                 >
                   <Icon name="copy" size={15} />
-                  复制「发往电脑」链接
+                  {isEn ? 'Copy "Send to PC" URL' : '复制「发往电脑」链接'}
                 </button>
                 <button
                   type="button"
@@ -622,43 +688,66 @@ export function MobileDropApp() {
                   style={{ height: 44, borderRadius: 10, width: '100%', fontSize: 14 }}
                   onClick={() =>
                     void copyTextCrossContext(shortcutUrls.pull_url).then(ok =>
-                      notify(ok ? '已复制「获取电脑文件」链接' : '复制失败'),
+                      notify(
+                        isEn
+                          ? ok
+                            ? 'Copied "Pull from PC" URL'
+                            : 'Copy failed'
+                          : ok
+                            ? '已复制「获取电脑文件」链接'
+                            : '复制失败',
+                      ),
                     )
                   }
                 >
                   <Icon name="copy" size={15} />
-                  复制「获取电脑文件」链接
+                  {isEn ? 'Copy "Pull from PC" URL' : '复制「获取电脑文件」链接'}
                 </button>
               </div>
             ) : shortcutFailed ? (
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                <span style={{ fontSize: 13, color: 'var(--danger)' }}>获取专属链接失败，请检查网络连接</span>
+                <span style={{ fontSize: 13, color: 'var(--danger)' }}>
+                  {isEn ? 'Failed to fetch shortcut URLs' : '获取专属链接失败，请检查网络连接'}
+                </span>
                 <button type="button" className="btn btn-secondary" onClick={() => void loadShortcutUrls()}>
-                  重试
+                  {isEn ? 'Retry' : '重试'}
                 </button>
               </div>
             ) : (
               <p style={{ fontSize: 13, color: 'var(--ink-secondary)', margin: 0 }}>
-                正在生成当前设备专属链接…
+                {isEn ? 'Generating device shortcut URLs…' : '正在生成当前设备专属链接…'}
               </p>
             )}
 
             <details className="apple-disclosure">
               <summary className="apple-disclosure-summary" style={{ padding: '10px 12px' }}>
                 <div>
-                  <strong style={{ fontSize: 13 }}>查看快捷指令配置步骤</strong>
+                  <strong style={{ fontSize: 13 }}>
+                    {isEn ? 'Shortcut Setup Steps' : '查看快捷指令配置步骤'}
+                  </strong>
                 </div>
                 <Icon name="chevronRight" size={14} className="disclosure-chevron" />
               </summary>
               <div className="apple-disclosure-body" style={{ fontSize: 12.5, lineHeight: 1.6 }}>
-                <ol style={{ margin: 0, paddingLeft: 18 }}>
-                  <li>
-                    <strong>发往电脑：</strong>共享表单输入外层加<strong>「重复每一项」</strong>，内部放「获取 URL 内容」（方法 <code>POST</code>，头部留空，表单文件字段绑定<strong>「重复项目」</strong>）。
-                  </li>
-                  <li>
-                    <strong>获取电脑文件：</strong>「获取 URL 内容」粘贴拉取链接（方法 <code>GET</code>，头部留空）→ 如果「文件大小 大于 0」→「存储文件」。
-                  </li>
-                </ol>
+                {isEn ? (
+                  <ol style={{ margin: 0, paddingLeft: 18 }}>
+                    <li>
+                      <strong>Send to PC:</strong> Wrap Share Sheet input in <strong>Repeat with Each</strong>, add <em>Get Contents of URL</em> inside (method <code>POST</code>, Headers empty, Form file field <code>file</code> = <strong>Repeat Item</strong>).
+                    </li>
+                    <li>
+                      <strong>Pull from PC:</strong> <em>Get Contents of URL</em> (method <code>GET</code>, Headers empty) → If File Size &gt; 0 → <em>Save File</em>.
+                    </li>
+                  </ol>
+                ) : (
+                  <ol style={{ margin: 0, paddingLeft: 18 }}>
+                    <li>
+                      <strong>发往电脑：</strong>共享表单输入外层加<strong>「重复每一项」</strong>，内部放「获取 URL 内容」（方法 <code>POST</code>，头部留空，表单文件字段绑定<strong>「重复项目」</strong>）。
+                    </li>
+                    <li>
+                      <strong>获取电脑文件：</strong>「获取 URL 内容」粘贴拉取链接（方法 <code>GET</code>，头部留空）→ 如果「文件大小 大于 0」→「存储文件」。
+                    </li>
+                  </ol>
+                )}
               </div>
             </details>
           </section>

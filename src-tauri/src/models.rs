@@ -46,6 +46,9 @@ pub struct AppSettings {
     /// Color palette (6 options): "apple-blue" | "apple-space" | "warm-paper" | "classic-cobalt" | "celadon-slate" | "ink-graphite"
     #[serde(default = "default_palette")]
     pub palette: String,
+    /// UI language ("zh" | "en"); empty string on legacy DB triggers one-time OS UI language detection & persist
+    #[serde(default)]
+    pub language: String,
     pub bark_url: String,
     pub tailscale_domain: String,
     pub webdav_enabled: bool,
@@ -88,6 +91,7 @@ pub struct RuntimeInfo {
     pub app_version: &'static str,
     pub data_dir: PathBuf,
     pub save_dir: String,
+    pub language: String,
     pub mdns_host: String,
     pub is_tauri: bool,
 }
@@ -119,6 +123,7 @@ pub struct CapsulePayload {
     pub item: TransferItem,
     pub theme_mode: String,
     pub palette: String,
+    pub language: String,
     pub auto_clipboard: bool,
     pub clipboard_copied: bool,
 }

@@ -1,13 +1,11 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   apiFetch,
-  channelLabels,
   copyTextCrossContext,
   fetchPdfInfo,
   fetchTransferFullText,
   formatBytes,
   formatError,
-  kindLabels,
   mediaUrl,
   pdfPageUrl,
   type PdfDocInfo,
@@ -19,6 +17,7 @@ import {
   openTransferDefault,
   revealTransferInExplorer,
 } from '../desktop'
+import { CHANNEL_LABELS, getDict, KIND_LABELS, type UiLang } from '../i18n'
 import { Icon, kindIconName } from '../icons'
 import type { PresenceStage } from '../motion'
 
@@ -27,6 +26,7 @@ const IDLE_BAKE_MS = 180
 
 interface PanZoomStageProps {
   mode: 'image' | 'pdf'
+  lang: UiLang
   imageSrc?: string
   fallbackImageSrc?: string
   imageAlt?: string
@@ -70,6 +70,7 @@ function isBrowserNativeImage(name: string, mime: string, sizeBytes: number): bo
  */
 function PanZoomStage({
   mode,
+  lang,
   imageSrc,
   fallbackImageSrc,
   imageAlt = '',
@@ -609,7 +610,7 @@ function PanZoomStage({
                   {shouldMountImg ? (
                     <img
                       src={pdfPageUrl(baseUrl, transferId, idx)}
-                      alt={`第 ${idx + 1} 页`}
+                      alt={lang === 'en' ? `Page ${idx + 1}` : `第 ${idx + 1} 页`}
                       draggable={false}
                       decoding="async"
                     />
@@ -628,14 +629,16 @@ function PanZoomStage({
       >
         {mode === 'pdf' && pdfInfo && pdfInfo.page_count > 1 && (
           <>
-            <span className="ql-zoom-pages">共 {pdfInfo.page_count} 页</span>
+            <span className="ql-zoom-pages">
+              {lang === 'en' ? `${pdfInfo.page_count} pages` : `共 ${pdfInfo.page_count} 页`}
+            </span>
             <span className="ql-zoom-sep" />
           </>
         )}
         <button
           type="button"
-          title="缩小"
-          aria-label="缩小"
+          title={getDict(lang).qlZoomOut}
+          aria-label={getDict(lang).qlZoomOut}
           onClick={() => zoomFromCenter(1 / 1.25)}
         >
           −
@@ -643,16 +646,16 @@ function PanZoomStage({
         <button
           ref={zoomBtnRef}
           type="button"
-          title="复位自适应大小"
-          aria-label="复位缩放比例"
+          title={getDict(lang).qlZoomReset}
+          aria-label={getDict(lang).qlZoomReset}
           onClick={() => resetToFit(true)}
         >
           {zoomPct}%
         </button>
         <button
           type="button"
-          title="放大"
-          aria-label="放大"
+          title={getDict(lang).qlZoomIn}
+          aria-label={getDict(lang).qlZoomIn}
           onClick={() => zoomFromCenter(1.25)}
         >
           +
@@ -664,6 +667,7 @@ function PanZoomStage({
 
 interface QuickLookProps {
   item: TransferItem
+  lang: UiLang
   stage: PresenceStage
   baseUrl: string
   hasPrev: boolean
@@ -678,6 +682,7 @@ interface QuickLookProps {
 
 export function QuickLook({
   item,
+  lang,
   stage,
   baseUrl,
   hasPrev,
@@ -689,6 +694,7 @@ export function QuickLook({
   onToggleArchive,
   notify,
 }: QuickLookProps) {
+  const t = getDict(lang)
   const [imgFailed, setImgFailed] = useState(false)
   const [remoteText, setRemoteText] = useState<string | null>(null)
   const [loadingText, setLoadingText] = useState(false)
@@ -801,7 +807,7 @@ export function QuickLook({
       } else if (isTextLike) {
         const textToCopy = exactFullText ?? (await fetchTransferFullText(item.id))
         const ok = await copyTextCrossContext(textToCopy)
-        notify(ok ? '已复制完整文本' : '复制失败，请手动选中复制')
+        notify(ok ? t.toastCopied : t.toastCopyFailed)
       }
     } catch (e) {
       notify(formatError(e))
@@ -867,7 +873,7 @@ export function QuickLook({
       className="quicklook-root"
       role="dialog"
       aria-modal="true"
-      aria-label={`快速查看：${item.name}`}
+      aria-label={`${t.ctxQuickLook}: ${item.name}`}
     >
       <div
         className={`quicklook-backdrop ${stage}`}
@@ -887,7 +893,7 @@ export function QuickLook({
           <div className="ql-title-group">
             <strong>{item.name}</strong>
             <small>
-              {kindLabels[item.kind] || '文件'} · {formatBytes(item.size_bytes)}
+              {KIND_LABELS[lang][item.kind] || KIND_LABELS[lang].other} · {formatBytes(item.size_bytes)}
               {item.image_width && item.image_height ? ` · ${item.image_width}×${item.image_height}` : ''}
             </small>
           </div>
@@ -895,10 +901,10 @@ export function QuickLook({
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             {(item.kind === 'image' || (item.kind === 'pdf' && pdfInfo && !pdfFallbackIframe)) && (
               <>
-                <button type="button" className="icon-btn compact" title="向左旋转 90°" onClick={() => void rotate(-90)}>
+                <button type="button" className="icon-btn compact" title={t.qlRotateLeft} onClick={() => void rotate(-90)}>
                   <Icon name="rotateCcw" size={14} />
                 </button>
-                <button type="button" className="icon-btn compact" title="向右旋转 90°" onClick={() => void rotate(90)}>
+                <button type="button" className="icon-btn compact" title={t.qlRotateRight} onClick={() => void rotate(90)}>
                   <Icon name="rotateCw" size={14} />
                 </button>
               </>
@@ -911,7 +917,7 @@ export function QuickLook({
               onClick={() => void handleCopy()}
             >
               <Icon name="copy" size={13} />
-              {isTextLike ? '复制全文' : item.kind === 'image' ? '复制图片' : '复制'}
+              {isTextLike ? t.qlCopyText : item.kind === 'image' ? t.qlCopyImage : t.qlCopyGeneric}
             </button>
 
             <button
@@ -926,7 +932,7 @@ export function QuickLook({
               }}
             >
               <Icon name={item.archived_at ? 'unarchive' : 'archive'} size={13} />
-              {item.archived_at ? '移出归档' : '归档'}
+              {item.archived_at ? t.ctxUnarchive : t.ctxArchive}
             </button>
 
             {isTauriDesktop() && (
@@ -934,25 +940,25 @@ export function QuickLook({
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  title="在资源管理器中显示"
+                  title={t.ctxReveal}
                   onClick={() => void revealTransferInExplorer(item.id).catch(e => notify(formatError(e)))}
                 >
                   <Icon name="folder" size={13} />
-                  定位
+                  {t.qlReveal}
                 </button>
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  title="用系统默认应用打开"
+                  title={t.ctxOpenDefault}
                   onClick={() => void openTransferDefault(item.id).catch(e => notify(formatError(e)))}
                 >
                   <Icon name="external" size={13} />
-                  打开
+                  {t.qlOpen}
                 </button>
               </>
             )}
 
-            <button type="button" className="icon-btn compact" aria-label="关闭快速查看" onClick={onClose}>
+            <button type="button" className="icon-btn compact" aria-label={t.qlCloseAria} onClick={onClose}>
               <Icon name="close" size={15} />
             </button>
           </div>
@@ -960,12 +966,12 @@ export function QuickLook({
 
         <div className="ql-stage">
           {hasPrev && (
-            <button type="button" className="ql-nav-arrow prev" title="上一个 (←)" onClick={onPrev}>
+            <button type="button" className="ql-nav-arrow prev" title={t.qlPrevTitle} onClick={onPrev}>
               <Icon name="chevronLeft" size={18} />
             </button>
           )}
           {hasNext && (
-            <button type="button" className="ql-nav-arrow next" title="下一个 (→)" onClick={onNext}>
+            <button type="button" className="ql-nav-arrow next" title={t.qlNextTitle} onClick={onNext}>
               <Icon name="chevronRight" size={18} />
             </button>
           )}
@@ -974,6 +980,7 @@ export function QuickLook({
             {item.kind === 'image' && !imgFailed ? (
               <PanZoomStage
                 mode="image"
+                lang={lang}
                 imageSrc={
                   isBrowserNativeImage(item.name, item.mime_type, item.size_bytes)
                     ? rawSrc
@@ -990,10 +997,11 @@ export function QuickLook({
               />
             ) : item.kind === 'pdf' && !pdfFallbackIframe ? (
               pdfLoading && !pdfInfo ? (
-                <span style={{ color: 'var(--ink-secondary)', fontSize: 12.5 }}>正在解析文档页面…</span>
+                <span style={{ color: 'var(--ink-secondary)', fontSize: 12.5 }}>{t.qlParsingPdf}</span>
               ) : pdfInfo ? (
                 <PanZoomStage
                   mode="pdf"
+                  lang={lang}
                   pdfInfo={pdfInfo}
                   rotationDeg={item.rotation_deg}
                   baseUrl={baseUrl}
@@ -1015,7 +1023,7 @@ export function QuickLook({
             ) : isTextLike ? (
               <div className="ql-code-sheet">
                 {loadingText ? (
-                  <span style={{ color: 'var(--ink-secondary)' }}>正在加载完整正文…</span>
+                  <span style={{ color: 'var(--ink-secondary)' }}>{t.qlLoadingText}</span>
                 ) : (
                   <>
                     {isHttpUrl && exactFullText && (
@@ -1028,7 +1036,7 @@ export function QuickLook({
                           style={{ textDecoration: 'none', display: 'inline-flex' }}
                         >
                           <Icon name="external" size={14} />
-                          在浏览器中打开此链接
+                          {t.qlOpenLinkInBrowser}
                         </a>
                       </div>
                     )}
@@ -1044,8 +1052,8 @@ export function QuickLook({
                 <h3>{item.name}</h3>
                 <p>
                   {item.kind === 'image' && imgFailed
-                    ? '原件已完整保留。当前系统未安装 HEIF 图像解码扩展，可在默认看图应用中打开。'
-                    : `文件大小 ${formatBytes(item.size_bytes)}`}
+                    ? t.qlHeifFallbackHint
+                    : `${formatBytes(item.size_bytes)}`}
                 </p>
                 {isTauriDesktop() && (
                   <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
@@ -1055,7 +1063,7 @@ export function QuickLook({
                       onClick={() => void openTransferDefault(item.id).catch(e => notify(formatError(e)))}
                     >
                       <Icon name="external" size={14} />
-                      使用默认程序打开
+                      {t.qlOpenDefaultBtn}
                     </button>
                   </div>
                 )}
@@ -1066,13 +1074,16 @@ export function QuickLook({
 
         <footer className="ql-footer">
           <span>
-            来源：{item.direction === 'inbound' ? item.device_name || 'iPhone 来件' : '本机投送'} ·{' '}
-            {channelLabels[item.channel] || item.channel}
+            {t.qlSourcePrefix}
+            {item.direction === 'inbound' ? item.device_name || t.qlDefaultIphone : t.localSendSource} ·{' '}
+            {CHANNEL_LABELS[lang][item.channel] || item.channel}
           </span>
           <span>
             {isPanZoomMedia
-              ? `按住画面拖动 · 滚轮缩放 · 双击放大 · Space 关闭`
-              : `Space / Esc 关闭 · ← → 切换 · E ${item.archived_at ? '移出归档' : '归档'}`}
+              ? t.qlPanZoomFooter
+              : lang === 'en'
+                ? `Space / Esc close · ← → switch · E ${item.archived_at ? 'unarchive' : 'archive'}`
+                : `Space / Esc 关闭 · ← → 切换 · E ${item.archived_at ? '移出归档' : '归档'}`}
           </span>
         </footer>
       </div>

@@ -9,8 +9,9 @@
   </p>
 
   <p>
-    <a href="https://github.com/XKYuanii/airbridge/releases/latest"><img src="https://img.shields.io/badge/Release-v1.3.0-0066CC?style=flat-square" alt="Release v1.3.0" /></a>
+    <a href="https://github.com/XKYuanii/airbridge/releases/latest"><img src="https://img.shields.io/badge/Release-v1.4.0-0066CC?style=flat-square" alt="Release v1.4.0" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-16181C?style=flat-square" alt="Windows 10/11" />
+    <img src="https://img.shields.io/badge/UI-English%20%7C%20Chinese-0A7D5A?style=flat-square" alt="Bilingual UI" />
     <img src="https://img.shields.io/badge/Core-Tauri%202%20%2B%20Rust-DEA584?style=flat-square" alt="Rust & Tauri 2" />
     <img src="https://img.shields.io/badge/Binary-11.4%20MB%20Portable%20EXE-188038?style=flat-square" alt="11.4 MB Single Binary" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" /></a>
@@ -30,7 +31,7 @@
 <br />
 
 <p align="center">
-  <img src="assets/screenshots/desktop-light.png" width="900" alt="AirBridge Native Windows 11 Desktop Interface" />
+  <img src="assets/screenshots/desktop-light-en.png" width="900" alt="AirBridge Native Windows 11 Desktop Interface" />
 </p>
 
 ---
@@ -62,7 +63,8 @@ Moving original `.HEIC` photos, PDF invoices, videos, or clipboard snippets betw
 - **Zero-Dependency OS Decoding**: Hardware `.HEIC / .HEIF` decoding via **WIC** and vector PDF rasterization via **Direct2D / DirectWrite `Windows.Data.Pdf`**—zero bundled PDF.js bloat or GPL codecs.
 - **Grab-to-Pan & Cursor-Anchored Wheel Zoom (`PanZoomStage`)**: Landscape electronic invoices, multi-page PDFs, and high-res photos open framed cleanly at `100%` with zero scrollbars or cropped edges. Active drag/wheel gestures coalesce to a single GPU `translate3d + scale` write per VSync frame (`0` React re-renders), then fold zoom into exact floating-point layout dimensions `180ms` after idle (`< 0.01px` drift) so `6pt` tax IDs and fine text resample razor-sharp at `300%+` zoom.
 
-### 4. Restrained Native Desktop UI & Calibrated Dual-Mode Palettes
+### 4. Restrained Native Desktop UI, Auto-Detected Bilingual Support & Palettes
+- **Zero-Overhead English / Chinese Localization (`en / zh`)**: Detects your Windows display language once on first launch via Win32 `GetUserDefaultUILanguage` and persists the choice to SQLite (`0` runtime i18n framework overhead). Switch languages anytime in *Settings → Appearance & General* or on the mobile `/drop` page—synchronizing native Win32 system tray menus and window titles on the fly.
 - **Inline Text Composer & Centered Native Dialogs**: Type or paste text in the top inline bar and press `Enter` to send immediately (zero modal popups); file picking invokes Win32 `IFileOpenDialog` centered accurately on the root `HWND`.
 - **Six WCAG AA Dual-Mode Palettes**: Ships with six light/dark themes (*Ocean Blue, Warm Paper, Classic Cobalt, Celadon Slate, Ink Graphite, Space Grey*) calibrated for `>= 5.0:1` secondary/tertiary text contrast.
 
@@ -73,11 +75,11 @@ Moving original `.HEIC` photos, PDF invoices, videos, or clipboard snippets betw
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="assets/screenshots/desktop-light.png" alt="Light Mode Desktop Interface with Inline Quick-Send" />
+      <img src="assets/screenshots/desktop-light-en.png" alt="Light Mode Desktop Interface with Inline Quick-Send" />
       <br /><sub><strong>Compact 2-Pane Workspace (Light · Ocean Blue)</strong> — Inline text send &amp; pooled virtual table</sub>
     </td>
     <td width="50%" align="center">
-      <img src="assets/screenshots/desktop-dark.png" alt="Calibrated Dark Mode Interface" />
+      <img src="assets/screenshots/desktop-dark-en.png" alt="Calibrated Dark Mode Interface" />
       <br /><sub><strong>Calibrated Dark Mode (WCAG AA)</strong> — Five-tier opaque surfaces &amp; crisp hairlines</sub>
     </td>
   </tr>
@@ -87,17 +89,17 @@ Moving original `.HEIC` photos, PDF invoices, videos, or clipboard snippets betw
       <br /><sub><strong>240Hz Grab-to-Pan Quick Look</strong> — Uncropped PDF invoice fit, cursor wheel-zoom &amp; crisp idle resampling</sub>
     </td>
     <td width="50%" align="center">
-      <img src="assets/screenshots/settings-clean.png" alt="Progressive Disclosure Settings & QR Pairing" />
-      <br /><sub><strong>Progressive Disclosure Settings</strong> — QR pairing, automation rules &amp; six dual-mode palettes</sub>
+      <img src="assets/screenshots/settings-clean-en.png" alt="Progressive Disclosure Settings & QR Pairing" />
+      <br /><sub><strong>Progressive Disclosure Settings</strong> — QR pairing, language switcher &amp; six dual-mode palettes</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="assets/screenshots/mobile-drop.png" width="320" alt="iPhone Safari Web Drop Station" />
+      <img src="assets/screenshots/mobile-drop-en.png" width="320" alt="iPhone Safari Web Drop Station" />
       <br /><sub><strong>iPhone Web Drop Station (<code>/drop</code>)</strong> — Zero-app original-quality batch transfer</sub>
     </td>
     <td width="50%" align="center">
-      <img src="assets/screenshots/capsule-toast.png" width="320" alt="Non-Focus-Stealing Corner Capsule" />
+      <img src="assets/screenshots/capsule-toast-en.png" width="320" alt="Non-Focus-Stealing Corner Capsule" />
       <br /><sub><strong>Non-Activating Corner Capsule</strong> — DWM rounded toast with direct OLE file drag-out</sub>
     </td>
   </tr>

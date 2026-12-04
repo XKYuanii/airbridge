@@ -21,12 +21,15 @@ import {
   pickSaveDir,
   refreshRuntimeInfo,
   setAutostart,
+  syncNativeLanguage,
 } from '../desktop'
+import { PALETTE_LABELS, setActiveUiLang, type UiLang } from '../i18n'
 import { Icon } from '../icons'
 import { SlidingSegmented, SmoothCollapse } from '../motion'
 
 interface SettingsPaneProps {
   settings: AppSettings
+  lang: UiLang
   status: ServerStatus | null
   highlightPairing?: boolean
   onSettingsChanged: (next: AppSettings) => void
@@ -55,12 +58,14 @@ function formatFolderSummary(fullPath: string): { shortName: string; full: strin
 
 export function SettingsPane({
   settings,
+  lang,
   status,
   highlightPairing,
   onSettingsChanged,
   onStatusReload,
   notify,
 }: SettingsPaneProps) {
+  const isEn = lang === 'en'
   const [devices, setDevices] = useState<DeviceRecord[]>([])
   const [guide, setGuide] = useState<ShortcutsGuide | null>(null)
   const [newDeviceName, setNewDeviceName] = useState('')
@@ -154,7 +159,7 @@ export function SettingsPane({
   async function handleCreateDevice(e: React.FormEvent) {
     e.preventDefault()
     if (busy) return
-    const targetName = newDeviceName.trim() || '我的 iPhone'
+    const targetName = newDeviceName.trim() || (isEn ? 'My iPhone' : '我的 iPhone')
     setBusy(true)
     try {
       const res = await apiFetch<{
@@ -186,7 +191,7 @@ export function SettingsPane({
           urls: scUrls,
         })
       }
-      notify(`已为「${res.device.name}」生成配对码`)
+      notify(isEn ? `Pairing code generated for "${res.device.name}"` : `已为「${res.device.name}」生成配对码`)
     } catch (err) {
       notify(formatError(err))
     } finally {
@@ -231,7 +236,15 @@ export function SettingsPane({
       const urls = await issueShortcutToken(dev.device_id)
       setIssuedShortcut({ deviceId: dev.device_id, deviceName: dev.name, urls })
       const ok = await copyTextCrossContext(urls.send_url)
-      notify(ok ? '已生成并复制「发往电脑」链接' : '已生成专属快捷指令链接')
+      notify(
+        isEn
+          ? ok
+            ? 'Generated & copied "Send to PC" URL'
+            : 'Shortcut URLs generated'
+          : ok
+            ? '已生成并复制「发往电脑」链接'
+            : '已生成专属快捷指令链接',
+      )
     } catch (err) {
       notify(formatError(err))
     } finally {
@@ -246,7 +259,7 @@ export function SettingsPane({
       if (issuedShortcut?.deviceId === deviceId) setIssuedShortcut(null)
       await loadDeviceAndGuide()
       await onStatusReload()
-      notify('已移除该设备权限')
+      notify(isEn ? 'Device access revoked' : '已移除该设备权限')
     } catch (err) {
       notify(formatError(err))
     }
@@ -286,7 +299,25 @@ export function SettingsPane({
 
   async function copyText(val: string, label: string) {
     const ok = await copyTextCrossContext(val)
-    notify(ok ? `已复制${label}` : '复制失败')
+    notify(
+      isEn
+        ? ok
+          ? `Copied ${label}`
+          : 'Copy failed'
+        : ok
+          ? `已复制${label}`
+          : '复制失败',
+    )
+  }
+
+  function handleLanguageSwitch(nextLang: UiLang) {
+    if (nextLang === lang) return
+    setActiveUiLang(nextLang)
+    if (isTauriDesktop()) {
+      void syncNativeLanguage(nextLang).catch(() => {})
+    }
+    onSettingsChanged({ ...settings, language: nextLang })
+    void applyPatch({ language: nextLang })
   }
 
   const activeDevices = devices.filter(d => !d.revoked_at)
@@ -299,9 +330,9 @@ export function SettingsPane({
 
   return (
     <div className="settings-wrap">
-      {/* 1. 我的设备 */}
+      {/* 1. Paired Devices */}
       <section>
-        <h2 className="apple-group-title">我的设备</h2>
+        <h2 className="apple-group-title">{isEn ? 'My Devices' : '我的设备'}</h2>
         <div className={`apple-group${highlightPairing ? ' highlight-pulse' : ''}`}>
           {activeDevices.map(dev => {
             const isPairing = pairingPanel?.deviceId === dev.device_id
@@ -322,14 +353,24 @@ export function SettingsPane({
                     </strong>
                     <small>
                       {dev.last_seen_at
-                        ? `已配对 · 上次通信 ${new Date(dev.last_seen_at).toLocaleString('zh-CN', {
-                            month: 'numeric',
-                            day: 'numeric',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                            hour12: false,
-                          })}`
-                        : '尚未配对 · 点击右侧扫码连接'}
+                        ? isEn
+                          ? `Paired · Last seen ${new Date(dev.last_seen_at).toLocaleString('en-US', {
+                              month: 'short',
+                              day: 'numeric',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              hour12: false,
+                            })}`
+                          : `已配对 · 上次通信 ${new Date(dev.last_seen_at).toLocaleString('zh-CN', {
+                              month: 'numeric',
+                              day: 'numeric',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              hour12: false,
+                            })}`
+                        : isEn
+                          ? 'Not paired yet · Click Scan QR to connect'
+                          : '尚未配对 · 点击右侧扫码连接'}
                     </small>
                   </div>
                   <div className="row-btn-cluster">
@@ -341,7 +382,7 @@ export function SettingsPane({
                       onClick={() => void handleIssueShortcut(dev)}
                     >
                       <Icon name="link" size={13} />
-                      快捷指令
+                      {isEn ? 'Shortcuts' : '快捷指令'}
                     </button>
                     <button
                       type="button"
@@ -350,14 +391,14 @@ export function SettingsPane({
                       disabled={busy}
                       onClick={() => void handleRefreshPairCode(dev)}
                     >
-                      扫码配对
+                      {isEn ? 'Scan QR' : '扫码配对'}
                     </button>
                     <button
                       type="button"
                       className="subtle-danger-btn"
                       onClick={() => void handleRevoke(dev.device_id)}
                     >
-                      移除
+                      {isEn ? 'Remove' : '移除'}
                     </button>
                   </div>
                 </div>
@@ -366,31 +407,43 @@ export function SettingsPane({
                   {issuedShortcut && isShortcutOpen && (
                     <div className="inline-drawer">
                       <span className="inline-drawer-hint">
-                        免请求头专属链接（粘贴到 iPhone「获取 URL 内容」即可，无需填写头部）：
+                        {isEn
+                          ? 'Zero-header URLs (paste into iPhone "Get Contents of URL", leave Headers empty):'
+                          : '免请求头专属链接（粘贴到 iPhone「获取 URL 内容」即可，无需填写头部）：'}
                       </span>
                       <div className="inline-drawer-actions">
                         <button
                           type="button"
                           className="btn btn-primary"
-                          onClick={() => void copyText(issuedShortcut.urls.send_url, '「发往电脑」链接')}
+                          onClick={() =>
+                            void copyText(
+                              issuedShortcut.urls.send_url,
+                              isEn ? '"Send to PC" URL' : '「发往电脑」链接',
+                            )
+                          }
                         >
                           <Icon name="copy" size={13} />
-                          复制「发往电脑」链接
+                          {isEn ? 'Copy "Send to PC" URL' : '复制「发往电脑」链接'}
                         </button>
                         <button
                           type="button"
                           className="btn btn-secondary"
-                          onClick={() => void copyText(issuedShortcut.urls.pull_url, '「拉取文件」链接')}
+                          onClick={() =>
+                            void copyText(
+                              issuedShortcut.urls.pull_url,
+                              isEn ? '"Pull File" URL' : '「拉取文件」链接',
+                            )
+                          }
                         >
                           <Icon name="copy" size={13} />
-                          复制「拉取文件」链接
+                          {isEn ? 'Copy "Pull File" URL' : '复制「拉取文件」链接'}
                         </button>
                         <button
                           type="button"
                           className="subtle-action-btn"
                           onClick={() => setIssuedShortcut(null)}
                         >
-                          收起
+                          {isEn ? 'Hide' : '收起'}
                         </button>
                       </div>
                     </div>
@@ -412,27 +465,38 @@ export function SettingsPane({
                             />
                           ) : (
                             <div className="qr-frame qr-fallback">
-                              <span>请在网页端输入配对码</span>
+                              <span>{isEn ? 'Enter pairing code on web page' : '请在网页端输入配对码'}</span>
                             </div>
                           )}
                           <div className="pairing-drawer-body">
                             <div className="pairing-drawer-top">
                               <div>
                                 <small className="pairing-caption">
-                                  用 iPhone 相机扫码连接「{pairingPanel.title}」，或在网页端输入 6 位码：
+                                  {isEn
+                                    ? `Scan with iPhone Camera to pair "${pairingPanel.title}", or enter 6-digit code:`
+                                    : `用 iPhone 相机扫码连接「${pairingPanel.title}」，或在网页端输入 6 位码：`}
                                 </small>
                                 <span className="otp-badge">{pairingPanel.code}</span>
                               </div>
                             </div>
                             {pairingPanel.primaryToken && (
                               <div className="pairing-token-row">
-                                <span>设备凭据已签发（兼容第三方 WebDAV 挂载）</span>
+                                <span>
+                                  {isEn
+                                    ? 'Device token issued (compatible with WebDAV clients)'
+                                    : '设备凭据已签发（兼容第三方 WebDAV 挂载）'}
+                                </span>
                                 <button
                                   type="button"
                                   className="btn btn-secondary"
-                                  onClick={() => void copyText(pairingPanel.primaryToken!, '设备凭据')}
+                                  onClick={() =>
+                                    void copyText(
+                                      pairingPanel.primaryToken!,
+                                      isEn ? 'device token' : '设备凭据',
+                                    )
+                                  }
                                 >
-                                  复制凭据
+                                  {isEn ? 'Copy Token' : '复制凭据'}
                                 </button>
                               </div>
                             )}
@@ -441,9 +505,15 @@ export function SettingsPane({
                       ) : (
                         <div className="pairing-local-only-bar">
                           <div>
-                            <strong>当前处于「仅本机模式」，手机暂无法扫码访问</strong>
+                            <strong>
+                              {isEn
+                                ? 'Local-only mode is active — iPhone cannot reach this PC yet'
+                                : '当前处于「仅本机模式」，手机暂无法扫码访问'}
+                            </strong>
                             <small className="pairing-caption">
-                              开启局域网直连后，此处将自动显示「{pairingPanel.title}」的可用配对二维码（配对码 {pairingPanel.code} 已就绪）。
+                              {isEn
+                                ? `Enable LAN Direct to display the QR code for "${pairingPanel.title}" (code ${pairingPanel.code} ready).`
+                                : `开启局域网直连后，此处将自动显示「${pairingPanel.title}」的可用配对二维码（配对码 ${pairingPanel.code} 已就绪）。`}
                             </small>
                           </div>
                           <div className="row-btn-cluster">
@@ -455,14 +525,14 @@ export function SettingsPane({
                                 lanRowRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
                               }}
                             >
-                              前往局域网设置
+                              {isEn ? 'Go to LAN Setting' : '前往局域网设置'}
                             </button>
                             <button
                               type="button"
                               className="subtle-action-btn"
                               onClick={() => setPairingPanel(null)}
                             >
-                              收起
+                              {isEn ? 'Hide' : '收起'}
                             </button>
                           </div>
                         </div>
@@ -476,28 +546,36 @@ export function SettingsPane({
 
           <form className="apple-row add-device-row" onSubmit={handleCreateDevice}>
             <div className="apple-row-label">
-              <strong>添加新设备</strong>
-              <small>生成独立配对二维码与快捷指令凭据</small>
+              <strong>{isEn ? 'Add Device' : '添加新设备'}</strong>
+              <small>
+                {isEn
+                  ? 'Generate a dedicated pairing QR code & Shortcuts token'
+                  : '生成独立配对二维码与快捷指令凭据'}
+              </small>
             </div>
             <div className="row-btn-cluster">
               <input
                 className="text-input"
-                aria-label="新设备名称"
+                aria-label={isEn ? 'New device name' : '新设备名称'}
                 value={newDeviceName}
                 onChange={e => setNewDeviceName(e.target.value)}
-                placeholder="例如：我的 iPhone"
+                placeholder={isEn ? 'e.g. My iPhone' : '例如：我的 iPhone'}
                 style={{ width: 148 }}
               />
               <button className="btn btn-primary" type="submit" disabled={busy}>
                 <Icon name="plus" size={13} />
-                添加
+                {isEn ? 'Add' : '添加'}
               </button>
             </div>
           </form>
 
           {revokedDevices.length > 0 && (
             <div className="apple-row revoked-strip">
-              <small>已吊销设备：{revokedDevices.map(d => d.name).join('、')}</small>
+              <small>
+                {isEn
+                  ? `Revoked devices: ${revokedDevices.map(d => d.name).join(', ')}`
+                  : `已吊销设备：${revokedDevices.map(d => d.name).join('、')}`}
+              </small>
               <button
                 type="button"
                 className="subtle-action-btn"
@@ -505,26 +583,30 @@ export function SettingsPane({
                   revokedDevices.forEach(d => void handleDeleteRecord(d.device_id))
                 }}
               >
-                清理记录
+                {isEn ? 'Clear History' : '清理记录'}
               </button>
             </div>
           )}
         </div>
       </section>
 
-      {/* 2. 接收与同步 */}
+      {/* 2. Receive & Sync */}
       <section>
-        <h2 className="apple-group-title">接收与同步</h2>
+        <h2 className="apple-group-title">{isEn ? 'Receive & Sync' : '接收与同步'}</h2>
         <div className="apple-group">
           <div className="apple-row">
             <div className="apple-row-label">
-              <strong>手机来件自动写入剪贴板</strong>
-              <small>收到图片或文字后直接按 Ctrl+V 即可粘贴</small>
+              <strong>{isEn ? 'Auto-Copy Inbound to Clipboard' : '手机来件自动写入剪贴板'}</strong>
+              <small>
+                {isEn
+                  ? 'Press Ctrl+V immediately after receiving photos or text'
+                  : '收到图片或文字后直接按 Ctrl+V 即可粘贴'}
+              </small>
             </div>
             <button
               type="button"
               role="switch"
-              aria-label="手机来件自动写入剪贴板"
+              aria-label={isEn ? 'Auto-Copy Inbound to Clipboard' : '手机来件自动写入剪贴板'}
               aria-checked={settings.auto_clipboard}
               className={`ios-switch${settings.auto_clipboard ? ' on' : ''}`}
               onClick={() => void applyPatch({ auto_clipboard: !settings.auto_clipboard })}
@@ -533,23 +615,27 @@ export function SettingsPane({
 
           <div className="apple-row">
             <div className="apple-row-label">
-              <strong>桌面角落通知</strong>
-              <small>来件时静默浮现卡片，不抢占当前窗口输入焦点</small>
+              <strong>{isEn ? 'Corner Notification Capsule' : '桌面角落通知'}</strong>
+              <small>
+                {isEn
+                  ? 'Silent non-activating toast that never steals keyboard focus'
+                  : '来件时静默浮现卡片，不抢占当前窗口输入焦点'}
+              </small>
             </div>
             <div className="row-btn-cluster">
               <SlidingSegmented
-                ariaLabel="通知位置"
+                ariaLabel={isEn ? 'Capsule position' : '通知位置'}
                 value={settings.capsule_position || 'bottom-right'}
                 onChange={pos => void applyPatch({ capsule_position: pos })}
                 options={[
-                  { value: 'bottom-right', label: '右下' },
-                  { value: 'top-right', label: '右上' },
+                  { value: 'bottom-right', label: isEn ? 'Bottom' : '右下' },
+                  { value: 'top-right', label: isEn ? 'Top' : '右上' },
                 ]}
               />
               <button
                 type="button"
                 role="switch"
-                aria-label="桌面角落通知"
+                aria-label={isEn ? 'Corner Notification Capsule' : '桌面角落通知'}
                 aria-checked={settings.capsule_banner}
                 className={`ios-switch${settings.capsule_banner ? ' on' : ''}`}
                 onClick={() => void applyPatch({ capsule_banner: !settings.capsule_banner })}
@@ -559,9 +645,11 @@ export function SettingsPane({
 
           <div className="apple-row">
             <div className="apple-row-label" style={{ flex: 1, minWidth: 0 }}>
-              <strong>本地同步文件夹</strong>
+              <strong>{isEn ? 'Local Sync Folder' : '本地同步文件夹'}</strong>
               <small className="path-subtext" title={folderInfo.full}>
-                {folderInfo.shortName} · 发往手机文件自动同步至「发往手机」子目录
+                {isEn
+                  ? `${folderInfo.shortName} · Outbound files mirror to "发往手机" subfolder`
+                  : `${folderInfo.shortName} · 发往手机文件自动同步至「发往手机」子目录`}
               </small>
             </div>
             <div className="row-btn-cluster">
@@ -569,9 +657,9 @@ export function SettingsPane({
                 type="button"
                 className="subtle-action-btn"
                 title={folderInfo.full}
-                onClick={() => void copyText(folderInfo.full, '文件夹路径')}
+                onClick={() => void copyText(folderInfo.full, isEn ? 'folder path' : '文件夹路径')}
               >
-                复制路径
+                {isEn ? 'Copy Path' : '复制路径'}
               </button>
               {isTauriDesktop() && (
                 <>
@@ -583,27 +671,31 @@ export function SettingsPane({
                         .then(chosen => {
                           if (chosen) {
                             onSettingsChanged({ ...settings, save_dir: chosen })
-                            notify('已更新同步文件夹并迁移待收文件')
+                            notify(
+                              isEn
+                                ? 'Updated sync folder & migrated pending files'
+                                : '已更新同步文件夹并迁移待收文件',
+                            )
                           }
                         })
                         .catch(e => notify(formatError(e)))
                     }
                   >
-                    更改…
+                    {isEn ? 'Change…' : '更改…'}
                   </button>
                   <button
                     type="button"
                     className="btn btn-secondary"
                     onClick={() => void openSaveDir().catch(e => notify(formatError(e)))}
                   >
-                    打开
+                    {isEn ? 'Open' : '打开'}
                   </button>
                 </>
               )}
               <button
                 type="button"
                 role="switch"
-                aria-label="自动保存到本地同步文件夹"
+                aria-label={isEn ? 'Auto-save to local sync folder' : '自动保存到本地同步文件夹'}
                 aria-checked={settings.auto_save_files}
                 className={`ios-switch${settings.auto_save_files ? ' on' : ''}`}
                 onClick={() => void applyPatch({ auto_save_files: !settings.auto_save_files })}
@@ -613,45 +705,61 @@ export function SettingsPane({
         </div>
       </section>
 
-      {/* 3. 外观与通用 */}
+      {/* 3. Appearance & General */}
       <section>
-        <h2 className="apple-group-title">外观与通用</h2>
+        <h2 className="apple-group-title">{isEn ? 'Appearance & General' : '外观与通用'}</h2>
         <div className="apple-group">
           <div className="apple-row">
             <div className="apple-row-label">
-              <strong>外观模式</strong>
+              <strong>{isEn ? 'Language' : '界面语言'}</strong>
             </div>
             <SlidingSegmented
-              ariaLabel="明暗外观模式"
-              value={settings.theme_mode}
-              onChange={mode => void applyPatch({ theme_mode: mode })}
+              ariaLabel={isEn ? 'Interface language' : '界面语言'}
+              value={lang}
+              onChange={handleLanguageSwitch}
               options={[
-                { value: 'system', label: '自动' },
-                { value: 'light', label: '浅色' },
-                { value: 'dark', label: '深色' },
+                { value: 'zh', label: '简体中文' },
+                { value: 'en', label: 'English' },
               ]}
             />
           </div>
 
           <div className="apple-row">
             <div className="apple-row-label">
-              <strong>强调色</strong>
+              <strong>{isEn ? 'Appearance' : '外观模式'}</strong>
+            </div>
+            <SlidingSegmented
+              ariaLabel={isEn ? 'Theme mode' : '明暗外观模式'}
+              value={settings.theme_mode}
+              onChange={mode => void applyPatch({ theme_mode: mode })}
+              options={[
+                { value: 'system', label: isEn ? 'Auto' : '自动' },
+                { value: 'light', label: isEn ? 'Light' : '浅色' },
+                { value: 'dark', label: isEn ? 'Dark' : '深色' },
+              ]}
+            />
+          </div>
+
+          <div className="apple-row">
+            <div className="apple-row-label">
+              <strong>{isEn ? 'Accent Palette' : '强调色'}</strong>
             </div>
             <div className="swatch-dots">
               {TRADITIONAL_PALETTES.map(p => {
                 const active = (settings.palette || 'apple-blue') === p.id
+                const palLabel = PALETTE_LABELS[lang][p.id] || p.label
                 return (
                   <button
                     key={p.id}
                     type="button"
-                    title={p.label}
-                    aria-label={p.label}
+                    title={palLabel}
+                    aria-label={palLabel}
                     aria-pressed={active}
                     className={`swatch-dot-btn${active ? ' active' : ''}`}
                     onClick={() => void applyPatch({ palette: p.id })}
                   >
                     <span className="swatch-dot-circle" style={{ background: p.swatch }} />
-                    <span>{p.label}</span>
+                    <span>{palLabel}</span>
                   </button>
                 )
               })}
@@ -663,11 +771,15 @@ export function SettingsPane({
             className={`apple-row${highlightLanRow ? ' row-highlight-flash' : ''}`}
           >
             <div className="apple-row-label">
-              <strong>局域网直连</strong>
+              <strong>{isEn ? 'LAN Direct Access' : '局域网直连'}</strong>
               <small>
                 {status?.listening_lan
-                  ? `已开启 · ${lanIp || '0.0.0.0'}:${status.port}`
-                  : `仅本机访问 (127.0.0.1:${status?.port || settings.port})`}
+                  ? isEn
+                    ? `Enabled · ${lanIp || '0.0.0.0'}:${status.port}`
+                    : `已开启 · ${lanIp || '0.0.0.0'}:${status.port}`
+                  : isEn
+                    ? `Localhost only (127.0.0.1:${status?.port || settings.port})`
+                    : `仅本机访问 (127.0.0.1:${status?.port || settings.port})`}
               </small>
             </div>
             <div className="row-btn-cluster">
@@ -675,15 +787,17 @@ export function SettingsPane({
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  onClick={() => void copyText(reachableDropUrl, '手机网页端地址')}
+                  onClick={() =>
+                    void copyText(reachableDropUrl, isEn ? 'Web Drop URL' : '手机网页端地址')
+                  }
                 >
-                  复制网页端地址
+                  {isEn ? 'Copy Web URL' : '复制网页端地址'}
                 </button>
               )}
               <button
                 type="button"
                 role="switch"
-                aria-label="局域网直连"
+                aria-label={isEn ? 'LAN Direct Access' : '局域网直连'}
                 aria-checked={settings.listen_lan}
                 className={`ios-switch${settings.listen_lan ? ' on' : ''}`}
                 onClick={() => void applyPatch({ listen_lan: !settings.listen_lan })}
@@ -694,20 +808,32 @@ export function SettingsPane({
           {isTauriDesktop() && (
             <div className="apple-row">
               <div className="apple-row-label">
-                <strong>开机静默启动</strong>
-                <small>登录系统后驻留系统托盘随时接收</small>
+                <strong>{isEn ? 'Launch Silently at Sign-In' : '开机静默启动'}</strong>
+                <small>
+                  {isEn
+                    ? 'Stay ready in the system tray when Windows starts'
+                    : '登录系统后驻留系统托盘随时接收'}
+                </small>
               </div>
               <button
                 type="button"
                 role="switch"
-                aria-label="开机静默启动"
+                aria-label={isEn ? 'Launch Silently at Sign-In' : '开机静默启动'}
                 aria-checked={autostart}
                 className={`ios-switch${autostart ? ' on' : ''}`}
                 onClick={() =>
                   void setAutostart(!autostart)
                     .then(() => {
                       setAutostartState(!autostart)
-                      notify(!autostart ? '已开启开机静默自启' : '已关闭开机自启')
+                      notify(
+                        isEn
+                          ? !autostart
+                            ? 'Silent autostart enabled'
+                            : 'Autostart disabled'
+                          : !autostart
+                            ? '已开启开机静默自启'
+                            : '已关闭开机自启',
+                      )
                     })
                     .catch(e => notify(formatError(e)))
                 }
@@ -717,55 +843,89 @@ export function SettingsPane({
         </div>
       </section>
 
-      {/* 4. 折叠收纳：连接指南与高级网络 */}
+      {/* 4. Disclosure: Connection Guide & Advanced Network */}
       <details className="apple-disclosure">
         <summary className="apple-disclosure-summary">
           <div>
-            <strong>连接指南与高级网络</strong>
-            <small>iOS 快捷指令配法、局域网共享挂载、Bark 推送与跨网访问</small>
+            <strong>{isEn ? 'Connection Guide & Advanced Network' : '连接指南与高级网络'}</strong>
+            <small>
+              {isEn
+                ? 'iOS Shortcuts setup, SMB & WebDAV mounting, Bark push & Tailscale'
+                : 'iOS 快捷指令配法、局域网共享挂载、Bark 推送与跨网访问'}
+            </small>
           </div>
           <Icon name="chevronRight" size={15} className="disclosure-chevron" />
         </summary>
 
         <div className="apple-disclosure-body">
           <div className="guide-compact-item">
-            <strong>1. iOS 快捷指令（系统分享菜单秒传）</strong>
-            <p>
-              首次运行请在 iPhone「设置 → App → 快捷指令」开启<strong>本地网络</strong>。「发往电脑」需在共享表单输入外层套<strong>「重复每一项」</strong>，内部放「获取 URL 内容」（方法 <code>POST</code>，头部留空，请求体选表单 → 文件字段 <code>file</code> 绑定<strong>「重复项目」</strong>）。
-            </p>
+            <strong>
+              {isEn ? '1. iOS Shortcuts (Share Sheet Instant Send)' : '1. iOS 快捷指令（系统分享菜单秒传）'}
+            </strong>
+            {isEn ? (
+              <p>
+                Enable <strong>Local Network</strong> under iPhone Settings → Apps → Shortcuts. Wrap Share Sheet input in <strong>Repeat with Each</strong>, add <em>Get Contents of URL</em> inside (method <code>POST</code>, Headers empty, Form file field <code>file</code> bound to <strong>Repeat Item</strong>).
+              </p>
+            ) : (
+              <p>
+                首次运行请在 iPhone「设置 → App → 快捷指令」开启<strong>本地网络</strong>。「发往电脑」需在共享表单输入外层套<strong>「重复每一项」</strong>，内部放「获取 URL 内容」（方法 <code>POST</code>，头部留空，请求体选表单 → 文件字段 <code>file</code> 绑定<strong>「重复项目」</strong>）。
+              </p>
+            )}
           </div>
 
           <div className="guide-compact-item">
             <div className="guide-compact-header">
-              <strong>2. iPhone 自带「文件」App 局域网直读（Windows SMB）</strong>
+              <strong>
+                {isEn
+                  ? '2. Native iOS Files App Direct Read (Windows SMB)'
+                  : '2. iPhone 自带「文件」App 局域网直读（Windows SMB）'}
+              </strong>
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => void copyText(smbUrl, 'SMB 地址')}
+                onClick={() => void copyText(smbUrl, isEn ? 'SMB URL' : 'SMB 地址')}
               >
-                复制 {smbUrl}
+                {isEn ? `Copy ${smbUrl}` : `复制 ${smbUrl}`}
               </button>
             </div>
-            <p>
-              iOS 自带「文件 → 连接服务器」仅支持 <code>smb://</code> 协议（由 Windows 系统文件共享提供，独立于本软件 HTTP 端口）：右键电脑同步文件夹开启 Windows 共享后，在手机输入 <code>{smbUrl}</code> 并登录 Windows 账号，即可直读收发文件（发往手机的文件自动同步在 <code>发往手机/</code> 子目录）。
-            </p>
+            {isEn ? (
+              <p>
+                iOS Files → <em>Connect to Server</em> uses native Windows <code>smb://</code> sharing: enable Windows Sharing on your sync folder, connect to <code>{smbUrl}</code> on iPhone, and browse directly (outbound files mirror into the <code>发往手机/</code> subfolder).
+              </p>
+            ) : (
+              <p>
+                iOS 自带「文件 → 连接服务器」仅支持 <code>smb://</code> 协议（由 Windows 系统文件共享提供，独立于本软件 HTTP 端口）：右键电脑同步文件夹开启 Windows 共享后，在手机输入 <code>{smbUrl}</code> 并登录 Windows 账号，即可直读收发文件（发往手机的文件自动同步在 <code>发往手机/</code> 子目录）。
+              </p>
+            )}
           </div>
 
           {guide && status?.listening_lan && (
             <div className="guide-compact-item">
               <div className="guide-compact-header">
-                <strong>3. 第三方 WebDAV 客户端（Documents / Owlfiles / Mac 访达）</strong>
+                <strong>
+                  {isEn
+                    ? '3. Third-Party WebDAV Clients (Documents / Owlfiles / macOS Finder)'
+                    : '3. 第三方 WebDAV 客户端（Documents / Owlfiles / Mac 访达）'}
+                </strong>
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  onClick={() => void copyText(guide.webdav_endpoint, 'WebDAV 地址')}
+                  onClick={() =>
+                    void copyText(guide.webdav_endpoint, isEn ? 'WebDAV URL' : 'WebDAV 地址')
+                  }
                 >
-                  复制 WebDAV 地址
+                  {isEn ? 'Copy WebDAV URL' : '复制 WebDAV 地址'}
                 </button>
               </div>
-              <p>
-                地址 <code>{guide.webdav_endpoint}</code>，用户名 <code>{guide.webdav_username}</code>，密码填写设备凭据。
-              </p>
+              {isEn ? (
+                <p>
+                  Server <code>{guide.webdav_endpoint}</code>, username <code>{guide.webdav_username}</code>, password = device token.
+                </p>
+              ) : (
+                <p>
+                  地址 <code>{guide.webdav_endpoint}</code>，用户名 <code>{guide.webdav_username}</code>，密码填写设备凭据。
+                </p>
+              )}
             </div>
           )}
 
@@ -775,11 +935,16 @@ export function SettingsPane({
               onSubmit={e => {
                 e.preventDefault()
                 if (barkDraft.trim() !== settings.bark_url.trim()) {
-                  void applyPatch({ bark_url: barkDraft.trim() }, '已保存 Bark 配置')
+                  void applyPatch(
+                    { bark_url: barkDraft.trim() },
+                    isEn ? 'Saved Bark push URL' : '已保存 Bark 配置',
+                  )
                 }
               }}
             >
-              <label htmlFor="bark-url-input">Bark 推送地址（可选）</label>
+              <label htmlFor="bark-url-input">
+                {isEn ? 'Bark Push URL (Optional)' : 'Bark 推送地址（可选）'}
+              </label>
               <input
                 id="bark-url-input"
                 className="text-input"
@@ -792,7 +957,7 @@ export function SettingsPane({
                 className="btn btn-secondary"
                 disabled={barkDraft.trim() === settings.bark_url.trim()}
               >
-                保存
+                {isEn ? 'Save' : '保存'}
               </button>
             </form>
 
@@ -801,11 +966,16 @@ export function SettingsPane({
               onSubmit={e => {
                 e.preventDefault()
                 if (tailscaleDraft.trim() !== settings.tailscale_domain.trim()) {
-                  void applyPatch({ tailscale_domain: tailscaleDraft.trim() }, '已保存跨网域名')
+                  void applyPatch(
+                    { tailscale_domain: tailscaleDraft.trim() },
+                    isEn ? 'Saved Tailscale domain' : '已保存跨网域名',
+                  )
                 }
               }}
             >
-              <label htmlFor="ts-domain-input">Tailscale 域名（可选）</label>
+              <label htmlFor="ts-domain-input">
+                {isEn ? 'Tailscale Domain (Optional)' : 'Tailscale 域名（可选）'}
+              </label>
               <input
                 id="ts-domain-input"
                 className="text-input"
@@ -818,7 +988,7 @@ export function SettingsPane({
                 className="btn btn-secondary"
                 disabled={tailscaleDraft.trim() === settings.tailscale_domain.trim()}
               >
-                保存
+                {isEn ? 'Save' : '保存'}
               </button>
             </form>
           </div>

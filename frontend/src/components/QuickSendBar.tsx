@@ -1,8 +1,10 @@
 import React, { memo, useCallback, useRef, useState } from 'react'
 import { apiFetch, formatError, type TransferItem } from '../api'
+import { getDict, type UiLang } from '../i18n'
 import { Icon } from '../icons'
 
 interface QuickSendBarProps {
+  lang: UiLang
   onSent: (created: TransferItem) => void
   onPickFiles: () => void
   notify: (msg: string) => void
@@ -17,10 +19,12 @@ const SUPPORTS_FIELD_SIZING =
   typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content')
 
 export const QuickSendBar = memo(function QuickSendBar({
+  lang,
   onSent,
   onPickFiles,
   notify,
 }: QuickSendBarProps) {
+  const t = getDict(lang)
   const [draft, setDraft] = useState('')
   const [focused, setFocused] = useState(false)
   const [sending, setSending] = useState(false)
@@ -62,13 +66,13 @@ export const QuickSendBar = memo(function QuickSendBar({
         }
       }
       onSent(created)
-      notify('已发往手机队列')
+      notify(t.quickSentToast)
     } catch (err) {
       notify(formatError(err))
     } finally {
       setSending(false)
     }
-  }, [draft, notify, onSent, sending])
+  }, [draft, notify, onSent, sending, t.quickSentToast])
 
   const hasText = draft.trim().length > 0
 
@@ -79,7 +83,7 @@ export const QuickSendBar = memo(function QuickSendBar({
           ref={textareaRef}
           rows={1}
           value={draft}
-          aria-label="发文字或链接到手机"
+          aria-label={t.quickSendAria}
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
           onChange={e => {
@@ -93,7 +97,7 @@ export const QuickSendBar = memo(function QuickSendBar({
               void submit()
             }
           }}
-          placeholder="发文字或链接到手机…"
+          placeholder={t.quickSendPlaceholder}
         />
         {hasText ? (
           <button
@@ -102,16 +106,16 @@ export const QuickSendBar = memo(function QuickSendBar({
             disabled={sending}
             onClick={() => void submit()}
           >
-            {sending ? '发送中' : '发送'}
+            {sending ? t.quickSendingBtn : t.quickSendBtn}
           </button>
         ) : (
-          focused && <kbd className="quick-send-hint">Enter 发送 · Shift+Enter 换行</kbd>
+          focused && <kbd className="quick-send-hint">{t.quickSendHint}</kbd>
         )}
       </div>
 
       <button type="button" className="btn btn-secondary quick-file-btn" onClick={onPickFiles}>
         <Icon name="plus" size={14} />
-        发文件
+        {t.quickSendFileBtn}
       </button>
     </div>
   )

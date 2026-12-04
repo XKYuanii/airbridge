@@ -607,22 +607,46 @@ pub fn ensure_clean_named_file(item: &TransferItem, staging_dir: &Path) -> Resul
     Ok(clean_target)
 }
 
+pub fn detect_system_ui_language() -> &'static str {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    // PRIMARYLANGID(langid) == LANG_CHINESE (0x04) covers Simplified & Traditional Chinese Windows UIs
+    let lang_id = unsafe { GetUserDefaultUILanguage() };
+    if (lang_id & 0x03ff) == 0x04 {
+        "zh"
+    } else {
+        "en"
+    }
+}
+
 pub fn copy_transfer_to_system_clipboard(
     owner_hwnd_raw: isize,
     item: &TransferItem,
     preview_png: &Path,
     staging_dir: &Path,
     mode: &str,
+    is_en: bool,
 ) -> Result<String, String> {
     if mode == "text" || item.kind == "text" || (mode == "auto" && item.kind == "code" && item.text_content.is_some()) {
         let content = if let Some(t) = &item.text_content {
             t.clone()
         } else {
-            std::fs::read_to_string(&item.stored_path)
-                .map_err(|e| format!("读取文本失败：{e}"))?
+            std::fs::read_to_string(&item.stored_path).map_err(|e| {
+                if is_en {
+                    format!("Failed to read text: {e}")
+                } else {
+                    format!("读取文本失败：{e}")
+                }
+            })?
         };
         set_clipboard_data_blocks(owner_hwnd_raw, Some(&content), None, None)?;
-        return Ok("已复制文本到剪贴板".into());
+        return Ok(if is_en {
+            "Copied text to clipboard".into()
+        } else {
+            "已复制文本到剪贴板".into()
+        });
     }
 
     let named_file = ensure_clean_named_file(item, staging_dir)?;
@@ -631,12 +655,20 @@ pub fn copy_transfer_to_system_clipboard(
         if let Some((rgba, w, h)) = load_rgba_for_clipboard(Path::new(&item.stored_path), preview_png) {
             let dib = build_cf_dib_bgra(&rgba, w, h);
             set_clipboard_data_blocks(owner_hwnd_raw, None, Some(&dib), Some(&named_file))?;
-            return Ok("已复制图像到剪贴板".into());
+            return Ok(if is_en {
+                "Copied image to clipboard".into()
+            } else {
+                "已复制图像到剪贴板".into()
+            });
         }
     }
 
     set_clipboard_data_blocks(owner_hwnd_raw, None, None, Some(&named_file))?;
-    Ok(format!("已复制「{}」到剪贴板", item.name))
+    Ok(if is_en {
+        format!("Copied \"{}\" to clipboard", item.name)
+    } else {
+        format!("已复制「{}」到剪贴板", item.name)
+    })
 }
 
 fn load_rgba_for_clipboard(stored_path: &Path, preview_png: &Path) -> Option<(Vec<u8>, u32, u32)> {

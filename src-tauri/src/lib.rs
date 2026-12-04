@@ -242,15 +242,16 @@ fn window_hwnd_isize(window: &WebviewWindow) -> isize {
 #[tauri::command]
 fn get_runtime_info(state: State<DesktopState>) -> RuntimeInfo {
     let (_, port) = state.app_state.controller.current_binding();
-    let save_dir = state
+    let (save_dir, language) = state
         .app_state
         .db
         .get_settings()
-        .map(|s| s.save_dir)
-        .unwrap_or_else(|_| state.info.save_dir.clone());
+        .map(|s| (s.save_dir, s.language))
+        .unwrap_or_else(|_| (state.info.save_dir.clone(), state.info.language.clone()));
     RuntimeInfo {
         backend_url: format!("http://127.0.0.1:{port}"),
         save_dir,
+        language,
         ..state.info.clone()
     }
 }
@@ -383,20 +384,45 @@ async fn copy_transfer_to_clipboard(
     window: WebviewWindow,
     state: State<'_, DesktopState>,
 ) -> Result<String, String> {
+    let is_en = state
+        .app_state
+        .db
+        .get_settings()
+        .map(|s| s.language == "en")
+        .unwrap_or(false);
     let item = state
         .app_state
         .db
         .get_transfer(&transfer_id)?
-        .ok_or_else(|| "文件记录不存在".to_string())?;
+        .ok_or_else(|| {
+            if is_en {
+                "Transfer record not found".to_string()
+            } else {
+                "文件记录不存在".to_string()
+            }
+        })?;
     let preview_png = state.app_state.engine.preview_path_for(&item.sha256);
     let staging = state.app_state.engine.staging_dir();
     let hwnd = window_hwnd_isize(&window);
     let mode_str = mode.unwrap_or_else(|| "auto".to_string());
     tokio::task::spawn_blocking(move || {
-        win_shell::copy_transfer_to_system_clipboard(hwnd, &item, &preview_png, &staging, &mode_str)
+        win_shell::copy_transfer_to_system_clipboard(
+            hwnd,
+            &item,
+            &preview_png,
+            &staging,
+            &mode_str,
+            is_en,
+        )
     })
     .await
-    .map_err(|e| format!("复制任务异常：{e}"))?
+    .map_err(|e| {
+        if is_en {
+            format!("Clipboard task failed: {e}")
+        } else {
+            format!("复制任务异常：{e}")
+        }
+    })?
 }
 
 #[tauri::command]
@@ -436,8 +462,19 @@ fn open_save_dir(state: State<DesktopState>) -> Result<(), String> {
 
 #[tauri::command]
 async fn pick_save_dir(window: WebviewWindow, state: State<'_, DesktopState>) -> Result<Option<String>, String> {
+    let is_en = state
+        .app_state
+        .db
+        .get_settings()
+        .map(|s| s.language == "en")
+        .unwrap_or(false);
+    let dialog_title = if is_en {
+        "Select Default Inbound Save Folder"
+    } else {
+        "选择手机来件默认保存文件夹"
+    };
     let hwnd = window_hwnd_isize(&window);
-    let picked = tokio::task::spawn_blocking(move || win_shell::pick_folder_dialog(hwnd, "选择手机来件默认保存文件夹"))
+    let picked = tokio::task::spawn_blocking(move || win_shell::pick_folder_dialog(hwnd, dialog_title))
         .await
         .map_err(|e| e.to_string())??;
 
@@ -462,8 +499,19 @@ async fn pick_outbox_files(
     window: WebviewWindow,
     state: State<'_, DesktopState>,
 ) -> Result<Vec<TransferItem>, String> {
+    let is_en = state
+        .app_state
+        .db
+        .get_settings()
+        .map(|s| s.language == "en")
+        .unwrap_or(false);
+    let dialog_title = if is_en {
+        "Select Files to Send to iPhone"
+    } else {
+        "选择发往 iPhone 的文件"
+    };
     let hwnd = window_hwnd_isize(&window);
-    let paths = tokio::task::spawn_blocking(move || win_shell::pick_multiple_files_dialog(hwnd, "选择发往 iPhone 的文件"))
+    let paths = tokio::task::spawn_blocking(move || win_shell::pick_multiple_files_dialog(hwnd, dialog_title))
         .await
         .map_err(|e| e.to_string())??;
 
@@ -540,6 +588,56 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn build_tray_menu_for_lang(
+    app: &AppHandle,
+    is_en: bool,
+) -> tauri::Result<(tauri::menu::Menu<tauri::Wry>, &'static str)> {
+    let (open_lbl, folder_lbl, quit_lbl, tip) = if is_en {
+        (
+            "Open AirBridge",
+            "Open Save Folder",
+            "Quit AirBridge",
+            "AirBridge · Ready for iPhone Sync",
+        )
+    } else {
+        (
+            "打开隔空快传",
+            "打开来件保存目录",
+            "退出隔空快传",
+            "隔空快传 · iPhone 静默互通就绪",
+        )
+    };
+    let menu = MenuBuilder::new(app)
+        .text("open", open_lbl)
+        .text("folder", folder_lbl)
+        .separator()
+        .text("quit", quit_lbl)
+        .build()?;
+    Ok((menu, tip))
+}
+
+#[tauri::command]
+fn sync_native_language(lang: String, app: AppHandle) -> Result<(), String> {
+    let is_en = lang == "en";
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.set_title(if is_en { "AirBridge" } else { "隔空快传" });
+    }
+    if let Some(cap_win) = app.get_webview_window("capsule") {
+        let _ = cap_win.set_title(if is_en {
+            "AirBridge Notification"
+        } else {
+            "隔空快传通知"
+        });
+    }
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        if let Ok((menu, tip)) = build_tray_menu_for_lang(&app, is_en) {
+            let _ = tray.set_menu(Some(menu));
+            let _ = tray.set_tooltip(Some(tip));
+        }
+    }
+    Ok(())
+}
+
 pub fn run() {
     if env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
         env::set_var(
@@ -597,6 +695,7 @@ pub fn run() {
                         .and_then(|w| w.hwnd().ok())
                         .map(|h| h.0 as isize)
                         .unwrap_or(0);
+                    let is_en = settings.language == "en";
                     let clipboard_copied = if settings.auto_clipboard {
                         win_shell::copy_transfer_to_system_clipboard(
                             main_hwnd,
@@ -604,6 +703,7 @@ pub fn run() {
                             &preview_png,
                             &staging,
                             "auto",
+                            is_en,
                         )
                         .is_ok()
                     } else {
@@ -618,6 +718,7 @@ pub fn run() {
                                 item,
                                 theme_mode: settings.theme_mode,
                                 palette: settings.palette,
+                                language: settings.language,
                                 auto_clipboard: settings.auto_clipboard,
                                 clipboard_copied,
                             };
@@ -674,12 +775,14 @@ pub fn run() {
                 })
                 .expect("无法启动本地传输引擎");
 
+            let init_is_en = initial_settings.language == "en";
             let runtime_info = RuntimeInfo {
                 backend_url: format!("http://127.0.0.1:{actual_port}"),
                 instance_token,
                 app_version: env!("CARGO_PKG_VERSION"),
                 data_dir: data_dir.clone(),
                 save_dir: initial_settings.save_dir.clone(),
+                language: initial_settings.language.clone(),
                 mdns_host,
                 is_tauri: true,
             };
@@ -693,6 +796,9 @@ pub fn run() {
 
             // Style windows (Windows 11 rounded corners + Mica + non-activating capsule)
             if let Some(main_win) = app.get_webview_window("main") {
+                if init_is_en {
+                    let _ = main_win.set_title("AirBridge");
+                }
                 if let Ok(hwnd) = main_win.hwnd() {
                     win_shell::apply_apple_like_window_style(hwnd.0 as isize, false);
                 }
@@ -702,22 +808,20 @@ pub fn run() {
                 }
             }
             if let Some(cap_win) = app.get_webview_window("capsule") {
+                if init_is_en {
+                    let _ = cap_win.set_title("AirBridge Notification");
+                }
                 if let Ok(hwnd) = cap_win.hwnd() {
                     win_shell::apply_apple_like_window_style(hwnd.0 as isize, true);
                 }
             }
 
             // Setup System Tray
-            let tray_menu = MenuBuilder::new(app)
-                .text("open", "打开隔空快传")
-                .text("folder", "打开来件保存目录")
-                .separator()
-                .text("quit", "退出隔空快传")
-                .build()?;
+            let (tray_menu, tray_tip) = build_tray_menu_for_lang(&handle, init_is_en)?;
 
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&tray_menu)
-                .tooltip("隔空快传 · iPhone 静默互通就绪")
+                .tooltip(tray_tip)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => focus_main_window(app, None),
@@ -825,6 +929,7 @@ pub fn run() {
             import_dropped_paths,
             get_autostart,
             set_autostart,
+            sync_native_language,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AirBridge application");

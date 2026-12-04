@@ -1,12 +1,12 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  channelLabels,
   formatBytes,
   formatRelativeTime,
   mediaUrl,
   type TransferItem,
 } from '../api'
 import { isTauriDesktop, startNativeFileDrag } from '../desktop'
+import { CHANNEL_LABELS, getDict, type UiLang } from '../i18n'
 import { Icon, kindIconName, type IconName } from '../icons'
 import { useAnimatedPresence } from '../motion'
 
@@ -32,14 +32,15 @@ const COLGROUP_5 = (
   </colgroup>
 )
 
-function formatSourceSubline(item: TransferItem): string {
-  const ch = channelLabels[item.channel] || item.channel
+function formatSourceSubline(item: TransferItem, lang: UiLang): string {
+  const t = getDict(lang)
+  const ch = CHANNEL_LABELS[lang][item.channel] || item.channel
   if (item.direction === 'outbound') {
-    return item.channel === 'desktop' ? '本机投送' : `本机 · ${ch}`
+    return item.channel === 'desktop' ? t.localSendSource : `${t.localPrefix} · ${ch}`
   }
   const rawDev = (item.device_name || '').trim()
   if (!rawDev) {
-    return item.channel === 'desktop' ? '本机投送' : ch
+    return item.channel === 'desktop' ? t.localSendSource : ch
   }
   return rawDev === ch ? rawDev : `${rawDev} · ${ch}`
 }
@@ -54,27 +55,39 @@ interface CachedItemMeta {
   iconName: IconName
 }
 
-const itemMetaCache = new WeakMap<TransferItem, CachedItemMeta>()
+// Language-isolated O(1) WeakMaps: switching language never mixes cached strings and never iterates 4,096 items!
+const itemMetaCacheZh = new WeakMap<TransferItem, CachedItemMeta>()
+const itemMetaCacheEn = new WeakMap<TransferItem, CachedItemMeta>()
 
-function getItemMeta(item: TransferItem): CachedItemMeta {
-  let meta = itemMetaCache.get(item)
+function getItemMeta(item: TransferItem, lang: UiLang): CachedItemMeta {
+  const cache = lang === 'en' ? itemMetaCacheEn : itemMetaCacheZh
+  let meta = cache.get(item)
   if (!meta) {
+    const t = getDict(lang)
     const sizeLabel = formatBytes(item.size_bytes)
     const isPendingOut = item.direction === 'outbound' && !item.acknowledged_at
     const statusLabel =
-      item.direction === 'inbound' ? '来件' : item.acknowledged_at ? '已接收' : '待手机收'
+      item.direction === 'inbound'
+        ? t.statusInbound
+        : item.acknowledged_at
+          ? t.statusReceived
+          : t.statusPendingOut
     const dirShort =
-      item.direction === 'inbound' ? '来件' : item.acknowledged_at ? '已收' : '发往手机'
+      item.direction === 'inbound'
+        ? t.dirShortIn
+        : item.acknowledged_at
+          ? t.dirShortAck
+          : t.dirShortOut
     meta = {
       sizeLabel,
-      sourceSubline: formatSourceSubline(item),
+      sourceSubline: formatSourceSubline(item, lang),
       snippet120: (item.text_content ?? item.text_preview ?? '').slice(0, 120),
       isPendingOut,
       statusLabel,
       subMetaAll: `${sizeLabel} · ${dirShort}`,
       iconName: kindIconName(item.kind),
     }
-    itemMetaCache.set(item, meta)
+    cache.set(item, meta)
   }
   return meta
 }
@@ -92,6 +105,7 @@ interface ItemRowHandlers {
 
 interface GridTileCardProps {
   item: TransferItem
+  lang: UiLang
   selected: boolean
   isTabStop: boolean
   kbdFocused: boolean
@@ -103,6 +117,7 @@ interface GridTileCardProps {
 
 const GridTileCard = memo(function GridTileCard({
   item,
+  lang,
   selected,
   isTabStop,
   kbdFocused,
@@ -111,9 +126,10 @@ const GridTileCard = memo(function GridTileCard({
   baseUrl,
   handlers,
 }: GridTileCardProps) {
+  const t = getDict(lang)
   const [hoveredItemId, setHoveredItemId] = useState<string | null>(null)
   const hovered = hoveredItemId === item.id
-  const meta = getItemMeta(item)
+  const meta = getItemMeta(item, lang)
   const actionVisible = !multiActive && (hovered || kbdFocused)
   const showImg = item.kind === 'image' && item.has_preview && Boolean(baseUrl)
   const subMetaLabel = showDirInSub ? meta.subMetaAll : meta.sizeLabel
@@ -139,7 +155,7 @@ const GridTileCard = memo(function GridTileCard({
             type="button"
             tabIndex={-1}
             className={`select-check${selected ? ' checked' : ''}`}
-            aria-label={`${selected ? '取消选中' : '选中'} ${item.name}`}
+            aria-label={`${selected ? t.dockDeselectAll : t.selectBtn} ${item.name}`}
             onClick={e => handlers.onCheckToggle(e, item.id)}
           >
             <Icon name="check" size={11} />
@@ -168,8 +184,8 @@ const GridTileCard = memo(function GridTileCard({
 
         {(meta.isPendingOut || item.pinned) && (
           <div className="tile-badges">
-            {meta.isPendingOut && <span className="dir-tag outbound">待收</span>}
-            {item.pinned && <span className="dir-tag">置顶</span>}
+            {meta.isPendingOut && <span className="dir-tag outbound">{t.badgePending}</span>}
+            {item.pinned && <span className="dir-tag">{t.badgePinned}</span>}
           </div>
         )}
 
@@ -178,8 +194,8 @@ const GridTileCard = memo(function GridTileCard({
             <button
               type="button"
               className="tile-action-btn"
-              title="复制 (Ctrl+C)"
-              aria-label={`复制 ${item.name}`}
+              title={`${t.qlCopyGeneric} (Ctrl+C)`}
+              aria-label={`${t.qlCopyGeneric} ${item.name}`}
               onClick={e => {
                 e.stopPropagation()
                 handlers.onCopy(item)
@@ -190,8 +206,8 @@ const GridTileCard = memo(function GridTileCard({
             <button
               type="button"
               className="tile-action-btn"
-              title="快速查看 (Space)"
-              aria-label={`快速查看 ${item.name}`}
+              title={`${t.ctxQuickLook} (Space)`}
+              aria-label={`${t.ctxQuickLook} ${item.name}`}
               onClick={e => {
                 e.stopPropagation()
                 handlers.onQuickLook(item)
@@ -209,7 +225,7 @@ const GridTileCard = memo(function GridTileCard({
         </div>
         <div className="tile-sub">
           <span>{subMetaLabel}</span>
-          <span>{formatRelativeTime(item.created_at)}</span>
+          <span>{formatRelativeTime(item.created_at, lang)}</span>
         </div>
       </div>
     </div>
@@ -218,6 +234,7 @@ const GridTileCard = memo(function GridTileCard({
 
 interface ListRowItemProps {
   item: TransferItem
+  lang: UiLang
   selected: boolean
   isTabStop: boolean
   isLastRow: boolean
@@ -230,6 +247,7 @@ interface ListRowItemProps {
 
 const ListRowItem = memo(function ListRowItem({
   item,
+  lang,
   selected,
   isTabStop,
   isLastRow,
@@ -239,9 +257,10 @@ const ListRowItem = memo(function ListRowItem({
   baseUrl,
   handlers,
 }: ListRowItemProps) {
+  const t = getDict(lang)
   const [hoveredItemId, setHoveredItemId] = useState<string | null>(null)
   const hovered = hoveredItemId === item.id
-  const meta = getItemMeta(item)
+  const meta = getItemMeta(item, lang)
   const actionVisible = !multiActive && (hovered || kbdFocused)
   const showImg = item.kind === 'image' && item.has_preview && Boolean(baseUrl)
 
@@ -265,7 +284,7 @@ const ListRowItem = memo(function ListRowItem({
             type="button"
             tabIndex={-1}
             className={`row-check-btn${selected ? ' checked' : ''}`}
-            aria-label={`${selected ? '取消选中' : '选中'} ${item.name}`}
+            aria-label={`${selected ? t.dockDeselectAll : t.selectBtn} ${item.name}`}
             onClick={e => handlers.onCheckToggle(e, item.id)}
           >
             <Icon name="check" size={11} />
@@ -309,8 +328,8 @@ const ListRowItem = memo(function ListRowItem({
             <button
               type="button"
               className="icon-btn compact"
-              title="复制 (Ctrl+C)"
-              aria-label={`复制 ${item.name}`}
+              title={`${t.qlCopyGeneric} (Ctrl+C)`}
+              aria-label={`${t.qlCopyGeneric} ${item.name}`}
               onClick={e => {
                 e.stopPropagation()
                 handlers.onCopy(item)
@@ -321,8 +340,8 @@ const ListRowItem = memo(function ListRowItem({
             <button
               type="button"
               className="icon-btn compact"
-              title="快速查看 (Space)"
-              aria-label={`快速查看 ${item.name}`}
+              title={`${t.ctxQuickLook} (Space)`}
+              aria-label={`${t.ctxQuickLook} ${item.name}`}
               onClick={e => {
                 e.stopPropagation()
                 handlers.onQuickLook(item)
@@ -332,7 +351,7 @@ const ListRowItem = memo(function ListRowItem({
             </button>
           </div>
         ) : (
-          <span className="row-time-label">{formatRelativeTime(item.created_at)}</span>
+          <span className="row-time-label">{formatRelativeTime(item.created_at, lang)}</span>
         )}
       </td>
     </tr>
@@ -341,6 +360,7 @@ const ListRowItem = memo(function ListRowItem({
 
 interface TransferViewsProps {
   items: TransferItem[]
+  lang: UiLang
   viewMode: 'grid' | 'list'
   navScope?: 'all' | 'inbound' | 'outbound' | 'archived'
   selectedIds: Set<string>
@@ -371,6 +391,7 @@ interface TransferViewsProps {
 
 export const TransferViews = memo(function TransferViews({
   items,
+  lang,
   viewMode,
   navScope = 'all',
   selectedIds,
@@ -398,6 +419,7 @@ export const TransferViews = memo(function TransferViews({
   onBatchArchive,
   onBatchDelete,
 }: TransferViewsProps) {
+  const t = getDict(lang)
   const [ctxOpen, setCtxOpen] = useState(false)
   const [ctxData, setCtxData] = useState<{ x: number; y: number; item: TransferItem } | null>(null)
   const [ctxPos, setCtxPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 })
@@ -827,7 +849,7 @@ export const TransferViews = memo(function TransferViews({
               className="finder-grid"
               role="listbox"
               aria-multiselectable="true"
-              aria-label="传输项目网格"
+              aria-label={t.viewGrid}
               style={{
                 transform: `translate3d(0, ${gridTopPad}px, 0)`,
                 willChange: 'transform',
@@ -837,6 +859,7 @@ export const TransferViews = memo(function TransferViews({
                 <GridTileCard
                   key={idx}
                   item={item}
+                  lang={lang}
                   selected={selectedIds.has(item.id)}
                   isTabStop={item.id === effectiveTabStopId}
                   kbdFocused={kbdFocusedId === item.id}
@@ -854,12 +877,13 @@ export const TransferViews = memo(function TransferViews({
             className="finder-grid"
             role="listbox"
             aria-multiselectable="true"
-            aria-label="传输项目网格"
+            aria-label={t.viewGrid}
           >
             {renderedItems.map(item => (
               <GridTileCard
                 key={item.id}
                 item={item}
+                lang={lang}
                 selected={selectedIds.has(item.id)}
                 isTabStop={item.id === effectiveTabStopId}
                 kbdFocused={kbdFocusedId === item.id}
@@ -882,18 +906,18 @@ export const TransferViews = memo(function TransferViews({
                     <button
                       type="button"
                       className={`row-check-btn${allSelected ? ' checked' : ''}`}
-                      aria-label="全选或取消全选当前列表"
-                      title="全选 / 取消全选"
+                      aria-label={t.selectAllTitle}
+                      title={t.selectAllTitle}
                       onClick={onSelectAll}
                     >
                       <Icon name="check" size={11} />
                     </button>
                   </th>
                 )}
-                <th>名称</th>
-                <th style={{ width: 82 }}>状态</th>
-                <th style={{ width: 76 }}>大小</th>
-                <th style={{ width: 96, textAlign: 'right' }}>时间</th>
+                <th>{t.colName}</th>
+                <th style={{ width: 82 }}>{t.colStatus}</th>
+                <th style={{ width: 76 }}>{t.colSize}</th>
+                <th style={{ width: 96, textAlign: 'right' }}>{t.colTime}</th>
               </tr>
             </thead>
           </table>
@@ -901,7 +925,7 @@ export const TransferViews = memo(function TransferViews({
             <table
               className="finder-table"
               role="grid"
-              aria-label="传输项目列表"
+              aria-label={t.viewList}
               style={{
                 transform: `translate3d(0, ${listTopPad}px, 0)`,
                 willChange: 'transform',
@@ -913,6 +937,7 @@ export const TransferViews = memo(function TransferViews({
                   <ListRowItem
                     key={idx}
                     item={item}
+                    lang={lang}
                     selected={selectedIds.has(item.id)}
                     isTabStop={item.id === effectiveTabStopId}
                     isLastRow={listStart + idx === lastOverallIdx}
@@ -929,7 +954,7 @@ export const TransferViews = memo(function TransferViews({
         </div>
       ) : (
         <div className="finder-list-card">
-          <table className="finder-table" role="grid" aria-label="传输项目列表">
+          <table className="finder-table" role="grid" aria-label={t.viewList}>
             {colGroup}
             <thead>
               <tr>
@@ -938,18 +963,18 @@ export const TransferViews = memo(function TransferViews({
                     <button
                       type="button"
                       className={`row-check-btn${allSelected ? ' checked' : ''}`}
-                      aria-label="全选或取消全选当前列表"
-                      title="全选 / 取消全选"
+                      aria-label={t.selectAllTitle}
+                      title={t.selectAllTitle}
                       onClick={onSelectAll}
                     >
                       <Icon name="check" size={11} />
                     </button>
                   </th>
                 )}
-                <th>名称</th>
-                <th style={{ width: 82 }}>状态</th>
-                <th style={{ width: 76 }}>大小</th>
-                <th style={{ width: 96, textAlign: 'right' }}>时间</th>
+                <th>{t.colName}</th>
+                <th style={{ width: 82 }}>{t.colStatus}</th>
+                <th style={{ width: 76 }}>{t.colSize}</th>
+                <th style={{ width: 96, textAlign: 'right' }}>{t.colTime}</th>
               </tr>
             </thead>
             <tbody ref={tbodyRef}>
@@ -957,6 +982,7 @@ export const TransferViews = memo(function TransferViews({
                 <ListRowItem
                   key={item.id}
                   item={item}
+                  lang={lang}
                   selected={selectedIds.has(item.id)}
                   isTabStop={item.id === effectiveTabStopId}
                   isLastRow={idx === lastOverallIdx}
@@ -980,7 +1006,7 @@ export const TransferViews = memo(function TransferViews({
             disabled={loadingMore}
             onClick={onLoadMore}
           >
-            {loadingMore ? '正在加载…' : '加载更早记录'}
+            {loadingMore ? t.loadingMoreBtn : t.loadMoreBtn}
           </button>
         </div>
       )}
@@ -1007,9 +1033,11 @@ export const TransferViews = memo(function TransferViews({
                 }}
               >
                 <Icon name={isArchiveView ? 'unarchive' : 'archive'} size={14} />
-                {isArchiveView
-                  ? `批量移出归档 (${visibleSelectedCount} 项)`
-                  : `批量归档 (${visibleSelectedCount} 项)`}
+                {lang === 'en'
+                  ? `${isArchiveView ? 'Unarchive' : 'Archive'} (${visibleSelectedCount})`
+                  : isArchiveView
+                    ? `批量移出归档 (${visibleSelectedCount} 项)`
+                    : `批量归档 (${visibleSelectedCount} 项)`}
               </button>
               <div className="ctx-sep" />
               <button
@@ -1022,7 +1050,9 @@ export const TransferViews = memo(function TransferViews({
                 }}
               >
                 <Icon name="trash" size={14} />
-                批量删除 ({visibleSelectedCount} 项)
+                {lang === 'en'
+                  ? `Delete (${visibleSelectedCount})`
+                  : `批量删除 (${visibleSelectedCount} 项)`}
                 <small>Del</small>
               </button>
             </>
@@ -1039,7 +1069,7 @@ export const TransferViews = memo(function TransferViews({
                 }}
               >
                 <Icon name="eye" size={14} />
-                快速查看
+                {t.ctxQuickLook}
                 <small>Space</small>
               </button>
               <button
@@ -1053,7 +1083,7 @@ export const TransferViews = memo(function TransferViews({
                 }}
               >
                 <Icon name="copy" size={14} />
-                复制到剪贴板
+                {t.ctxCopy}
                 <small>Ctrl+C</small>
               </button>
               {isTauriDesktop() && (
@@ -1069,7 +1099,7 @@ export const TransferViews = memo(function TransferViews({
                     }}
                   >
                     <Icon name="folder" size={14} />
-                    在文件夹中显示
+                    {t.ctxReveal}
                   </button>
                   <button
                     type="button"
@@ -1082,7 +1112,7 @@ export const TransferViews = memo(function TransferViews({
                     }}
                   >
                     <Icon name="external" size={14} />
-                    使用默认应用打开
+                    {t.ctxOpenDefault}
                   </button>
                 </>
               )}
@@ -1098,7 +1128,7 @@ export const TransferViews = memo(function TransferViews({
                 }}
               >
                 <Icon name="pin" size={14} />
-                {ctxData.item.pinned ? '取消置顶' : '置顶'}
+                {ctxData.item.pinned ? t.ctxUnpin : t.ctxPin}
               </button>
               <button
                 type="button"
@@ -1111,7 +1141,7 @@ export const TransferViews = memo(function TransferViews({
                 }}
               >
                 <Icon name={ctxData.item.archived_at ? 'unarchive' : 'archive'} size={14} />
-                {ctxData.item.archived_at ? '移出归档' : '归档'}
+                {ctxData.item.archived_at ? t.ctxUnarchive : t.ctxArchive}
                 <small>E</small>
               </button>
               <div className="ctx-sep" />
@@ -1126,7 +1156,7 @@ export const TransferViews = memo(function TransferViews({
                 }}
               >
                 <Icon name="trash" size={14} />
-                删除记录
+                {t.ctxDelete}
                 <small>Del</small>
               </button>
             </>

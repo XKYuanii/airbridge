@@ -671,6 +671,12 @@ button:disabled {
   }
 }
 
+@media (max-width: 820px) {
+  .search-box {
+    width: clamp(92px, 12.5vw, 130px);
+  }
+}
+
 /* Equal-Width Pure-Transform Segmented Control */
 .segmented.segmented-equal {
   display: inline-grid;
@@ -2335,6 +2341,9 @@ button:disabled {
   font-weight: 550;
   color: var(--ink-secondary);
   line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .capsule-name {

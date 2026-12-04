@@ -1,4 +1,5 @@
 import { getRuntimeInfo, isTauriDesktop, refreshRuntimeInfo } from './desktop'
+import { getActiveUiLang, type UiLang } from './i18n'
 
 export interface TransferItem {
   id: string
@@ -28,6 +29,7 @@ export interface CapsulePayload extends TransferItem {
   notice_id?: number
   theme_mode?: 'system' | 'light' | 'dark'
   palette?: TraditionalPalette
+  language?: UiLang
   auto_clipboard?: boolean
   clipboard_copied?: boolean
 }
@@ -47,10 +49,10 @@ export const TRADITIONAL_PALETTES: Array<{
 }> = [
   { id: 'apple-blue', label: '海蓝', swatch: '#0071E3' },
   { id: 'apple-space', label: '深空', swatch: '#1C1C1E' },
-  { id: 'warm-paper', label: '墨绿', swatch: '#175C4A' },
-  { id: 'classic-cobalt', label: '钴蓝', swatch: '#2156B8' },
+  { id: 'warm-paper', label: '宣纸', swatch: '#175C4A' },
+  { id: 'classic-cobalt', label: '群青', swatch: '#2156B8' },
   { id: 'celadon-slate', label: '青灰', swatch: '#3A5870' },
-  { id: 'ink-graphite', label: '石墨', swatch: '#35393E' },
+  { id: 'ink-graphite', label: '水墨', swatch: '#35393E' },
 ]
 
 export interface AppSettings {
@@ -63,6 +65,7 @@ export interface AppSettings {
   save_dir: string
   theme_mode: 'system' | 'light' | 'dark'
   palette: TraditionalPalette
+  language?: UiLang
   bark_url: string
   tailscale_domain: string
   webdav_enabled: boolean
@@ -151,7 +154,7 @@ export class ApiError extends Error {
 export function formatError(err: unknown): string {
   if (err instanceof Error) return err.message
   if (typeof err === 'string') return err
-  return '操作失败，请稍后重试'
+  return getActiveUiLang() === 'en' ? 'Action failed, please try again' : '操作失败，请稍后重试'
 }
 
 let cachedDesktopApiBase: { base: string; headers: Record<string, string> } | null = null
@@ -195,7 +198,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     credentials: isTauriDesktop() ? 'omit' : 'same-origin',
   })
   if (!res.ok) {
-    let detail = `请求失败 (${res.status})`
+    let detail = getActiveUiLang() === 'en' ? `Request failed (${res.status})` : `请求失败 (${res.status})`
     try {
       const json = await res.json()
       if (json && typeof json.detail === 'string') detail = json.detail
@@ -215,7 +218,10 @@ export async function fetchTransferFullText(id: string): Promise<string> {
     credentials: isTauriDesktop() ? 'omit' : 'same-origin',
   })
   if (!res.ok) {
-    throw new ApiError(res.status, `加载完整文本失败 (${res.status})`)
+    throw new ApiError(
+      res.status,
+      getActiveUiLang() === 'en' ? `Failed to load full text (${res.status})` : `加载完整文本失败 (${res.status})`,
+    )
   }
   return res.text()
 }
@@ -362,18 +368,31 @@ export async function uploadFilesWithProgress(
       if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total)
     }
     xhr.onload = () => {
+      const isEn = getActiveUiLang() === 'en'
       try {
         const body = JSON.parse(xhr.responseText || '{}')
         if (xhr.status >= 200 && xhr.status < 300) {
           resolve((body.items as TransferItem[]) || [])
         } else {
-          reject(new ApiError(xhr.status, body.detail || `上传失败 (${xhr.status})`))
+          reject(
+            new ApiError(
+              xhr.status,
+              body.detail || (isEn ? `Upload failed (${xhr.status})` : `上传失败 (${xhr.status})`),
+            ),
+          )
         }
       } catch {
-        reject(new Error(`解析服务器响应失败 (${xhr.status})`))
+        reject(new Error(isEn ? `Invalid server response (${xhr.status})` : `解析服务器响应失败 (${xhr.status})`))
       }
     }
-    xhr.onerror = () => reject(new Error('网络连接中断，请检查局域网连接'))
+    xhr.onerror = () =>
+      reject(
+        new Error(
+          getActiveUiLang() === 'en'
+            ? 'Network interrupted — please check your LAN connection'
+            : '网络连接中断，请检查局域网连接',
+        ),
+      )
 
     const form = new FormData()
     form.append('channel', isTauriDesktop() ? 'desktop' : 'pwa')
@@ -415,20 +434,27 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
 }
 
-// Reusable singleton ICU formatters + parsed ISO cache (200x faster than instantiating toLocale*String per row!)
-const TIME_FMT_ZH = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' })
+// Reusable singleton ICU formatters + parsed ISO cache (lazy per-language slots, 0 bulk re-format on switch!)
+const TIME_FMT_ZH = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 const DATE_TIME_FMT_ZH = new Intl.DateTimeFormat('zh-CN', {
   month: 'numeric',
   day: 'numeric',
   hour: '2-digit',
   minute: '2-digit',
+  hour12: false,
 })
+const TIME_FMT_EN = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false })
 
 interface ParsedIsoCacheEntry {
   ms: number
+  valid: boolean
   dayKey: number
-  timeStr: string
-  dateStr: string
+  month: number
+  day: number
+  timeZh?: string
+  dateZh?: string
+  timeEn?: string
+  dateEn?: string
 }
 
 const isoParseCache = new Map<string, ParsedIsoCacheEntry>()
@@ -445,7 +471,7 @@ function getTodayKey(nowMs: number): number {
   return cachedTodayKey
 }
 
-export function formatRelativeTime(iso: string): string {
+export function formatRelativeTime(iso: string, lang: UiLang = getActiveUiLang()): string {
   let entry = isoParseCache.get(iso)
   if (!entry) {
     const date = new Date(iso)
@@ -454,9 +480,10 @@ export function formatRelativeTime(iso: string): string {
     const dayKey = valid ? date.getFullYear() * 10000 + date.getMonth() * 100 + date.getDate() : -1
     entry = {
       ms: valid ? ms : 0,
+      valid,
       dayKey,
-      timeStr: valid ? TIME_FMT_ZH.format(date) : iso,
-      dateStr: valid ? DATE_TIME_FMT_ZH.format(date) : iso,
+      month: valid ? date.getMonth() + 1 : 1,
+      day: valid ? date.getDate() : 1,
     }
     if (isoParseCache.size >= 4096) {
       isoParseCache.clear()
@@ -464,15 +491,36 @@ export function formatRelativeTime(iso: string): string {
     isoParseCache.set(iso, entry)
   }
 
+  const isEn = lang === 'en'
   const nowMs = Date.now()
   const diffSec = Math.floor((nowMs - entry.ms) / 1000)
-  if (diffSec < 10) return '刚刚'
-  if (diffSec < 60) return `${diffSec} 秒前`
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`
-  if (entry.dayKey === getTodayKey(nowMs)) {
-    return entry.timeStr
+  if (diffSec < 10) return isEn ? 'Just now' : '刚刚'
+  if (diffSec < 60) return isEn ? `${diffSec}s ago` : `${diffSec} 秒前`
+  if (diffSec < 3600) {
+    const mins = Math.floor(diffSec / 60)
+    return isEn ? `${mins}m ago` : `${mins} 分钟前`
   }
-  return entry.dateStr
+
+  if (!entry.valid) return iso
+
+  if (entry.dayKey === getTodayKey(nowMs)) {
+    if (isEn) {
+      if (!entry.timeEn) entry.timeEn = TIME_FMT_EN.format(new Date(entry.ms))
+      return entry.timeEn
+    }
+    if (!entry.timeZh) entry.timeZh = TIME_FMT_ZH.format(new Date(entry.ms))
+    return entry.timeZh
+  }
+
+  if (isEn) {
+    if (!entry.dateEn) {
+      const t = entry.timeEn || (entry.timeEn = TIME_FMT_EN.format(new Date(entry.ms)))
+      entry.dateEn = `${entry.month}/${entry.day} ${t}`
+    }
+    return entry.dateEn
+  }
+  if (!entry.dateZh) entry.dateZh = DATE_TIME_FMT_ZH.format(new Date(entry.ms))
+  return entry.dateZh
 }
 
 export const channelLabels: Record<string, string> = {

@@ -9,8 +9,9 @@
   </p>
 
   <p>
-    <a href="https://github.com/XKYuanii/airbridge/releases/latest"><img src="https://img.shields.io/badge/Release-v1.3.0-0066CC?style=flat-square" alt="Release v1.3.0" /></a>
+    <a href="https://github.com/XKYuanii/airbridge/releases/latest"><img src="https://img.shields.io/badge/Release-v1.4.0-0066CC?style=flat-square" alt="Release v1.4.0" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-16181C?style=flat-square" alt="Windows 10/11" />
+    <img src="https://img.shields.io/badge/UI-简体中文%20%7C%20English-0A7D5A?style=flat-square" alt="Bilingual UI" />
     <img src="https://img.shields.io/badge/Core-Tauri%202%20%2B%20Rust-DEA584?style=flat-square" alt="Rust & Tauri 2" />
     <img src="https://img.shields.io/badge/Binary-11.4%20MB%20Single%20EXE-188038?style=flat-square" alt="11.4 MB Single Binary" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" /></a>
@@ -62,7 +63,8 @@
 - **系统级零依赖解码**：内置 Windows Imaging Component（`.HEIC / .HEIF` 原片直解）与 Direct2D / DirectWrite `Windows.Data.Pdf` 矢量光栅化引擎，无需安装第三方解码插件。
 - **按住拖拽平移 + 指针中心无级缩放**：针对横向电子发票、多页 PDF 与高分辨率图片定制 `PanZoomStage` 画布——打开即 `100%` 完整铺入窗口不裁边、无滚动条；拖拽与滚轮中途按 VSync 帧合并纯 GPU 变换（零 React 重渲染），停手 `180ms` 原地零跳变折算高清采样（坐标误差 `< 0.01px`），放大至 `300%+` 税号与印章依然锐利清晰。
 
-### 4. 纯正克制的原生桌面交互与双模主题
+### 4. 纯正克制的原生桌面交互、双语自适应与双模主题
+- **零开销中英双语自适应（`zh / en`）**：首次安装启动时通过 Win32 `GetUserDefaultUILanguage` 一次性检测系统界面语言并持久化落库，后续启动与运行期零额外检测开销；桌面「设置 → 外观与通用」与手机 `/drop` 页面均支持随时一键切换中英文（同步更新原生系统托盘菜单与窗口标题）。
 - **顶栏内联直发 & 居中系统对话框**：告别繁琐的二级发字遮罩弹窗，主界面顶栏粘贴文字按 `Enter` 即刻入队；点击「发文件」精确绑定顶层 `HWND` 居中唤起原生 `IFileOpenDialog`。
 - **6 套 WCAG AA 校准双模主题**：内置「海蓝、宣纸、群青、青灰、水墨、深空」六组浅/深双色板（支持跟随系统自动切换），全部次级与三级文本对比度严格校准至 `≥ 5.0:1`。
 

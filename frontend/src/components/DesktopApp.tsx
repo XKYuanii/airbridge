@@ -34,6 +34,7 @@ import {
   toggleMaximize,
 } from '../desktop'
 import { Icon } from '../icons'
+import { getActiveUiLang, getDict, normalizeLang, setActiveUiLang, type UiLang } from '../i18n'
 import { SlidingSegmented, useAnimatedPresence } from '../motion'
 import { QuickLook } from './QuickLook'
 import { QuickSendBar } from './QuickSendBar'
@@ -47,14 +48,7 @@ const PAGE_SIZE = 350
 const EMPTY_ITEMS: TransferItem[] = []
 const EMPTY_ID_SET: Set<string> = new Set()
 
-const KIND_OPTIONS: ReadonlyArray<readonly [KindFilter, string]> = [
-  ['all', '全部类型'],
-  ['image', '图片'],
-  ['video', '视频'],
-  ['pdf', 'PDF'],
-  ['text', '文本'],
-  ['other', '其他'],
-]
+const KIND_KEYS: ReadonlyArray<KindFilter> = ['all', 'image', 'video', 'pdf', 'text', 'other']
 
 function matchesActiveFilter(
   item: TransferItem,
@@ -132,6 +126,7 @@ export function DesktopApp() {
   const [fetchedQlItem, setFetchedQlItem] = useState<TransferItem | null>(null)
   const [closingQlItem, setClosingQlItem] = useState<TransferItem | null>(null)
   const [settings, setSettings] = useState<AppSettings | null>(null)
+  const [lang, setLang] = useState<UiLang>(() => getActiveUiLang())
   const [status, setStatus] = useState<ServerStatus | null>(null)
   const [baseUrl, setBaseUrl] = useState('')
   const [maximized, setMaximized] = useState(false)
@@ -273,7 +268,7 @@ export function DesktopApp() {
 
   useLayoutEffect(() => {
     measureSidebarPill()
-  }, [nav, measureSidebarPill])
+  }, [nav, lang, measureSidebarPill])
 
   // Decoupled Theme & Palette: theme_mode strictly governs light/dark, palette strictly governs accent/surface!
   useEffect(() => {
@@ -312,16 +307,30 @@ export function DesktopApp() {
     return run
   }, [])
 
+  const applySettingsState = useCallback((cfg: AppSettings) => {
+    if (cfg.language) {
+      const resolved = normalizeLang(cfg.language)
+      setActiveUiLang(resolved)
+      setLang(prev => (prev === resolved ? prev : resolved))
+    }
+    setSettings(cfg)
+  }, [])
+
   const loadStatusAndSettings = useCallback(async () => {
     const info = await getRuntimeInfo()
     setBaseUrl(info.backend_url)
+    if (info.language) {
+      const earlyLang = normalizeLang(info.language)
+      setActiveUiLang(earlyLang)
+      setLang(prev => (prev === earlyLang ? prev : earlyLang))
+    }
     const [st, cfg] = await Promise.all([
       apiFetch<ServerStatus>('/api/status'),
       apiFetch<AppSettings>('/api/settings'),
     ])
     setStatus(st)
-    setSettings(cfg)
-  }, [])
+    applySettingsState(cfg)
+  }, [applySettingsState])
 
   const fetchServerQuery = useCallback(
     async (
@@ -539,8 +548,12 @@ export function DesktopApp() {
             })
           } else if (msg.event === 'transfers_batch_changed') {
             void reconcileCurrentViewAndCounts()
-          } else if (msg.event === 'device_changed' || msg.event === 'settings_changed') {
+          } else if (msg.event === 'device_changed') {
             void loadStatusAndSettings()
+          } else if (msg.event === 'settings_changed') {
+            void apiFetch<AppSettings>('/api/settings')
+              .then(applySettingsState)
+              .catch(() => {})
           }
         } catch {
           // ignore
@@ -552,7 +565,7 @@ export function DesktopApp() {
       cancelled = true
       es?.close()
     }
-  }, [captureFirstVisibleAnchor, loadStatusAndSettings, reconcileCurrentViewAndCounts, refreshStatusOnly])
+  }, [applySettingsState, captureFirstVisibleAnchor, loadStatusAndSettings, reconcileCurrentViewAndCounts, refreshStatusOnly])
 
   // Tauri native events
   useEffect(() => {
@@ -590,7 +603,11 @@ export function DesktopApp() {
             }
             setSelectedIds(new Set([created[0].id]))
             setAnchorId(created[0].id)
-            notify(`已加入发往手机队列（${created.length} 项）`)
+            notify(
+              getActiveUiLang() === 'en'
+                ? `Queued ${created.length} file(s) for iPhone`
+                : `已加入发往手机队列（${created.length} 项）`,
+            )
           }
         })
         .catch(e => notify(formatError(e)))
@@ -740,7 +757,13 @@ export function DesktopApp() {
       .catch(err => {
         if (quickLookIdRef.current === targetId) {
           setQuickLookId(null)
-          notify(err instanceof ApiError && err.status === 404 ? '该文件记录已被删除' : formatError(err))
+          notify(
+            err instanceof ApiError && err.status === 404
+              ? getActiveUiLang() === 'en'
+                ? 'This transfer item has been deleted'
+                : '该文件记录已被删除'
+              : formatError(err),
+          )
         }
       })
   }, [fetchedQlItem?.id, liveQuickLookItem?.id, notify, quickLookId])
@@ -851,7 +874,8 @@ export function DesktopApp() {
         } else if (isTextLike) {
           const full = item.text_content ?? (await fetchTransferFullText(item.id))
           const ok = await copyTextCrossContext(full)
-          notify(ok ? '已复制到剪贴板' : '复制失败')
+          const dt = getDict(getActiveUiLang())
+          notify(ok ? dt.toastCopied : dt.toastCopyFailed)
         }
       } catch (e) {
         notify(formatError(e))
@@ -872,7 +896,9 @@ export function DesktopApp() {
           return next
         })
         void refreshStatusOnly().catch(() => {})
-        notify(`已删除「${item.name}」`)
+        notify(
+          getActiveUiLang() === 'en' ? `Deleted "${item.name}"` : `已删除「${item.name}」`,
+        )
       } catch (e) {
         notify(formatError(e))
       }
@@ -893,7 +919,8 @@ export function DesktopApp() {
               return b.id.localeCompare(a.id)
             }),
         )
-        notify(!item.pinned ? '已置顶' : '已取消置顶')
+        const dt = getDict(getActiveUiLang())
+        notify(!item.pinned ? dt.toastPinned : dt.toastUnpinned)
       } catch (e) {
         notify(formatError(e))
       }
@@ -918,7 +945,8 @@ export function DesktopApp() {
           return next
         })
         void refreshStatusOnly().catch(() => {})
-        notify(nextArchived ? '已归档' : '已移出归档')
+        const dt = getDict(getActiveUiLang())
+        notify(nextArchived ? dt.toastArchived : dt.toastUnarchived)
         return true
       } catch (e) {
         notify(formatError(e))
@@ -936,7 +964,16 @@ export function DesktopApp() {
         const res = await batchTransfers(archive ? 'archive' : 'unarchive', ids)
         setSelectedIds(new Set())
         setSelectionMode(false)
-        notify(archive ? `已归档 ${res.changed} 项` : `已移出归档 ${res.changed} 项`)
+        const isEnNow = getActiveUiLang() === 'en'
+        notify(
+          isEnNow
+            ? archive
+              ? `Archived ${res.changed} item(s)`
+              : `Unarchived ${res.changed} item(s)`
+            : archive
+              ? `已归档 ${res.changed} 项`
+              : `已移出归档 ${res.changed} 项`,
+        )
       } catch (e) {
         notify(formatError(e))
       }
@@ -952,20 +989,25 @@ export function DesktopApp() {
       if (quickLookId && ids.includes(quickLookId)) setQuickLookId(null)
       setSelectedIds(new Set())
       setSelectionMode(false)
-      notify(`已删除 ${res.changed} 项`)
+      notify(
+        getActiveUiLang() === 'en'
+          ? `Deleted ${res.changed} item(s)`
+          : `已删除 ${res.changed} 项`,
+      )
     } catch (e) {
       notify(formatError(e))
     }
   }, [notify, quickLookId, visibleSelectedItems])
 
   const handleArchiveVisibleProcessed = useCallback(async () => {
+    const isEnNow = getActiveUiLang() === 'en'
     if (!archivableVisibleIds.length) {
-      notify('当前视图暂无可归档的已处理项')
+      notify(getDict(getActiveUiLang()).toastNoProcessed)
       return
     }
     try {
       const res = await batchTransfers('archive', archivableVisibleIds)
-      notify(`已归档当前视图 ${res.changed} 项`)
+      notify(isEnNow ? `Archived ${res.changed} item(s)` : `已归档当前视图 ${res.changed} 项`)
     } catch (e) {
       notify(formatError(e))
     }
@@ -1024,7 +1066,11 @@ export function DesktopApp() {
           }
           setSelectedIds(new Set([created[0].id]))
           setAnchorId(created[0].id)
-          notify(`已加入发往手机队列（${created.length} 项）`)
+          notify(
+  getActiveUiLang() === 'en'
+    ? `Queued ${created.length} file(s) for iPhone`
+    : `已加入发往手机队列（${created.length} 项）`,
+)
         }
       } else {
         webFileInputRef.current?.click()
@@ -1198,7 +1244,11 @@ export function DesktopApp() {
               }
               setSelectedIds(new Set([created[0].id]))
               setAnchorId(created[0].id)
-              notify(`已将剪贴板文件加入发往手机（${created.length} 项）`)
+              notify(
+                getActiveUiLang() === 'en'
+                  ? `Queued ${created.length} clipboard file(s) for iPhone`
+                  : `已将剪贴板文件加入发往手机（${created.length} 项）`,
+              )
             }
           })
           .catch(err => notify(formatError(err)))
@@ -1220,7 +1270,7 @@ export function DesktopApp() {
             }
             setSelectedIds(new Set([created.id]))
             setAnchorId(created.id)
-            notify('已将剪贴板文本发往手机')
+            notify(getDict(getActiveUiLang()).toastClipTextSent)
           })
           .catch(err => notify(formatError(err)))
       }
@@ -1275,7 +1325,11 @@ export function DesktopApp() {
         }
         setSelectedIds(new Set([created[0].id]))
         setAnchorId(created[0].id)
-        notify(`已加入发往手机队列（${created.length} 项）`)
+        notify(
+  getActiveUiLang() === 'en'
+    ? `Queued ${created.length} file(s) for iPhone`
+    : `已加入发往手机队列（${created.length} 项）`,
+)
       }
     } catch (err) {
       notify(formatError(err))
@@ -1315,16 +1369,36 @@ export function DesktopApp() {
     [visibleSelectedItems],
   )
 
+  const t = getDict(lang)
+  const isEn = lang === 'en'
+
+  const kindLabelFor = (k: KindFilter): string => {
+    switch (k) {
+      case 'all':
+        return t.filterAllTypes
+      case 'image':
+        return t.filterImage
+      case 'video':
+        return t.filterVideo
+      case 'pdf':
+        return t.filterPdf
+      case 'text':
+        return t.filterText
+      default:
+        return t.filterOther
+    }
+  }
+
   const navTitle =
     nav === 'all'
-      ? '最近记录'
+      ? t.navRecentTitle
       : nav === 'inbound'
-        ? '手机来件'
+        ? t.navInbound
         : nav === 'outbound'
-          ? '发往手机'
+          ? t.navOutbound
           : nav === 'archived'
-            ? '已归档'
-            : '设置'
+            ? t.navArchived
+            : t.navSettings
 
   const showQuickSendBar = nav === 'all' || nav === 'inbound' || nav === 'outbound'
 
@@ -1359,7 +1433,11 @@ export function DesktopApp() {
                 }
                 setSelectedIds(new Set([created[0].id]))
                 setAnchorId(created[0].id)
-                notify(`已加入发往手机队列（${created.length} 项）`)
+                notify(
+  getActiveUiLang() === 'en'
+    ? `Queued ${created.length} file(s) for iPhone`
+    : `已加入发往手机队列（${created.length} 项）`,
+)
               }
             })
           }
@@ -1372,13 +1450,13 @@ export function DesktopApp() {
           <div className="brand-squircle">
             <Icon name="airdrop" size={15} />
           </div>
-          <span className="sidebar-brand-title">隔空快传</span>
+          <span className="sidebar-brand-title">{t.appName}</span>
         </div>
 
         <nav
           ref={navListRef}
           className={`nav-list${navPill.ready ? ' has-pill' : ''}`}
-          aria-label="主导航"
+          aria-label={t.navMainAria}
         >
           {navPill.ready && (
             <span
@@ -1398,7 +1476,7 @@ export function DesktopApp() {
             onClick={() => navigateTo('all')}
           >
             <Icon name="clock" size={15} />
-            全部
+            {t.navAll}
             {totalActiveCount > 0 && <span className="nav-badge">{totalActiveCount}</span>}
           </button>
 
@@ -1409,7 +1487,7 @@ export function DesktopApp() {
             onClick={() => navigateTo('inbound')}
           >
             <Icon name="inbox" size={15} />
-            手机来件
+            {t.navInbound}
             {inboundCount > 0 && <span className="nav-badge">{inboundCount}</span>}
           </button>
 
@@ -1420,7 +1498,7 @@ export function DesktopApp() {
             onClick={() => navigateTo('outbound')}
           >
             <Icon name="outbox" size={15} />
-            发往手机
+            {t.navOutbound}
             {outboundPendingCount > 0 && <span className="nav-badge">{outboundPendingCount}</span>}
           </button>
 
@@ -1431,7 +1509,7 @@ export function DesktopApp() {
             onClick={() => navigateTo('archived')}
           >
             <Icon name="archive" size={15} />
-            已归档
+            {t.navArchived}
             {displayArchivedCount > 0 && <span className="nav-badge">{displayArchivedCount}</span>}
           </button>
 
@@ -1444,7 +1522,7 @@ export function DesktopApp() {
             onClick={() => navigateTo('settings')}
           >
             <Icon name="sliders" size={15} />
-            设置
+            {t.navSettings}
           </button>
         </nav>
 
@@ -1455,15 +1533,15 @@ export function DesktopApp() {
             onClick={() => navigateTo('settings', !pairedReady)}
             title={
               status?.listening_lan
-                ? `局域网直连：${status.lan_ips[0] || status.mdns_host}`
+                ? `${t.tipLanPrefix}${status.lan_ips[0] || status.mdns_host}`
                 : settings?.tailscale_domain.trim()
-                  ? `远程安全隧道：${settings.tailscale_domain.trim()}`
-                  : '当前仅本机模式，点击前往设置开启局域网直连'
+                  ? `${t.tipTailscalePrefix}${settings.tailscale_domain.trim()}`
+                  : t.tipLocalOnly
             }
           >
             <span className={`status-dot ${pairedReady ? 'ready' : 'waiting'}`} />
             <span className="sidebar-status-text">
-              {pairedReady ? '手机已配对' : networkReachable ? '等待手机配对' : '仅本机模式'}
+              {pairedReady ? t.statusPaired : networkReachable ? t.statusWaitingPair : t.statusLocalOnly}
             </span>
           </button>
 
@@ -1471,8 +1549,8 @@ export function DesktopApp() {
             <button
               type="button"
               className="icon-btn compact"
-              title="打开同步文件夹"
-              aria-label="打开同步文件夹"
+              title={t.openSyncFolder}
+              aria-label={t.openSyncFolder}
               onClick={() => void openSaveDir().catch(err => notify(formatError(err)))}
             >
               <Icon name="folder" size={14} />
@@ -1494,8 +1572,8 @@ export function DesktopApp() {
 
             {nav !== 'settings' && (
               <>
-                <div className="filter-pills" role="tablist" aria-label="类型筛选">
-                  {KIND_OPTIONS.map(([key, label]) => (
+                <div className="filter-pills" role="tablist" aria-label={t.filterAria}>
+                  {KIND_KEYS.map(key => (
                     <button
                       key={key}
                       type="button"
@@ -1504,20 +1582,20 @@ export function DesktopApp() {
                       className={`filter-pill${kindFilter === key ? ' active' : ''}`}
                       onClick={() => handleKindFilterChange(key === 'all' ? 'all' : key)}
                     >
-                      {key === 'all' ? '全部' : label}
+                      {key === 'all' ? t.filterAll : kindLabelFor(key)}
                     </button>
                   ))}
                 </div>
 
                 <select
                   className="filter-compact-select"
-                  aria-label="文件类型筛选"
+                  aria-label={t.filterAria}
                   value={kindFilter}
                   onChange={e => handleKindFilterChange(e.target.value as KindFilter)}
                 >
-                  {KIND_OPTIONS.map(([key, label]) => (
+                  {KIND_KEYS.map(key => (
                     <option key={key} value={key}>
-                      {label}
+                      {kindLabelFor(key)}
                     </option>
                   ))}
                 </select>
@@ -1532,16 +1610,16 @@ export function DesktopApp() {
                   <Icon name="search" size={13} />
                   <input
                     ref={searchInputRef}
-                    aria-label="搜索记录"
+                    aria-label={t.searchAria}
                     value={searchInput}
                     onChange={e => setSearchInput(e.target.value)}
-                    placeholder="搜索…"
+                    placeholder={t.searchPlaceholder}
                   />
                   {searchInput && (
                     <button
                       type="button"
                       className="search-clear-btn"
-                      aria-label="清空搜索"
+                      aria-label={t.searchClearAria}
                       onClick={() => setSearchInput('')}
                     >
                       <Icon name="close" size={12} />
@@ -1550,12 +1628,12 @@ export function DesktopApp() {
                 </div>
 
                 <SlidingSegmented
-                  ariaLabel="视图模式"
+                  ariaLabel={t.viewModeAria}
                   value={viewMode}
                   onChange={handleViewModeChange}
                   options={[
-                    { value: 'list', title: '列表视图', label: <Icon name="list" size={14} /> },
-                    { value: 'grid', title: '网格视图', label: <Icon name="grid" size={14} /> },
+                    { value: 'list', title: t.viewList, label: <Icon name="list" size={14} /> },
+                    { value: 'grid', title: t.viewGrid, label: <Icon name="grid" size={14} /> },
                   ]}
                 />
 
@@ -1564,16 +1642,24 @@ export function DesktopApp() {
                     <button
                       type="button"
                       className="subtle-action-btn hide-narrow"
-                      title={`将当前列表 ${archivableVisibleIds.length} 项已处理记录移入已归档`}
+                      title={
+                        isEn
+                          ? `Archive ${archivableVisibleIds.length} processed item(s) in this view`
+                          : `将当前列表 ${archivableVisibleIds.length} 项已处理记录移入已归档`
+                      }
                       onClick={() => void handleArchiveVisibleProcessed()}
                     >
-                      归档已处理
+                      {t.cleanProcessedBtn}
                     </button>
                     <button
                       type="button"
                       className="icon-btn compact show-narrow-inline"
-                      title={`归档当前列表已处理项 (${archivableVisibleIds.length})`}
-                      aria-label="归档当前列表已处理项"
+                      title={
+                        isEn
+                          ? `Archive processed (${archivableVisibleIds.length})`
+                          : `归档当前列表已处理项 (${archivableVisibleIds.length})`
+                      }
+                      aria-label={t.cleanProcessedBtn}
                       onClick={() => void handleArchiveVisibleProcessed()}
                     >
                       <Icon name="archive" size={14} />
@@ -1587,7 +1673,7 @@ export function DesktopApp() {
                     className={`subtle-action-btn${selectionMode ? ' active' : ''}`}
                     onClick={handleToggleSelectionMode}
                   >
-                    {selectionMode ? '完成' : '多选'}
+                    {selectionMode ? t.doneBtn : t.selectBtn}
                   </button>
                 )}
               </>
@@ -1597,16 +1683,16 @@ export function DesktopApp() {
               <div className="win-controls">
                 <button
                   type="button"
-                  title="最小化"
-                  aria-label="最小化窗口"
+                  title={t.winMinimize}
+                  aria-label={t.winMinimize}
                   onClick={() => isTauriDesktop() && void minimizeWindow()}
                 >
                   <Icon name="minimize" size={13} />
                 </button>
                 <button
                   type="button"
-                  title={maximized ? '还原' : '最大化'}
-                  aria-label={maximized ? '还原窗口' : '最大化窗口'}
+                  title={maximized ? t.winRestore : t.winMaximize}
+                  aria-label={maximized ? t.winRestore : t.winMaximize}
                   onClick={() =>
                     isTauriDesktop() && void toggleMaximize().then(isMaximized).then(setMaximized)
                   }
@@ -1616,8 +1702,8 @@ export function DesktopApp() {
                 <button
                   type="button"
                   className="win-close"
-                  title="隐藏到托盘（后台保持接收）"
-                  aria-label="关闭窗口到系统托盘"
+                  title={t.winCloseToTray}
+                  aria-label={t.winCloseToTray}
                   onClick={() => isTauriDesktop() && void hideToTray()}
                 >
                   <Icon name="close" size={14} />
@@ -1629,6 +1715,7 @@ export function DesktopApp() {
 
         {showQuickSendBar && (
           <QuickSendBar
+            lang={lang}
             onSent={handleInlineTextSent}
             onPickFiles={() => void handlePickSendFiles()}
             notify={notify}
@@ -1642,16 +1729,17 @@ export function DesktopApp() {
                 settings ? (
                   <SettingsPane
                     settings={settings}
+                    lang={lang}
                     status={status}
                     highlightPairing={highlightPairing}
-                    onSettingsChanged={setSettings}
+                    onSettingsChanged={applySettingsState}
                     onStatusReload={loadStatusAndSettings}
                     notify={notify}
                   />
                 ) : null
               ) : initialLoading ? (
                 <div className="empty-state">
-                  <p>正在读取本地记录…</p>
+                  <p>{t.loadingRecords}</p>
                 </div>
               ) : filteredItems.length === 0 ? (
                 <div className="empty-state">
@@ -1671,27 +1759,31 @@ export function DesktopApp() {
                   </div>
                   <h3>
                     {searchInput
-                      ? '没有匹配的记录'
+                      ? t.emptyNoMatchTitle
                       : kindFilter !== 'all' && totalActiveCount > 0
-                        ? `当前视图暂无「${KIND_OPTIONS.find(k => k[0] === kindFilter)?.[1] || ''}」`
+                        ? isEn
+                          ? `No ${kindLabelFor(kindFilter)} in This View`
+                          : `当前视图暂无「${kindLabelFor(kindFilter)}」`
                         : nav === 'archived'
-                          ? '暂无归档记录'
+                          ? t.emptyNoArchiveTitle
                           : nav === 'outbound'
-                            ? '暂无待接收文件'
+                            ? t.emptyNoOutboundTitle
                             : totalActiveCount === 0 && !pairedReady
-                              ? '尚未连接手机'
-                              : '暂无传输记录'}
+                              ? t.emptyUnpairedTitle
+                              : t.emptyNoTransfersTitle}
                   </h3>
                   <p>
                     {searchInput
-                      ? `当前范围未找到包含「${searchInput}」的记录。`
+                      ? isEn
+                        ? `No transfers matching "${searchInput}" in the current view.`
+                        : `当前范围未找到包含「${searchInput}」的记录。`
                       : kindFilter !== 'all' && totalActiveCount > 0
-                        ? '可切换回全部类型查看其他文件与文本。'
+                        ? t.emptySwitchAllHint
                         : nav === 'archived'
-                          ? '归档后的文件与文本会整齐保存在此处。'
+                          ? t.emptyArchiveHint
                           : pairedReady || nav === 'outbound'
-                            ? '可在上方直接发文字、点击「发文件」或将文件拖入窗口。'
-                            : '首次使用请前往设置扫码连接你的 iPhone。'}
+                            ? t.emptySendHint
+                            : t.emptyFirstPairHint}
                   </p>
                   {searchInput ? (
                     <button
@@ -1700,7 +1792,7 @@ export function DesktopApp() {
                       style={{ marginTop: 12 }}
                       onClick={() => setSearchInput('')}
                     >
-                      清空搜索词
+                      {t.clearSearchBtn}
                     </button>
                   ) : kindFilter !== 'all' && totalActiveCount > 0 ? (
                     <button
@@ -1709,7 +1801,7 @@ export function DesktopApp() {
                       style={{ marginTop: 12 }}
                       onClick={() => handleKindFilterChange('all')}
                     >
-                      查看全部类型
+                      {t.viewAllTypesBtn}
                     </button>
                   ) : (
                     !pairedReady &&
@@ -1721,7 +1813,7 @@ export function DesktopApp() {
                         style={{ marginTop: 12 }}
                         onClick={() => navigateTo('settings', true)}
                       >
-                        前往连接手机
+                        {t.goPairPhoneBtn}
                       </button>
                     )
                   )}
@@ -1729,6 +1821,7 @@ export function DesktopApp() {
               ) : (
                 <TransferViews
                   items={filteredItems}
+                  lang={lang}
                   viewMode={viewMode}
                   navScope={nav === 'archived' ? 'archived' : nav}
                   selectedIds={visibleSelectedSet}
@@ -1761,17 +1854,19 @@ export function DesktopApp() {
           </div>
 
           {batchDockPresence.mounted && (
-            <div className={`batch-dock ${batchDockPresence.stage}`} role="toolbar" aria-label="批量操作栏">
+            <div className={`batch-dock ${batchDockPresence.stage}`} role="toolbar" aria-label={t.dockAria}>
               <span className="batch-dock-count">
                 {visibleSelectedItems.length > 0
-                  ? `已选 ${visibleSelectedItems.length} 项 (${formatBytes(selectedTotalBytes)})`
-                  : '点击或按空格勾选项目'}
+                  ? isEn
+                    ? `${visibleSelectedItems.length} selected (${formatBytes(selectedTotalBytes)})`
+                    : `已选 ${visibleSelectedItems.length} 项 (${formatBytes(selectedTotalBytes)})`
+                  : t.dockEmptyHint}
               </span>
 
               <button type="button" className="dock-btn" onClick={handleSelectAll}>
                 {filteredItems.length > 0 && visibleSelectedItems.length === filteredItems.length
-                  ? '取消全选'
-                  : '全选'}
+                  ? t.dockDeselectAll
+                  : t.dockSelectAll}
               </button>
 
               <div className="batch-dock-sep" />
@@ -1783,7 +1878,7 @@ export function DesktopApp() {
                 onClick={() => void handleBatchArchive(nav !== 'archived')}
               >
                 <Icon name={nav === 'archived' ? 'unarchive' : 'archive'} size={13} />
-                {nav === 'archived' ? '移出归档' : '归档'}
+                {nav === 'archived' ? t.ctxUnarchive : t.ctxArchive}
               </button>
 
               <button
@@ -1793,7 +1888,7 @@ export function DesktopApp() {
                 onClick={() => void handleBatchDelete()}
               >
                 <Icon name="trash" size={13} />
-                删除
+                {t.dockDelete}
               </button>
 
               <button
@@ -1804,7 +1899,7 @@ export function DesktopApp() {
                   setSelectionMode(false)
                 }}
               >
-                取消
+                {t.dockCancel}
               </button>
             </div>
           )}
@@ -1813,8 +1908,8 @@ export function DesktopApp() {
             <div className="drop-frame-indicator">
               <div className="drop-frame-pill">
                 <Icon name="send" size={16} />
-                <strong>松手发往手机</strong>
-                {settings?.auto_save_files && <small>· 自动同步至「发往手机」目录</small>}
+                <strong>{t.dropTitle}</strong>
+                {settings?.auto_save_files && <small>{t.dropMirrorSub}</small>}
               </div>
             </div>
           )}
@@ -1824,6 +1919,7 @@ export function DesktopApp() {
       {qlPresence.mounted && activeQlItem && (
         <QuickLook
           item={activeQlItem}
+          lang={lang}
           stage={qlPresence.stage}
           baseUrl={baseUrl}
           hasPrev={qlIndex > 0}
