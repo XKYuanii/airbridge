@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { apiFetch, formatBytes, mediaUrl, type AppSettings, type CapsulePayload, type TraditionalPalette } from '../api'
+import { apiFetch, formatBytes, mediaUrl, type AppSettings, type TransferItem } from '../api'
 import {
   dismissCapsule,
   getRuntimeInfo,
@@ -11,67 +11,65 @@ import {
 } from '../desktop'
 import { Icon, kindIconName } from '../icons'
 
-function applyThemeImmediate(mode?: string, palette?: TraditionalPalette) {
-  const mq = window.matchMedia('(prefers-color-scheme: dark)')
-  const pal = palette || 'apple-blue'
-  const resolved =
-    pal === 'apple-space'
-      ? 'dark'
-      : !mode || mode === 'system'
-        ? mq.matches
-          ? 'dark'
-          : 'light'
-        : mode
-  document.documentElement.setAttribute('data-palette', pal)
-  document.documentElement.setAttribute('data-theme', resolved)
-}
-
 export function CapsuleApp() {
-  const [payload, setPayload] = useState<CapsulePayload | null>(null)
+  const [item, setItem] = useState<TransferItem | null>(null)
   const [baseUrl, setBaseUrl] = useState('')
   const [hovered, setHovered] = useState(false)
   const dragStart = useRef<{ x: number; y: number } | null>(null)
 
-  const closeNow = useCallback(async (noticeId?: number) => {
+  const syncAppearance = useCallback(() => {
+    void apiFetch<AppSettings>('/api/settings')
+      .then(cfg => {
+        const mq = window.matchMedia('(prefers-color-scheme: dark)')
+        const palette = cfg.palette || 'apple-blue'
+        const resolved =
+          palette === 'apple-space'
+            ? 'dark'
+            : cfg.theme_mode === 'system'
+              ? mq.matches
+                ? 'dark'
+                : 'light'
+              : cfg.theme_mode
+        document.documentElement.setAttribute('data-palette', palette)
+        document.documentElement.setAttribute('data-theme', resolved)
+      })
+      .catch(() => {})
+  }, [])
+
+  const closeNow = useCallback(() => {
+    setItem(null)
     setHovered(false)
     if (isTauriDesktop()) {
-      // Hide Win32 HWND BEFORE clearing React DOM so zero blank frame is ever visible!
-      await dismissCapsule(noticeId).catch(() => {})
+      void dismissCapsule()
     }
-    setPayload(curr => (noticeId === undefined || curr?.notice_id === noticeId ? null : curr))
   }, [])
 
   useEffect(() => {
     document.body.className = 'capsule-mode'
-    applyThemeImmediate()
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const apply = () => document.documentElement.setAttribute('data-theme', mq.matches ? 'dark' : 'light')
+    apply()
+    mq.addEventListener('change', apply)
 
     void getRuntimeInfo().then(info => setBaseUrl(info.backend_url))
-    void apiFetch<AppSettings>('/api/settings')
-      .then(cfg => applyThemeImmediate(cfg.theme_mode, cfg.palette))
-      .catch(() => {})
+    syncAppearance()
 
+    // Support previewing capsule layout in QA browser via ?window=capsule&preview=1
     const params = new URLSearchParams(window.location.search)
     if (!isTauriDesktop() && params.get('preview') === '1') {
-      void apiFetch<CapsulePayload[]>('/api/transfers?limit=1')
+      void apiFetch<TransferItem[]>('/api/transfers?limit=1')
         .then(list => {
-          if (list[0]) {
-            setPayload({
-              ...list[0],
-              notice_id: 1,
-              auto_clipboard: true,
-              clipboard_copied: true,
-            })
-          }
+          if (list[0]) setItem(list[0])
         })
         .catch(() => {})
     }
 
     let disposed = false
     let unlisten: (() => void) | null = null
-    void onTauriEvent<CapsulePayload>('capsule-show', incoming => {
+    void onTauriEvent<TransferItem>('capsule-show', payload => {
       setHovered(false)
-      applyThemeImmediate(incoming.theme_mode, incoming.palette)
-      setPayload(incoming)
+      syncAppearance()
+      setItem(payload)
     }).then(fn => {
       if (disposed) fn()
       else unlisten = fn
@@ -79,44 +77,29 @@ export function CapsuleApp() {
 
     return () => {
       disposed = true
+      mq.removeEventListener('change', apply)
       if (unlisten) unlisten()
     }
-  }, [])
+  }, [syncAppearance])
 
-  // Present native DWM rounded HWND synchronously after React commits themed DOM
+  // Present native DWM rounded HWND synchronously after React commits DOM (never blocked by hidden-window rAF throttling!)
   useLayoutEffect(() => {
-    if (payload && isTauriDesktop()) {
-      void presentCapsule(payload.notice_id).catch(() => {})
+    if (item && isTauriDesktop()) {
+      void presentCapsule()
     }
-  }, [payload])
+  }, [item])
 
   useEffect(() => {
-    if (!payload || hovered || !isTauriDesktop()) return
-    const nid = payload.notice_id
+    if (!item || hovered || !isTauriDesktop()) return
     const timer = window.setTimeout(() => {
-      void closeNow(nid)
+      closeNow()
     }, 4200)
     return () => window.clearTimeout(timer)
-  }, [closeNow, hovered, payload])
+  }, [closeNow, hovered, item])
 
-  if (!payload) {
+  if (!item) {
     return <div className="capsule-blank" />
   }
-
-  const copied = payload.clipboard_copied === true
-  const statusLabel = copied
-    ? `${payload.device_name || 'iPhone'} · 已置入剪贴板`
-    : payload.auto_clipboard === false
-      ? `${payload.device_name || 'iPhone'} · 新来件`
-      : `${payload.device_name || 'iPhone'} · 已收到`
-
-  const subHint = copied
-    ? payload.kind === 'text'
-      ? '可直接 Ctrl+V 粘贴'
-      : '可粘贴或按住图标拖出'
-    : payload.kind === 'text'
-      ? '点击查看并复制全文'
-      : '按住图标可拖入桌面或聊天窗口'
 
   return (
     <div
@@ -126,17 +109,17 @@ export function CapsuleApp() {
     >
       <div
         className="capsule-thumb"
-        title={payload.kind === 'text' ? payload.name : '按住可直接拖入微信或桌面'}
+        title={item.kind === 'text' ? '已复制文本' : '按住可直接拖入微信或桌面'}
         onPointerDown={e => {
-          if (e.button === 0 && payload.kind !== 'text' && isTauriDesktop()) {
+          if (e.button === 0 && item.kind !== 'text' && isTauriDesktop()) {
             dragStart.current = { x: e.clientX, y: e.clientY }
           }
         }}
         onPointerMove={e => {
-          if (e.buttons === 1 && dragStart.current && payload.kind !== 'text') {
+          if (e.buttons === 1 && dragStart.current && item.kind !== 'text') {
             if (Math.hypot(e.clientX - dragStart.current.x, e.clientY - dragStart.current.y) >= 5) {
               dragStart.current = null
-              void startNativeFileDrag(payload.id)
+              void startNativeFileDrag(item.id)
             }
           }
         }}
@@ -144,20 +127,20 @@ export function CapsuleApp() {
           dragStart.current = null
         }}
       >
-        {payload.kind === 'image' && payload.has_preview && baseUrl ? (
-          <img src={mediaUrl(baseUrl, payload.id, 'thumb')} alt="" />
+        {item.kind === 'image' && item.has_preview && baseUrl ? (
+          <img src={mediaUrl(baseUrl, item.id, 'preview')} alt="" />
         ) : (
-          <Icon name={kindIconName(payload.kind)} size={20} />
+          <Icon name={kindIconName(item.kind)} size={20} />
         )}
       </div>
 
       <div className="capsule-body">
         <div className="capsule-eyebrow">
-          <span>{statusLabel}</span>
+          <span>{item.device_name || 'iPhone'} · 已置入剪贴板</span>
         </div>
-        <div className="capsule-name">{payload.name}</div>
+        <div className="capsule-name">{item.name}</div>
         <div className="capsule-sub">
-          {formatBytes(payload.size_bytes)} · {subHint}
+          {formatBytes(item.size_bytes)} · {item.kind === 'text' ? '可直接 Ctrl+V 粘贴' : '按住图标可拖出'}
         </div>
       </div>
 
@@ -166,13 +149,11 @@ export function CapsuleApp() {
           type="button"
           className="btn btn-primary capsule-open-btn"
           onClick={() => {
-            const tid = payload.id
-            const nid = payload.notice_id
+            const tid = item.id
+            setItem(null)
             setHovered(false)
             if (isTauriDesktop()) {
-              void showMainWindow(tid, nid).finally(() =>
-                setPayload(curr => (nid === undefined || curr?.notice_id === nid ? null : curr)),
-              )
+              void showMainWindow(tid)
             }
           }}
         >
@@ -182,7 +163,7 @@ export function CapsuleApp() {
           type="button"
           className="icon-btn capsule-close-btn"
           aria-label="关闭通知"
-          onClick={() => void closeNow(payload.notice_id)}
+          onClick={closeNow}
         >
           <Icon name="close" size={14} />
         </button>

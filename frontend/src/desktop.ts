@@ -28,7 +28,7 @@ export function getRuntimeInfo(): Promise<RuntimeInfo> {
     return Promise.resolve({
       backend_url: window.location.origin,
       instance_token: '',
-      app_version: '1.2.0',
+      app_version: '1.1.0',
       data_dir: '',
       save_dir: '',
       mdns_host: window.location.hostname,
@@ -53,12 +53,10 @@ export const minimizeWindow = () => invoke<void>('minimize_window')
 export const toggleMaximize = () => invoke<void>('toggle_maximize')
 export const isMaximized = () => invoke<boolean>('is_maximized')
 export const hideToTray = () => invoke<void>('hide_to_tray')
-export const showMainWindow = (transferId?: string, noticeId?: number) =>
-  invoke<void>('show_main_window', { transferId: transferId ?? null, noticeId: noticeId ?? null })
-export const presentCapsule = (noticeId?: number) =>
-  invoke<void>('present_capsule', { noticeId: noticeId ?? null })
-export const dismissCapsule = (noticeId?: number) =>
-  invoke<void>('dismiss_capsule', { noticeId: noticeId ?? null })
+export const showMainWindow = (transferId?: string) =>
+  invoke<void>('show_main_window', { transferId: transferId ?? null })
+export const presentCapsule = () => invoke<void>('present_capsule')
+export const dismissCapsule = () => invoke<void>('dismiss_capsule')
 export const quitApp = () => invoke<void>('quit_app')
 export const startWindowDrag = () => invoke<void>('start_window_drag')
 export const startNativeFileDrag = (transferId: string) =>

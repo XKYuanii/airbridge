@@ -24,14 +24,6 @@ export interface TransferItem {
   created_at: string
 }
 
-export interface CapsulePayload extends TransferItem {
-  notice_id?: number
-  theme_mode?: 'system' | 'light' | 'dark'
-  palette?: TraditionalPalette
-  auto_clipboard?: boolean
-  clipboard_copied?: boolean
-}
-
 export type TraditionalPalette =
   | 'apple-blue'
   | 'apple-space'
@@ -45,12 +37,12 @@ export const TRADITIONAL_PALETTES: Array<{
   label: string
   swatch: string
 }> = [
-  { id: 'apple-blue', label: '海蓝', swatch: '#0071E3' },
+  { id: 'apple-blue', label: '海蓝', swatch: '#007AFF' },
   { id: 'apple-space', label: '深空', swatch: '#1C1C1E' },
   { id: 'warm-paper', label: '墨绿', swatch: '#175C4A' },
   { id: 'classic-cobalt', label: '钴蓝', swatch: '#2156B8' },
-  { id: 'celadon-slate', label: '青灰', swatch: '#3A5870' },
-  { id: 'ink-graphite', label: '石墨', swatch: '#35393E' },
+  { id: 'celadon-slate', label: '青灰', swatch: '#3E5C73' },
+  { id: 'ink-graphite', label: '石墨', swatch: '#3C4044' },
 ]
 
 export interface AppSettings {
@@ -118,7 +110,7 @@ export type RealtimeMessage =
   | { event: 'transfer_deleted'; data: { id: string } }
   | { event: 'transfers_batch_changed' }
   | { event: 'device_changed' }
-  | { event: 'settings_changed' }
+  | { event: 'settings_changed'; data: AppSettings }
 
 const MOBILE_TOKEN_KEY = 'airbridge_device_token'
 
@@ -194,28 +186,6 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   return (await res.json()) as T
 }
 
-export async function fetchTransferFullText(id: string): Promise<string> {
-  const { base, headers } = await apiBase()
-  const res = await fetch(`${base}/api/transfers/${encodeURIComponent(id)}/raw`, {
-    headers,
-    credentials: isTauriDesktop() ? 'omit' : 'same-origin',
-  })
-  if (!res.ok) {
-    throw new ApiError(res.status, `加载完整文本失败 (${res.status})`)
-  }
-  return res.text()
-}
-
-export async function logoutMobileSession(): Promise<void> {
-  try {
-    await apiFetch('/api/logout', { method: 'POST' })
-  } catch {
-    // clear local state regardless
-  } finally {
-    setMobileToken('')
-  }
-}
-
 export interface ShortcutUrls {
   send_url: string
   pull_url: string
@@ -238,7 +208,6 @@ export interface TransferQuery {
   kind?: TransferItem['kind'] | 'all'
   q?: string
   limit?: number
-  offset?: number
   archived?: ArchiveFilter
 }
 
@@ -271,10 +240,11 @@ export async function copyTextCrossContext(text: string): Promise<boolean> {
       await navigator.clipboard.writeText(text)
       return true
     } catch {
-      // fallback below
+      // A browser may expose the clipboard API but deny this permission.
     }
   }
 
+  // On LAN HTTP this runs before the first await, inside the original tap.
   const previous = document.activeElement
   const input = document.createElement('textarea')
   input.value = text
@@ -294,15 +264,7 @@ export async function copyTextCrossContext(text: string): Promise<boolean> {
   }
 }
 
-export function mediaUrl(
-  base: string,
-  id: string,
-  type: 'thumb' | 'preview' | 'raw',
-  download = false,
-): string {
-  if (type === 'thumb') {
-    return `${base}/api/transfers/${encodeURIComponent(id)}/preview?size=thumb`
-  }
+export function mediaUrl(base: string, id: string, type: 'preview' | 'raw', download = false): string {
   const q = download ? '?download=1' : ''
   return `${base}/api/transfers/${encodeURIComponent(id)}/${type}${q}`
 }
@@ -345,28 +307,13 @@ export async function uploadFilesWithProgress(
   })
 }
 
-let settingsSaveChain: Promise<unknown> = Promise.resolve()
-
-/**
- * Serialized partial settings PATCH so rapid consecutive toggle clicks never clobber each other!
- */
-export function patchSettingsQueued(patch: Partial<AppSettings>): Promise<AppSettings> {
-  const nextOp = settingsSaveChain.then(async () => {
-    const saved = await apiFetch<AppSettings>('/api/settings', {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    })
-    if (patch.listen_lan !== undefined || patch.port !== undefined || patch.save_dir !== undefined) {
-      await refreshRuntimeInfo()
-    }
-    return saved
-  })
-  settingsSaveChain = nextOp.catch(() => {})
-  return nextOp
-}
-
 export async function saveSettingsAndRefresh(next: AppSettings): Promise<AppSettings> {
-  return patchSettingsQueued(next)
+  const saved = await apiFetch<AppSettings>('/api/settings', {
+    method: 'PUT',
+    body: JSON.stringify(next),
+  })
+  await refreshRuntimeInfo()
+  return saved
 }
 
 export function formatBytes(bytes: number): string {
@@ -400,7 +347,7 @@ export function formatRelativeTime(iso: string): string {
 
 export const channelLabels: Record<string, string> = {
   shortcut: '快捷指令',
-  webdav: '共享挂载',
+  webdav: '文件挂载',
   pwa: '网页投送',
   desktop: '本机投送',
 }

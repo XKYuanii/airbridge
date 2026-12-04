@@ -4,11 +4,10 @@ import {
   apiFetch,
   copyTextCrossContext,
   fetchMyShortcutUrls,
-  fetchTransferFullText,
   formatBytes,
   formatError,
   formatRelativeTime,
-  logoutMobileSession,
+  getMobileToken,
   mediaUrl,
   setMobileToken,
   uploadFilesWithProgress,
@@ -30,15 +29,12 @@ export function MobileDropApp() {
   const [recentSent, setRecentSent] = useState<TransferItem[]>([])
   const [shortcutUrls, setShortcutUrls] = useState<ShortcutUrls | null>(null)
   const [textDraft, setTextDraft] = useState('')
-  const [sendingText, setSendingText] = useState(false)
-  const [copyingId, setCopyingId] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
   const [progress, setProgress] = useState(0)
   const [toast, setToast] = useState('')
   const [toastText, setToastText] = useState('')
-  const toastPresence = useAnimatedPresence(Boolean(toast), 130)
+  const toastPresence = useAnimatedPresence(Boolean(toast), 170)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const textRevRef = useRef(0)
 
   const notify = useCallback((msg: string) => {
     setToastText(msg)
@@ -47,7 +43,7 @@ export function MobileDropApp() {
 
   useEffect(() => {
     if (!toast) return
-    const t = window.setTimeout(() => setToast(''), 2200)
+    const t = window.setTimeout(() => setToast(''), 2600)
     return () => window.clearTimeout(t)
   }, [toast])
 
@@ -89,7 +85,7 @@ export function MobileDropApp() {
           window.history.replaceState({}, '', window.location.pathname)
           setPaired(true)
           await loadData()
-          notify('已配对')
+          notify('配对成功，已可收发文件或复制快捷指令链接')
           return
         } catch (e) {
           notify(formatError(e))
@@ -117,6 +113,7 @@ export function MobileDropApp() {
     void bootstrap()
   }, [loadData, notify])
 
+  // Real-time SSE sync on paired mobile page
   useEffect(() => {
     if (!paired) return
     const es = new EventSource('/api/events')
@@ -165,7 +162,7 @@ export function MobileDropApp() {
       setDeviceName(res.device.name)
       setPaired(true)
       await loadData()
-      notify('已配对')
+      notify('配对成功')
     } catch (err) {
       notify(formatError(err))
     } finally {
@@ -184,7 +181,7 @@ export function MobileDropApp() {
       if (session.device?.name) setDeviceName(session.device.name)
       setPaired(true)
       await loadData()
-      notify('已连接')
+      notify('凭据验证成功')
     } catch (err) {
       setMobileToken('')
       notify(formatError(err))
@@ -215,56 +212,17 @@ export function MobileDropApp() {
 
   async function handleSendText(e: React.FormEvent) {
     e.preventDefault()
-    const clean = textDraft.trim()
-    if (!clean || sendingText) return
-    const submittedRev = textRevRef.current
-    setSendingText(true)
+    if (!textDraft.trim()) return
     try {
       const created = await apiFetch<TransferItem>('/api/transfers/text', {
         method: 'POST',
-        body: JSON.stringify({ text: clean, direction: 'inbound', channel: 'pwa' }),
+        body: JSON.stringify({ text: textDraft.trim(), direction: 'inbound', channel: 'pwa' }),
       })
-      if (textRevRef.current === submittedRev) {
-        setTextDraft('')
-      }
+      setTextDraft('')
       setRecentSent(prev => [created, ...prev.filter(x => x.id !== created.id)].slice(0, 20))
-      notify('已发送到电脑')
+      notify('已发送到电脑剪贴板')
     } catch (err) {
       notify(formatError(err))
-    } finally {
-      setSendingText(false)
-    }
-  }
-
-  async function handleCopyOutboundText(item: TransferItem) {
-    // If full text is inline, copy synchronously inside tap gesture; if >64 KiB, fetch full text first!
-    if (item.text_content !== null) {
-      const ok = await copyTextCrossContext(item.text_content)
-      if (!ok) {
-        notify('请长按上方文字手动复制')
-        return
-      }
-      notify('已复制到剪贴板')
-      void apiFetch(`/api/transfers/${encodeURIComponent(item.id)}/ack`, { method: 'POST' }).catch(() => {})
-      return
-    }
-
-    setCopyingId(item.id)
-    try {
-      const full = await fetchTransferFullText(item.id)
-      // Cache fetched text_content on item so second tap (if Safari requires sync gesture) succeeds immediately!
-      setOutboundItems(prev => prev.map(x => (x.id === item.id ? { ...x, text_content: full } : x)))
-      const ok = await copyTextCrossContext(full)
-      if (!ok) {
-        notify('完整正文已加载，请再点一次「复制」')
-        return
-      }
-      notify('已复制完整文本')
-      void apiFetch(`/api/transfers/${encodeURIComponent(item.id)}/ack`, { method: 'POST' }).catch(() => {})
-    } catch (err) {
-      notify(formatError(err))
-    } finally {
-      setCopyingId(null)
     }
   }
 
@@ -281,8 +239,8 @@ export function MobileDropApp() {
       <div className="mobile-container">
         <header className="mobile-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <div className="brand-squircle" style={{ width: 32, height: 32, borderRadius: 8 }}>
-              <Icon name="airdrop" size={17} />
+            <div className="brand-squircle">
+              <Icon name="airdrop" size={18} />
             </div>
             <div>
               <strong style={{ fontSize: 17 }}>隔空快传</strong>
@@ -296,7 +254,7 @@ export function MobileDropApp() {
         <section className="mobile-card">
           <h2 style={{ margin: '0 0 6px', fontSize: 16 }}>输入电脑端 6 位配对码</h2>
           <p style={{ margin: '0 0 16px', fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
-            在电脑端「隔空快传 → 设置」点击扫码配对或生成配对码，验证后持久保持连接。
+            在电脑端「隔空快传 → 设置」点击扫码配对或生成配对码，验证后本浏览器将持久保持连接。
           </p>
           <form onSubmit={handleRedeem} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <input
@@ -324,12 +282,12 @@ export function MobileDropApp() {
               disabled={authBusy || codeDigits.length !== 6}
               style={{ height: 46, borderRadius: 12, fontSize: 15 }}
             >
-              {authBusy ? '正在验证…' : '连接电脑'}
+              {authBusy ? '正在验证…' : '立即连接电脑'}
             </button>
           </form>
 
           <details style={{ marginTop: 16, fontSize: 12.5, color: 'var(--ink-secondary)' }}>
-            <summary style={{ cursor: 'pointer', padding: '4px 0' }}>使用已有设备凭据连接</summary>
+            <summary style={{ cursor: 'pointer' }}>使用已有设备长期凭据连接</summary>
             <form onSubmit={handleTokenSave} style={{ display: 'flex', gap: 8, marginTop: 10 }}>
               <input
                 type="password"
@@ -338,15 +296,14 @@ export function MobileDropApp() {
                 onChange={e => setTokenInput(e.target.value)}
                 style={{
                   flex: 1,
-                  height: 44,
-                  padding: '0 12px',
-                  borderRadius: 10,
+                  height: 38,
+                  padding: '0 10px',
+                  borderRadius: 9,
                   border: '1px solid var(--hairline-strong)',
                   background: 'var(--bg-canvas)',
-                  fontSize: 16,
                 }}
               />
-              <button className="btn btn-secondary" type="submit" style={{ height: 44, padding: '0 16px' }}>
+              <button className="btn btn-secondary" type="submit" style={{ height: 38 }}>
                 验证
               </button>
             </form>
@@ -364,40 +321,24 @@ export function MobileDropApp() {
 
   return (
     <div className="mobile-container">
-      <header className="mobile-header" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 12 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <div className="brand-squircle" style={{ width: 34, height: 34, borderRadius: 9 }}>
-              <Icon name="airdrop" size={18} />
-            </div>
-            <div>
-              <strong style={{ fontSize: 17 }}>隔空快传</strong>
-              <small style={{ display: 'block', fontSize: 12.5, color: 'var(--success)' }}>
-                ● 已连接 · {deviceName}
-              </small>
-            </div>
+      <header className="mobile-header" style={{ flexWrap: 'wrap', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div className="brand-squircle" style={{ width: 38, height: 38 }}>
+            <Icon name="airdrop" size={20} />
           </div>
-
-          <button
-            type="button"
-            className="subtle-action-btn"
-            style={{ height: 34, padding: '0 10px' }}
-            onClick={() => {
-              void logoutMobileSession().finally(() => {
-                setShortcutUrls(null)
-                setPaired(false)
-              })
-            }}
-          >
-            断开
-          </button>
+          <div>
+            <strong style={{ fontSize: 17 }}>隔空快传</strong>
+            <small style={{ display: 'block', fontSize: 12.5, color: 'var(--success)' }}>
+              ● 已连接 · {deviceName}
+            </small>
+          </div>
         </div>
 
         <SlidingSegmented
           ariaLabel="收发与指令切换"
           value={tab}
           onChange={setTab}
-          buttonStyle={{ height: 38, padding: '0 12px', fontSize: 14 }}
+          buttonStyle={{ height: 32, padding: '0 11px', fontSize: 13 }}
           options={[
             { value: 'send', label: '发往电脑' },
             { value: 'receive', label: `来自电脑${unackedCount > 0 ? ` (${unackedCount})` : ''}` },
@@ -406,7 +347,7 @@ export function MobileDropApp() {
         />
       </header>
 
-      <div key={tab} className="view-stage" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div key={tab} className="view-stage" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         {tab === 'send' && (
           <>
             <section className="mobile-card">
@@ -423,38 +364,35 @@ export function MobileDropApp() {
                 disabled={uploading}
                 onClick={() => fileInputRef.current?.click()}
               >
-                <Icon name="inbox" size={28} />
+                <Icon name="inbox" size={30} />
                 <strong style={{ fontSize: 15 }}>
-                  {uploading ? `正在上传 ${progress}%…` : '选择照片、视频或文件'}
+                  {uploading ? `正在高速上传 ${progress}%…` : '选择照片、视频或任意文件'}
                 </strong>
-                <small style={{ color: 'var(--ink-secondary)', fontSize: 12.5 }}>
-                  原画质直传 · 秒达电脑
+                <small style={{ color: 'var(--ink-secondary)', fontSize: 12 }}>
+                  原片画质直传 Windows · 自动置入电脑剪贴板
                 </small>
               </button>
 
               <form onSubmit={handleSendText} style={{ marginTop: 14, display: 'flex', gap: 8 }}>
                 <input
                   value={textDraft}
-                  onChange={e => {
-                    textRevRef.current += 1
-                    setTextDraft(e.target.value)
-                  }}
-                  placeholder="发送文字或链接到电脑…"
+                  onChange={e => setTextDraft(e.target.value)}
+                  placeholder="发送文字或链接到电脑剪贴板…"
                   style={{
                     flex: 1,
-                    height: 44,
+                    height: 42,
                     padding: '0 12px',
                     borderRadius: 10,
                     border: '1px solid var(--hairline-strong)',
                     background: 'var(--bg-canvas)',
-                    fontSize: 16,
+                    fontSize: 14,
                   }}
                 />
                 <button
                   className="btn btn-primary"
                   type="submit"
-                  disabled={!textDraft.trim() || sendingText}
-                  style={{ height: 44, padding: '0 18px', borderRadius: 10, fontSize: 15 }}
+                  disabled={!textDraft.trim()}
+                  style={{ height: 42, padding: '0 16px', borderRadius: 10 }}
                 >
                   发送
                 </button>
@@ -463,12 +401,12 @@ export function MobileDropApp() {
 
             {recentSent.length > 0 && (
               <section className="mobile-card">
-                <h3 style={{ margin: '0 0 6px', fontSize: 13, color: 'var(--ink-secondary)' }}>
+                <h3 style={{ margin: '0 0 8px', fontSize: 13.5, color: 'var(--ink-secondary)' }}>
                   最近已传到电脑
                 </h3>
                 {recentSent.slice(0, 8).map(item => (
                   <div className="mobile-item-row" key={item.id}>
-                    <Icon name={kindIconName(item.kind)} size={18} />
+                    <Icon name={kindIconName(item.kind)} size={19} />
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div
                         style={{
@@ -480,11 +418,11 @@ export function MobileDropApp() {
                       >
                         {item.name}
                       </div>
-                      <small style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                      <small style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>
                         {formatBytes(item.size_bytes)} · {formatRelativeTime(item.created_at)}
                       </small>
                     </div>
-                    <span style={{ fontSize: 12, color: 'var(--success)' }}>已送达</span>
+                    <span style={{ fontSize: 11.5, color: 'var(--success)' }}>已送达</span>
                   </div>
                 ))}
               </section>
@@ -494,31 +432,30 @@ export function MobileDropApp() {
 
         {tab === 'receive' && (
           <section className="mobile-card">
-            <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>电脑发来的文件与文本</h3>
+            <h3 style={{ margin: '0 0 10px', fontSize: 14 }}>电脑发来的文件与剪贴板</h3>
             {outboundItems.length === 0 ? (
-              <p style={{ color: 'var(--ink-secondary)', textAlign: 'center', padding: '24px 0', fontSize: 13.5 }}>
-                电脑上发送文件或文字后，这里会实时显示。
+              <p style={{ color: 'var(--ink-secondary)', textAlign: 'center', padding: '26px 0', fontSize: 13.5 }}>
+                在电脑上拖入文件或按 Ctrl+V 投送后，这里会实时显示。
               </p>
             ) : (
               outboundItems.map(item => {
-                const isTextLike = item.kind === 'text' || item.kind === 'code'
-                const previewSnippet = item.text_content ?? item.text_preview
+                const fullText = item.text_content ?? item.text_preview
                 return (
                   <div className="mobile-item-row" key={item.id} style={{ alignItems: 'flex-start' }}>
                     <div
                       className="row-mini-thumb"
-                      style={{ width: 38, height: 38, borderRadius: 8, marginTop: 2 }}
+                      style={{ width: 40, height: 40, borderRadius: 9, marginTop: 2 }}
                     >
                       {item.kind === 'image' && item.has_preview ? (
                         <img src={mediaUrl('', item.id, 'preview')} alt="" />
                       ) : (
-                        <Icon name={kindIconName(item.kind)} size={18} />
+                        <Icon name={kindIconName(item.kind)} size={19} />
                       )}
                     </div>
 
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ fontWeight: 600, wordBreak: 'break-all', fontSize: 14 }}>{item.name}</div>
-                      {isTextLike && previewSnippet && (
+                      {(item.kind === 'text' || item.kind === 'code') && fullText && (
                         <div
                           style={{
                             marginTop: 6,
@@ -526,38 +463,48 @@ export function MobileDropApp() {
                             borderRadius: 8,
                             background: 'var(--bg-canvas)',
                             border: '1px solid var(--hairline)',
-                            fontSize: 13,
-                            lineHeight: 1.5,
+                            fontSize: 12.5,
+                            lineHeight: 1.55,
                             wordBreak: 'break-all',
                             userSelect: 'text',
                           }}
                         >
-                          {previewSnippet.slice(0, 280)}
-                          {(previewSnippet.length > 280 || item.text_content === null) ? '…' : ''}
+                          {fullText.slice(0, 320)}
+                          {fullText.length > 320 ? '…' : ''}
                         </div>
                       )}
-                      <small style={{ display: 'block', marginTop: 4, fontSize: 12, color: 'var(--ink-secondary)' }}>
+                      <small style={{ display: 'block', marginTop: 4, fontSize: 11.5, color: 'var(--ink-secondary)' }}>
                         {formatBytes(item.size_bytes)} · {formatRelativeTime(item.created_at)}
                       </small>
                     </div>
 
-                    {isTextLike ? (
+                    {(item.kind === 'text' || item.kind === 'code') && fullText ? (
                       <button
                         type="button"
                         className="btn btn-primary"
-                        disabled={copyingId === item.id}
-                        style={{ height: 40, padding: '0 14px', borderRadius: 9, flexShrink: 0 }}
-                        onClick={() => void handleCopyOutboundText(item)}
+                        style={{ height: 34, borderRadius: 9, flexShrink: 0 }}
+                        onClick={() => {
+                          void copyTextCrossContext(fullText).then(ok => {
+                            if (!ok) {
+                              notify('请长按上方文字手动复制')
+                              return
+                            }
+                            notify('已复制到 iPhone 剪贴板')
+                            void apiFetch(`/api/transfers/${encodeURIComponent(item.id)}/ack`, {
+                              method: 'POST',
+                            }).catch(() => {})
+                          })
+                        }}
                       >
                         <Icon name="copy" size={14} />
-                        {copyingId === item.id ? '加载中' : '复制'}
+                        复制
                       </button>
                     ) : (
                       <a
                         href={mediaUrl('', item.id, 'raw', true)}
                         download={item.name}
                         className="btn btn-primary"
-                        style={{ height: 40, padding: '0 14px', borderRadius: 9, textDecoration: 'none', flexShrink: 0 }}
+                        style={{ height: 34, borderRadius: 9, textDecoration: 'none', flexShrink: 0 }}
                       >
                         <Icon name="download" size={14} />
                         保存
@@ -573,9 +520,9 @@ export function MobileDropApp() {
         {tab === 'shortcut' && (
           <section className="mobile-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div>
-              <h3 style={{ margin: '0 0 6px', fontSize: 15 }}>免请求头快捷指令链接</h3>
-              <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.55 }}>
-                凭据已内嵌在下方路径中，粘贴到「获取 URL 内容」后<strong>无需填写任何请求头</strong>。首次使用请确认 iPhone「设置 → App → 快捷指令 → 本地网络」已开启。
+              <h3 style={{ margin: '0 0 6px', fontSize: 15 }}>免请求头快捷指令链接（一键复制）</h3>
+              <p style={{ margin: 0, fontSize: 12.5, color: 'var(--ink-secondary)', lineHeight: 1.55 }}>
+                凭据已内嵌在下方专属路径中，粘贴到「获取 URL 内容」后<strong>无需填写任何请求头</strong>。首次使用请确认 iPhone「设置 → App → 快捷指令 → 本地网络」已开启。
               </p>
             </div>
 
@@ -584,10 +531,10 @@ export function MobileDropApp() {
                 <button
                   type="button"
                   className="btn btn-primary"
-                  style={{ height: 44, borderRadius: 10, width: '100%', fontSize: 14 }}
+                  style={{ height: 42, borderRadius: 10, width: '100%' }}
                   onClick={() =>
                     void copyTextCrossContext(shortcutUrls.send_url).then(ok =>
-                      notify(ok ? '已复制「发往电脑」链接' : '复制失败'),
+                      notify(ok ? '已复制「发往电脑」专属链接' : '复制失败，请重试'),
                     )
                   }
                 >
@@ -597,10 +544,10 @@ export function MobileDropApp() {
                 <button
                   type="button"
                   className="btn btn-secondary"
-                  style={{ height: 44, borderRadius: 10, width: '100%', fontSize: 14 }}
+                  style={{ height: 42, borderRadius: 10, width: '100%' }}
                   onClick={() =>
                     void copyTextCrossContext(shortcutUrls.pull_url).then(ok =>
-                      notify(ok ? '已复制「获取电脑文件」链接' : '复制失败'),
+                      notify(ok ? '已复制「获取电脑文件」专属链接' : '复制失败，请重试'),
                     )
                   }
                 >
@@ -620,23 +567,39 @@ export function MobileDropApp() {
                 borderRadius: 10,
                 background: 'var(--bg-canvas)',
                 border: '1px solid var(--hairline)',
-                fontSize: 13,
-                lineHeight: 1.6,
+                fontSize: 12.5,
+                lineHeight: 1.65,
               }}
             >
-              <strong>快捷指令填法：</strong>
+              <strong>精确填法速查：</strong>
               <ol style={{ margin: '6px 0 0', paddingLeft: 18 }}>
                 <li>
-                  <strong>发往电脑：</strong>共享表单输入外层加<strong>「重复［输入快捷指令的信息］中的每一项」</strong>，内部放「获取 URL 内容」（<code>POST</code>，头部留空，表单文件字段绑定<strong>「重复项目」</strong>）。
+                  <strong>发往电脑（最省事法）：</strong>在快捷指令列表长按你现有的<strong>「扔进报销箱」→ 复制副本</strong>，只把里面的 URL 替换成上方复制的 <code>.../send</code> 链接即可（连头部和表单都不用动）！若新建，请务必像「扔进报销箱」一样外层加<strong>「重复［输入快捷指令的信息］中的每一项」</strong>，表单文件字段绑定<strong>「重复项目」</strong>。
                 </li>
                 <li>
-                  <strong>获取电脑文件：</strong>「获取 URL 内容」粘贴拉取链接（<code>GET</code>，头部留空）→ 如果「文件大小 大于 0」→「存储文件」。
+                  <strong>获取电脑文件：</strong>动作「获取 URL 内容」粘贴上方拉取链接（方法 <code>GET</code>，头部留空）→ 如果「文件大小 大于 0」→「存储文件」到文件夹。
                 </li>
               </ol>
             </div>
           </section>
         )}
       </div>
+
+      {getMobileToken() && (
+        <div style={{ textAlign: 'center', marginTop: 4 }}>
+          <button
+            type="button"
+            style={{ fontSize: 12.5, color: 'var(--ink-tertiary)' }}
+            onClick={() => {
+              setShortcutUrls(null)
+              setMobileToken('')
+              setPaired(false)
+            }}
+          >
+            退出当前设备连接
+          </button>
+        </div>
+      )}
 
       {toastPresence.mounted && (
         <div className={`toast-pill ${toastPresence.stage}`}>{toastText}</div>
