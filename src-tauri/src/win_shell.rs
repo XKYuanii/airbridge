@@ -961,3 +961,128 @@ pub fn pick_multiple_files_dialog(hwnd_raw: isize, title: &str) -> Result<Vec<Pa
         Ok(out)
     }
 }
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PdfPageSize {
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PdfDocMeta {
+    pub page_count: u32,
+    pub pages: Vec<PdfPageSize>,
+}
+
+fn open_winrt_pdf_document(pdf_path: &Path) -> Result<windows::Data::Pdf::PdfDocument, String> {
+    use windows::core::HSTRING;
+    use windows::Data::Pdf::PdfDocument;
+    use windows::Storage::StorageFile;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+
+    let canon = pdf_path
+        .canonicalize()
+        .map_err(|e| format!("无法解析 PDF 路径：{e}"))?;
+    let raw = canon.to_string_lossy();
+    let dos_path = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(dos_path))
+        .map_err(|e| format!("打开 PDF 文件句柄失败：{e}"))?
+        .get()
+        .map_err(|e| format!("读取 PDF 存储对象失败：{e}"))?;
+
+    let doc = PdfDocument::LoadFromFileAsync(&file)
+        .map_err(|e| format!("解析 PDF 文档失败：{e}"))?
+        .get()
+        .map_err(|e| format!("加载 PDF 内容失败：{e}"))?;
+
+    if doc.IsPasswordProtected().unwrap_or(false) {
+        return Err("PDF 文档受密码保护".into());
+    }
+    Ok(doc)
+}
+
+pub fn inspect_pdf_document(pdf_path: &Path) -> Result<PdfDocMeta, String> {
+    let doc = open_winrt_pdf_document(pdf_path)?;
+    let count = doc.PageCount().map_err(|e| format!("读取页数失败：{e}"))?;
+    if count == 0 {
+        return Err("PDF 文档不包含有效页面".into());
+    }
+    let inspect_limit = count.min(200);
+    let mut pages = Vec::with_capacity(inspect_limit as usize);
+    for idx in 0..inspect_limit {
+        let page = doc.GetPage(idx).map_err(|e| format!("读取第 {} 页失败：{e}", idx + 1))?;
+        let sz = page.Size().map_err(|e| format!("读取页面尺寸失败：{e}"))?;
+        let _ = page.Close();
+        pages.push(PdfPageSize {
+            width: sz.Width.max(1.0),
+            height: sz.Height.max(1.0),
+        });
+    }
+    Ok(PdfDocMeta {
+        page_count: inspect_limit,
+        pages,
+    })
+}
+
+pub fn render_pdf_page_png(pdf_path: &Path, page_index: u32, max_edge_px: u32) -> Result<Vec<u8>, String> {
+    use windows::Data::Pdf::PdfPageRenderOptions;
+    use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+    use windows::UI::Color;
+
+    let doc = open_winrt_pdf_document(pdf_path)?;
+    let count = doc.PageCount().map_err(|e| e.to_string())?;
+    if page_index >= count {
+        return Err("请求的 PDF 页码超出范围".into());
+    }
+    let page = doc
+        .GetPage(page_index)
+        .map_err(|e| format!("读取 PDF 页面失败：{e}"))?;
+    let sz = page.Size().map_err(|e| e.to_string())?;
+    let w = sz.Width.max(1.0);
+    let h = sz.Height.max(1.0);
+    let longest = w.max(h);
+    let scale = (max_edge_px.clamp(800, 3200) as f32 / longest).clamp(1.5, 3.6);
+    let dst_w = (w * scale).round().max(1.0) as u32;
+    let dst_h = (h * scale).round().max(1.0) as u32;
+
+    let opts = PdfPageRenderOptions::new().map_err(|e| e.to_string())?;
+    opts.SetDestinationWidth(dst_w).map_err(|e| e.to_string())?;
+    opts.SetDestinationHeight(dst_h).map_err(|e| e.to_string())?;
+    opts.SetBackgroundColor(Color {
+        A: 255,
+        R: 255,
+        G: 255,
+        B: 255,
+    })
+    .map_err(|e| e.to_string())?;
+    let _ = opts.SetIsIgnoringHighContrast(true);
+
+    let mem_stream = InMemoryRandomAccessStream::new().map_err(|e| e.to_string())?;
+    page.RenderWithOptionsToStreamAsync(&mem_stream, &opts)
+        .map_err(|e| format!("启动 PDF 页面渲染失败：{e}"))?
+        .get()
+        .map_err(|e| format!("渲染 PDF 页面位图失败：{e}"))?;
+    let _ = page.Close();
+
+    mem_stream.Seek(0).map_err(|e| e.to_string())?;
+    let total_bytes = mem_stream.Size().map_err(|e| e.to_string())? as usize;
+    if total_bytes == 0 {
+        return Err("PDF 页面渲染结果为空".into());
+    }
+    let reader = DataReader::CreateDataReader(&mem_stream).map_err(|e| e.to_string())?;
+    reader
+        .LoadAsync(total_bytes as u32)
+        .map_err(|e| e.to_string())?
+        .get()
+        .map_err(|e| e.to_string())?;
+    let mut out = vec![0u8; total_bytes];
+    reader.ReadBytes(&mut out).map_err(|e| e.to_string())?;
+    let _ = reader.Close();
+    let _ = mem_stream.Close();
+    Ok(out)
+}

@@ -1569,14 +1569,117 @@ button:disabled {
   justify-content: center;
   position: relative;
   background: var(--bg-canvas);
-  overflow: auto;
+  overflow: hidden;
 }
 
-.ql-stage img.ql-img {
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
+.ql-pan-viewport {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.ql-pan-viewport[data-dragging="true"] {
+  cursor: grabbing;
+}
+
+.ql-pan-canvas {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  transform-origin: center center;
+  will-change: transform;
+}
+
+.ql-pan-canvas.smooth-step {
   transition: transform 0.13s var(--ease-snappy);
+}
+
+.ql-pan-viewport img.ql-img {
+  display: block;
+  max-width: none;
+  max-height: none;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+  border-radius: 3px;
+}
+
+.ql-pdf-page-sheet {
+  background: #FFFFFF;
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  border-radius: 4px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.09);
+  overflow: hidden;
+  flex: none;
+}
+
+.ql-pdf-page-sheet img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.ql-zoom-pill {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  height: 28px;
+  padding: 0 6px;
+  border-radius: 99px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--shadow-card);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  z-index: 5;
+  font-size: 11.5px;
+  color: var(--ink-primary);
+}
+
+.ql-zoom-pill button {
+  height: 22px;
+  min-width: 24px;
+  padding: 0 6px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 560;
+  color: var(--ink-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ql-zoom-pill button:hover {
+  background: var(--bg-hover);
+}
+
+.ql-zoom-sep {
+  width: 1px;
+  height: 13px;
+  background: var(--hairline-strong);
+  margin: 0 3px;
+}
+
+.ql-zoom-pages {
+  padding: 0 6px;
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  white-space: nowrap;
 }
 
 .ql-stage video {

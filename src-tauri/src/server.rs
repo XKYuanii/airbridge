@@ -227,6 +227,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/transfers/:id/rotate", post(api_rotate_transfer))
         .route("/api/transfers/:id/raw", get(api_transfer_raw))
         .route("/api/transfers/:id/preview", get(api_transfer_preview))
+        .route("/api/transfers/:id/pdf-info", get(api_transfer_pdf_info))
+        .route("/api/transfers/:id/pdf-page/:page", get(api_transfer_pdf_page))
         .route("/dav", any(webdav::handle_webdav_root))
         .route("/dav/", any(webdav::handle_webdav_root))
         .route("/dav/*path", any(webdav::handle_webdav_subpath))
@@ -2363,6 +2365,136 @@ async fn api_transfer_preview(
     };
 
     // Previews & thumbnails are content-addressed by SHA-256 — allow Blink in-memory decoded bitmap cache!
+    let h = resp.headers_mut();
+    if let Ok(ev) = etag_val.parse() {
+        h.insert(header::ETAG, ev);
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        "private, max-age=86400, immutable".parse().unwrap(),
+    );
+    Ok(resp)
+}
+
+async fn api_transfer_pdf_info(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let _ = authenticate_or_local(&state, Some(peer), &headers)?;
+    let item = state
+        .db
+        .get_transfer_row_only(&id)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "文件不存在"))?;
+    if item.kind != "pdf" {
+        return Err(json_err(StatusCode::BAD_REQUEST, "该记录不是 PDF 文档"));
+    }
+
+    let stored = PathBuf::from(&item.stored_path);
+    let meta = tokio::task::spawn_blocking(move || crate::win_shell::inspect_pdf_document(&stored))
+        .await
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+        .map_err(|e| json_err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+
+    let mut resp = Json(meta).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        "private, max-age=86400, immutable".parse().unwrap(),
+    );
+    Ok(resp)
+}
+
+async fn api_transfer_pdf_page(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath((id, page_idx)): AxumPath<(String, u32)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let _ = authenticate_or_local_with_query(
+        &state,
+        Some(peer),
+        &headers,
+        q.get("token").map(String::as_str),
+    )?;
+    let item = state
+        .db
+        .get_transfer_row_only(&id)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "文件不存在"))?;
+    if item.kind != "pdf" {
+        return Err(json_err(StatusCode::BAD_REQUEST, "该记录不是 PDF 文档"));
+    }
+
+    let etag_val = format!("\"{}-pdf-p{}\"", item.sha256, page_idx);
+    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        if inm.trim() == etag_val {
+            let mut not_mod = StatusCode::NOT_MODIFIED.into_response();
+            let h = not_mod.headers_mut();
+            h.insert(header::ETAG, etag_val.parse().unwrap());
+            h.insert(
+                header::CACHE_CONTROL,
+                "private, max-age=86400, immutable".parse().unwrap(),
+            );
+            return Ok(not_mod);
+        }
+    }
+
+    let previews_dir = state.engine.previews_dir();
+    let _ = tokio::fs::create_dir_all(&previews_dir).await;
+    let cached_png = previews_dir.join(format!("{}_pdf_p{}.png", item.sha256, page_idx));
+
+    if !cached_png.exists() {
+        let stored = PathBuf::from(&item.stored_path);
+        let bytes = tokio::task::spawn_blocking(move || {
+            crate::win_shell::render_pdf_page_png(&stored, page_idx, 2200)
+        })
+        .await
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+        .map_err(|e| json_err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+
+        let tmp_png = previews_dir.join(format!(
+            ".tmp-pdf-{}-p{}-{}.png",
+            item.sha256,
+            page_idx,
+            uuid::Uuid::new_v4()
+        ));
+        if tokio::fs::write(&tmp_png, &bytes).await.is_ok() {
+            if tokio::fs::rename(&tmp_png, &cached_png).await.is_err() {
+                let _ = tokio::fs::remove_file(&tmp_png).await;
+            }
+        }
+        if !cached_png.exists() {
+            let mut resp = (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "image/png")],
+                bytes,
+            )
+                .into_response();
+            let h = resp.headers_mut();
+            if let Ok(ev) = etag_val.parse() {
+                h.insert(header::ETAG, ev);
+            }
+            h.insert(
+                header::CACHE_CONTROL,
+                "private, max-age=86400, immutable".parse().unwrap(),
+            );
+            return Ok(resp);
+        }
+    }
+
+    let mut resp = stream_file_response(
+        &cached_png,
+        &format!("page-{}.png", page_idx + 1),
+        "image/png",
+        &headers,
+        false,
+    )
+    .await
+    .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))?;
+
     let h = resp.headers_mut();
     if let Ok(ev) = etag_val.parse() {
         h.insert(header::ETAG, ev);

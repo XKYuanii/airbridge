@@ -328,6 +328,23 @@ export function mediaUrl(
   return `${base}/api/transfers/${encodeURIComponent(id)}/${type}${q}`
 }
 
+export interface PdfPageSize {
+  width: number
+  height: number
+}
+
+export interface PdfDocInfo {
+  page_count: number
+  pages: PdfPageSize[]
+}
+
+export const fetchPdfInfo = (id: string) =>
+  apiFetch<PdfDocInfo>(`/api/transfers/${encodeURIComponent(id)}/pdf-info`)
+
+export function pdfPageUrl(base: string, id: string, pageIndex: number): string {
+  return `${base}/api/transfers/${encodeURIComponent(id)}/pdf-page/${pageIndex}`
+}
+
 export async function uploadFilesWithProgress(
   files: File[],
   direction: 'inbound' | 'outbound',
