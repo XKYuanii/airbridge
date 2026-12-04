@@ -1,0 +1,788 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light" data-palette="apple-blue">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AirBridge — DESIGN.md Visual Specimen (Light)</title>
+  <style>
+    :root,
+    [data-palette="apple-blue"] {
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+      --font-mono: "SF Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
+      --ease-snappy: cubic-bezier(0.2, 0.9, 0.3, 1);
+
+      --bg-shell: #ECEEF2;
+      --bg-sidebar: #E8EAEF;
+      --bg-canvas: #F6F7F9;
+      --bg-toolbar: #FBFCFD;
+      --bg-subtle: #E8EBEF;
+      --bg-elevated: #FFFFFF;
+      --bg-nav-active: rgba(0, 0, 0, 0.068);
+      --bg-hover: rgba(15, 23, 42, 0.048);
+      --bg-selected: rgba(0, 102, 204, 0.11);
+
+      --ink-primary: #16181C;
+      --ink-secondary: #4E5561;
+      --ink-tertiary: #636B78;
+
+      --accent: #0066CC;
+      --accent-btn: #0066CC;
+      --accent-hover: #0055AD;
+      --accent-soft: rgba(0, 102, 204, 0.11);
+      --accent-fg: #FFFFFF;
+
+      --success: #188038;
+      --warning: #C26401;
+      --danger: #C5221F;
+
+      --hairline: rgba(15, 23, 42, 0.085);
+      --hairline-strong: rgba(15, 23, 42, 0.15);
+
+      --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.055), 0 0 0 0.5px rgba(15, 23, 42, 0.04);
+      --shadow-float: 0 14px 32px rgba(10, 14, 24, 0.16), 0 2px 6px rgba(10, 14, 24, 0.07);
+      color-scheme: light;
+    }
+
+    [data-palette="warm-paper"] {
+      --bg-shell: #EAE7DF; --bg-sidebar: #E6E3DA; --bg-canvas: #F5F3EE; --bg-toolbar: #FAF9F5;
+      --bg-subtle: #E7E4DB; --bg-elevated: #FFFFFF; --bg-selected: rgba(23, 92, 74, 0.12);
+      --ink-primary: #181E1B; --ink-secondary: #48534D; --ink-tertiary: #5E6A63;
+      --accent: #175C4A; --accent-btn: #175C4A; --accent-hover: #124A3B; --accent-soft: rgba(23, 92, 74, 0.11);
+    }
+    [data-palette="classic-cobalt"] {
+      --bg-shell: #E6EBF4; --bg-sidebar: #E2E7F1; --bg-canvas: #F3F6FB; --bg-toolbar: #F9FAFD;
+      --bg-subtle: #E3E9F3; --bg-elevated: #FFFFFF; --bg-selected: rgba(29, 78, 168, 0.12);
+      --ink-primary: #151F2E; --ink-secondary: #465469; --ink-tertiary: #5B6A80;
+      --accent: #1D4EA8; --accent-btn: #1D4EA8; --accent-hover: #163E87; --accent-soft: rgba(29, 78, 168, 0.11);
+    }
+    [data-palette="celadon-slate"] {
+      --bg-shell: #E5EAEE; --bg-sidebar: #E1E6EB; --bg-canvas: #F2F5F7; --bg-toolbar: #F8FAFB;
+      --bg-subtle: #E3E8ED; --bg-elevated: #FFFFFF; --bg-selected: rgba(52, 80, 102, 0.12);
+      --ink-primary: #19232B; --ink-secondary: #475763; --ink-tertiary: #5C6D79;
+      --accent: #345066; --accent-btn: #345066; --accent-hover: #283F51; --accent-soft: rgba(52, 80, 102, 0.12);
+    }
+    [data-palette="ink-graphite"] {
+      --bg-shell: #E8E8E6; --bg-sidebar: #E4E4E2; --bg-canvas: #F4F4F2; --bg-toolbar: #FAFAFA;
+      --bg-subtle: #E6E6E4; --bg-elevated: #FFFFFF; --bg-selected: rgba(45, 48, 52, 0.11);
+      --ink-primary: #1A1C1F; --ink-secondary: #4D5158; --ink-tertiary: #62676F;
+      --accent: #32363B; --accent-btn: #32363B; --accent-hover: #222529; --accent-soft: rgba(50, 54, 59, 0.11);
+    }
+    [data-palette="apple-space"] {
+      --bg-shell: #EAECEF; --bg-sidebar: #E5E8EC; --bg-canvas: #F5F6F8; --bg-toolbar: #FAFBFC;
+      --bg-subtle: #E4E7EC; --bg-elevated: #FFFFFF; --bg-selected: rgba(44, 49, 58, 0.11);
+      --ink-primary: #191C21; --ink-secondary: #4C525C; --ink-tertiary: #616874;
+      --accent: #2C313A; --accent-btn: #2C313A; --accent-hover: #1E2229; --accent-soft: rgba(44, 49, 58, 0.11);
+    }
+
+    [data-theme="dark"],
+    [data-theme="dark"][data-palette="apple-blue"] {
+      --bg-shell: #17181B; --bg-sidebar: #1A1B1F; --bg-canvas: #1F2126; --bg-toolbar: #23252B;
+      --bg-subtle: #2A2D34; --bg-elevated: #282B32;
+      --bg-nav-active: rgba(255, 255, 255, 0.1); --bg-hover: rgba(255, 255, 255, 0.06);
+      --bg-selected: rgba(56, 152, 255, 0.22);
+      --ink-primary: #F3F5F8; --ink-secondary: #B2B8C4; --ink-tertiary: #969DAA;
+      --accent: #4DA3FF; --accent-btn: #0066CC; --accent-hover: #0077ED; --accent-soft: rgba(77, 163, 255, 0.18);
+      --success: #34D058; --warning: #FFAB2E; --danger: #FF5A52;
+      --hairline: rgba(255, 255, 255, 0.08); --hairline-strong: rgba(255, 255, 255, 0.14);
+      --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.3);
+      --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(255, 255, 255, 0.045);
+      --shadow-float: 0 16px 36px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.1);
+      color-scheme: dark;
+    }
+    [data-theme="dark"][data-palette="warm-paper"] {
+      --bg-shell: #161A18; --bg-sidebar: #181D1A; --bg-canvas: #1D2320; --bg-toolbar: #212824;
+      --bg-subtle: #28302C; --bg-elevated: #27302B; --bg-selected: rgba(82, 196, 160, 0.2);
+      --accent: #58C7A3; --accent-btn: #175C4A; --accent-hover: #1D705A; --accent-soft: rgba(88, 199, 163, 0.18);
+    }
+    [data-theme="dark"][data-palette="classic-cobalt"] {
+      --bg-shell: #151923; --bg-sidebar: #171C27; --bg-canvas: #1B222F; --bg-toolbar: #202837;
+      --bg-subtle: #263042; --bg-elevated: #263144; --bg-selected: rgba(122, 170, 255, 0.2);
+      --accent: #82B0FF; --accent-btn: #2156B8; --accent-hover: #2A65D1; --accent-soft: rgba(130, 176, 255, 0.18);
+    }
+    [data-theme="dark"][data-palette="celadon-slate"] {
+      --bg-shell: #151A1F; --bg-sidebar: #181E24; --bg-canvas: #1C232A; --bg-toolbar: #212931;
+      --bg-subtle: #27313B; --bg-elevated: #27323C; --bg-selected: rgba(150, 180, 202, 0.2);
+      --accent: #9EC0D8; --accent-btn: #345066; --accent-hover: #3F607A; --accent-soft: rgba(158, 192, 216, 0.18);
+    }
+    [data-theme="dark"][data-palette="ink-graphite"] {
+      --bg-shell: #18191B; --bg-sidebar: #1B1C1F; --bg-canvas: #202225; --bg-toolbar: #24272B;
+      --bg-subtle: #2B2E33; --bg-elevated: #2B2E34; --bg-selected: rgba(182, 188, 196, 0.18);
+      --accent: #C2C8D0; --accent-btn: #3D4249; --accent-hover: #4B5159; --accent-soft: rgba(194, 200, 208, 0.18);
+    }
+    [data-theme="dark"][data-palette="apple-space"] {
+      --bg-shell: #15171B; --bg-sidebar: #181A1F; --bg-canvas: #1D2026; --bg-toolbar: #22252C;
+      --bg-subtle: #292D36; --bg-elevated: #272B33; --bg-selected: rgba(138, 184, 255, 0.2);
+      --accent: #8AB8FF; --accent-btn: #2A4B7C; --accent-hover: #345C96; --accent-soft: rgba(138, 184, 255, 0.18);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 32px 34px;
+      background: var(--bg-shell);
+      color: var(--ink-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.45;
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .board {
+      max-width: 1096px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    /* Top Specimen Header */
+    .spec-header {
+      background: var(--bg-elevated);
+      border: 1px solid var(--hairline-strong);
+      border-radius: 10px;
+      padding: 16px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      box-shadow: var(--shadow-card);
+    }
+    .spec-brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .squircle {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      background: var(--accent-btn);
+      color: #FFFFFF;
+      display: grid;
+      place-items: center;
+      box-shadow: var(--shadow-xs);
+      flex: none;
+    }
+    .spec-brand h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 680;
+      letter-spacing: -0.015em;
+    }
+    .spec-brand p {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+    .spec-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .seg-group {
+      display: inline-flex;
+      background: var(--bg-subtle);
+      padding: 2px;
+      border-radius: 7px;
+      border: 1px solid var(--hairline);
+      gap: 2px;
+    }
+    .seg-btn {
+      border: 0;
+      background: transparent;
+      color: var(--ink-secondary);
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 560;
+      height: 24px;
+      padding: 0 9px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    .seg-btn.active {
+      background: var(--bg-elevated);
+      color: var(--ink-primary);
+      box-shadow: var(--shadow-xs);
+    }
+
+    /* Bento Grid */
+    .bento-2col {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 16px;
+    }
+    .panel {
+      background: var(--bg-canvas);
+      border: 1px solid var(--hairline-strong);
+      border-radius: 10px;
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .panel-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 1px solid var(--hairline);
+      padding-bottom: 8px;
+    }
+    .panel-head h2 {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+    }
+    .panel-head span {
+      font-size: 11px;
+      font-family: var(--font-mono);
+      color: var(--ink-tertiary);
+      white-space: nowrap;
+    }
+
+    /* Swatches */
+    .swatch-grid {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 8px;
+    }
+    .swatch {
+      background: var(--bg-elevated);
+      border: 1px solid var(--hairline);
+      border-radius: 7px;
+      overflow: hidden;
+      box-shadow: var(--shadow-xs);
+    }
+    .swatch-chip {
+      height: 36px;
+      border-bottom: 1px solid var(--hairline);
+    }
+    .swatch-meta {
+      padding: 6px 7px;
+    }
+    .swatch-meta strong {
+      display: block;
+      font-size: 11px;
+      font-weight: 620;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .swatch-meta code {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--ink-tertiary);
+      margin-top: 1px;
+    }
+
+    /* 6 Palettes Showcase */
+    .palette-cards {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 8px;
+    }
+    .pal-card {
+      border-radius: 8px;
+      border: 1px solid var(--hairline-strong);
+      overflow: hidden;
+      cursor: pointer;
+      background: var(--bg-elevated);
+      transition: transform 0.1s var(--ease-snappy), border-color 0.1s ease;
+    }
+    .pal-card.active {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent);
+    }
+    .pal-mini-win {
+      height: 54px;
+      display: grid;
+      grid-template-columns: 34% 66%;
+      border-bottom: 1px solid var(--hairline);
+    }
+    .pal-mini-side {
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .pal-mini-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+    }
+    .pal-mini-bar {
+      height: 4px;
+      border-radius: 2px;
+      opacity: 0.25;
+    }
+    .pal-mini-main {
+      padding: 7px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .pal-mini-cta {
+      align-self: flex-end;
+      height: 12px;
+      width: 34px;
+      border-radius: 3px;
+    }
+    .pal-label {
+      padding: 6px 8px;
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+    }
+    .pal-label strong { font-size: 11.5px; font-weight: 620; }
+    .pal-label span { font-size: 10px; font-family: var(--font-mono); color: var(--ink-tertiary); }
+
+    /* Typography Table */
+    .type-rows {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .type-row {
+      background: var(--bg-elevated);
+      border: 1px solid var(--hairline);
+      border-radius: 7px;
+      padding: 7px 11px;
+      display: grid;
+      grid-template-columns: 128px 1fr auto;
+      align-items: center;
+      gap: 10px;
+    }
+    .type-spec {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--ink-tertiary);
+    }
+    .type-badge {
+      font-size: 10.5px;
+      padding: 1px 7px;
+      border-radius: 99px;
+      background: var(--bg-subtle);
+      color: var(--ink-secondary);
+      font-family: var(--font-mono);
+      white-space: nowrap;
+    }
+
+    /* Live Authentic Components Mockup */
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 7px;
+    }
+    .btn {
+      height: 28px;
+      padding: 0 11px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12.5px;
+      font-weight: 560;
+      border: 0;
+      cursor: pointer;
+    }
+    .btn-primary { background: var(--accent-btn); color: #FFFFFF; }
+    .btn-secondary { background: var(--bg-elevated); border: 1px solid var(--hairline-strong); color: var(--ink-primary); }
+    .btn-active { background: var(--accent-soft); border: 1px solid var(--accent); color: var(--accent); }
+    .btn-disabled { background: var(--bg-subtle); border: 1px solid var(--hairline); color: var(--ink-tertiary); }
+    .btn-danger { background: var(--danger); color: #FFFFFF; }
+
+    /* Mini Authentic AirBridge Window Specimen */
+    .mini-airbridge {
+      background: var(--bg-shell);
+      border: 1px solid var(--hairline-strong);
+      border-radius: 8px;
+      overflow: hidden;
+      display: grid;
+      grid-template-columns: 152px 1fr;
+      box-shadow: var(--shadow-card);
+    }
+    .ma-side {
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--hairline);
+      padding: 10px 7px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .ma-nav {
+      height: 28px;
+      padding: 0 8px;
+      border-radius: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      color: var(--ink-secondary);
+    }
+    .ma-nav.active {
+      background: var(--bg-nav-active);
+      color: var(--ink-primary);
+      font-weight: 600;
+    }
+    .ma-badge {
+      font-size: 10.5px;
+      padding: 0 6px;
+      line-height: 16px;
+      border-radius: 99px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .ma-main {
+      background: var(--bg-canvas);
+      display: flex;
+      flex-direction: column;
+    }
+    .ma-toolbar {
+      height: 38px;
+      background: var(--bg-toolbar);
+      padding: 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 650;
+    }
+    .ma-sendbar {
+      background: var(--bg-toolbar);
+      border-bottom: 1px solid var(--hairline);
+      padding: 0 12px 8px;
+      display: flex;
+      gap: 6px;
+    }
+    .ma-input {
+      flex: 1;
+      height: 30px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--hairline-strong);
+      border-radius: 7px;
+      padding: 0 9px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--ink-tertiary);
+    }
+    .ma-rows {
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+    }
+    .ma-row {
+      height: 32px;
+      padding: 0 8px;
+      border-bottom: 1px solid var(--hairline);
+      display: grid;
+      grid-template-columns: 1fr 68px 56px;
+      align-items: center;
+      font-size: 12.5px;
+    }
+    .ma-row.selected {
+      background: var(--bg-selected);
+      border-radius: 5px;
+      border-bottom-color: transparent;
+    }
+    .ma-row.last { border-bottom: 0; }
+    .ma-row small { color: var(--ink-secondary); font-size: 11.5px; text-align: right; }
+
+    /* Signature Capsule + Zoom Pill + Radii */
+    .sig-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .capsule-mock {
+      width: 326px;
+      height: 66px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--hairline-strong);
+      border-radius: 10px;
+      box-shadow: var(--shadow-float);
+      padding: 0 12px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex: none;
+    }
+    .cap-thumb {
+      width: 40px;
+      height: 40px;
+      border-radius: 7px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 11px;
+      flex: none;
+    }
+    .cap-info { flex: 1; min-width: 0; }
+    .cap-tag { font-size: 10.5px; font-weight: 620; color: var(--accent); }
+    .cap-name { font-size: 12.5px; font-weight: 620; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .cap-sub { font-size: 10.5px; color: var(--ink-tertiary); }
+
+    .radii-strip {
+      flex: 1;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 7px;
+    }
+    .rad-box {
+      height: 66px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--hairline-strong);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      box-shadow: var(--shadow-xs);
+    }
+    .rad-box strong { font-size: 11.5px; font-family: var(--font-mono); }
+    .rad-box span { font-size: 10px; color: var(--ink-tertiary); }
+  </style>
+</head>
+<body>
+  <div class="board">
+    <header class="spec-header">
+      <div class="spec-brand">
+        <div class="squircle">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/>
+            <circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/>
+          </svg>
+        </div>
+        <div>
+          <h1>AirBridge Design System Specimen · DESIGN.md v1.3.0</h1>
+          <p>Native 13px Desktop Utility · Five-Tier Opaque Surfaces · WCAG AA Contrast · 240Hz Compositor-Safe</p>
+        </div>
+      </div>
+
+      <div class="spec-controls">
+        <div class="seg-group" id="themeGroup">
+          <button class="seg-btn active" data-set-theme="light">Light</button>
+          <button class="seg-btn " data-set-theme="dark">Dark</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Section 1: 6 Built-in Palettes Picker + Surface/Ink Tokens -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2>01 · Curated Six Dual-Mode Palettes &amp; Five-Tier Opaque Surface Tokens</h2>
+        <span>Click any palette card to preview live · Zero backdrop-filter blur</span>
+      </div>
+
+      <div class="palette-cards" id="paletteCards">
+        <div class="pal-card active" data-set-palette="apple-blue">
+          <div class="pal-mini-win" style="background:#F6F7F9">
+            <div class="pal-mini-side" style="background:#E8EAEF"><div class="pal-mini-dot" style="background:#0066CC"></div><div class="pal-mini-bar" style="background:#16181C"></div></div>
+            <div class="pal-mini-main"><div class="pal-mini-bar" style="background:#16181C;width:72%"></div><div class="pal-mini-cta" style="background:#0066CC"></div></div>
+          </div>
+          <div class="pal-label"><strong>Ocean Blue</strong><span>#0066CC</span></div>
+        </div>
+        <div class="pal-card" data-set-palette="warm-paper">
+          <div class="pal-mini-win" style="background:#F5F3EE">
+            <div class="pal-mini-side" style="background:#E6E3DA"><div class="pal-mini-dot" style="background:#175C4A"></div><div class="pal-mini-bar" style="background:#181E1B"></div></div>
+            <div class="pal-mini-main"><div class="pal-mini-bar" style="background:#181E1B;width:72%"></div><div class="pal-mini-cta" style="background:#175C4A"></div></div>
+          </div>
+          <div class="pal-label"><strong>Warm Paper</strong><span>#175C4A</span></div>
+        </div>
+        <div class="pal-card" data-set-palette="classic-cobalt">
+          <div class="pal-mini-win" style="background:#F3F6FB">
+            <div class="pal-mini-side" style="background:#E2E7F1"><div class="pal-mini-dot" style="background:#1D4EA8"></div><div class="pal-mini-bar" style="background:#151F2E"></div></div>
+            <div class="pal-mini-main"><div class="pal-mini-bar" style="background:#151F2E;width:72%"></div><div class="pal-mini-cta" style="background:#1D4EA8"></div></div>
+          </div>
+          <div class="pal-label"><strong>Cobalt</strong><span>#1D4EA8</span></div>
+        </div>
+        <div class="pal-card" data-set-palette="celadon-slate">
+          <div class="pal-mini-win" style="background:#F2F5F7">
+            <div class="pal-mini-side" style="background:#E1E6EB"><div class="pal-mini-dot" style="background:#345066"></div><div class="pal-mini-bar" style="background:#19232B"></div></div>
+            <div class="pal-mini-main"><div class="pal-mini-bar" style="background:#19232B;width:72%"></div><div class="pal-mini-cta" style="background:#345066"></div></div>
+          </div>
+          <div class="pal-label"><strong>Celadon</strong><span>#345066</span></div>
+        </div>
+        <div class="pal-card" data-set-palette="ink-graphite">
+          <div class="pal-mini-win" style="background:#F4F4F2">
+            <div class="pal-mini-side" style="background:#E4E4E2"><div class="pal-mini-dot" style="background:#32363B"></div><div class="pal-mini-bar" style="background:#1A1C1F"></div></div>
+            <div class="pal-mini-main"><div class="pal-mini-bar" style="background:#1A1C1F;width:72%"></div><div class="pal-mini-cta" style="background:#32363B"></div></div>
+          </div>
+          <div class="pal-label"><strong>Ink Graphite</strong><span>#32363B</span></div>
+        </div>
+        <div class="pal-card" data-set-palette="apple-space">
+          <div class="pal-mini-win" style="background:#F5F6F8">
+            <div class="pal-mini-side" style="background:#E5E8EC"><div class="pal-mini-dot" style="background:#2C313A"></div><div class="pal-mini-bar" style="background:#191C21"></div></div>
+            <div class="pal-mini-main"><div class="pal-mini-bar" style="background:#191C21;width:72%"></div><div class="pal-mini-cta" style="background:#2C313A"></div></div>
+          </div>
+          <div class="pal-label"><strong>Space Grey</strong><span>#2C313A</span></div>
+        </div>
+      </div>
+
+      <div class="swatch-grid">
+        <div class="swatch"><div class="swatch-chip" style="background:var(--bg-shell)"></div><div class="swatch-meta"><strong>--bg-shell</strong><code data-token="--bg-shell"></code></div></div>
+        <div class="swatch"><div class="swatch-chip" style="background:var(--bg-sidebar)"></div><div class="swatch-meta"><strong>--bg-sidebar</strong><code data-token="--bg-sidebar"></code></div></div>
+        <div class="swatch"><div class="swatch-chip" style="background:var(--bg-canvas)"></div><div class="swatch-meta"><strong>--bg-canvas</strong><code data-token="--bg-canvas"></code></div></div>
+        <div class="swatch"><div class="swatch-chip" style="background:var(--bg-toolbar)"></div><div class="swatch-meta"><strong>--bg-toolbar</strong><code data-token="--bg-toolbar"></code></div></div>
+        <div class="swatch"><div class="swatch-chip" style="background:var(--bg-elevated)"></div><div class="swatch-meta"><strong>--bg-elevated</strong><code data-token="--bg-elevated"></code></div></div>
+        <div class="swatch"><div class="swatch-chip" style="background:var(--accent)"></div><div class="swatch-meta"><strong>--accent</strong><code data-token="--accent"></code></div></div>
+        <div class="swatch"><div class="swatch-chip" style="background:var(--ink-primary)"></div><div class="swatch-meta"><strong>--ink-primary</strong><code data-token="--ink-primary"></code></div></div>
+        <div class="swatch"><div class="swatch-chip" style="background:var(--ink-secondary)"></div><div class="swatch-meta"><strong>--ink-secondary</strong><code data-token="--ink-secondary"></code></div></div>
+        <div class="swatch"><div class="swatch-chip" style="background:var(--ink-tertiary)"></div><div class="swatch-meta"><strong>--ink-tertiary</strong><code data-token="--ink-tertiary"></code></div></div>
+        <div class="swatch"><div class="swatch-chip" style="background:var(--success)"></div><div class="swatch-meta"><strong>--success</strong><code data-token="--success"></code></div></div>
+        <div class="swatch"><div class="swatch-chip" style="background:var(--warning)"></div><div class="swatch-meta"><strong>--warning</strong><code data-token="--warning"></code></div></div>
+        <div class="swatch"><div class="swatch-chip" style="background:var(--danger)"></div><div class="swatch-meta"><strong>--danger</strong><code data-token="--danger"></code></div></div>
+      </div>
+    </section>
+
+    <!-- Section 2 & 3: Live Component Specimen + Typography Hierarchy -->
+    <div class="bento-2col">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>02 · Authentic 2-Pane Workspace &amp; Control States</h2>
+          <span>960×620 footprint · 28px/34px controls</span>
+        </div>
+
+        <div class="btn-row">
+          <button class="btn btn-primary">Send Files</button>
+          <button class="btn btn-secondary">Copy Image</button>
+          <button class="btn btn-active">Selected</button>
+          <button class="btn btn-disabled" disabled>Disabled</button>
+          <button class="btn btn-danger">Revoke</button>
+        </div>
+
+        <div class="mini-airbridge">
+          <div class="ma-side">
+            <div class="ma-nav"><span>Recent</span></div>
+            <div class="ma-nav active"><span>Inbound</span><span class="ma-badge">12</span></div>
+            <div class="ma-nav"><span>Outbound</span></div>
+            <div class="ma-nav"><span>Archived</span></div>
+            <div style="margin-top:auto;padding-top:8px;border-top:1px solid var(--hairline);display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--ink-secondary);padding-left:6px;">
+              <span style="width:7px;height:7px;border-radius:50%;background:var(--success)"></span>iPhone Paired
+            </div>
+          </div>
+          <div class="ma-main">
+            <div class="ma-toolbar">
+              <span>Inbound Transfers</span>
+              <span style="font-size:11.5px;font-weight:500;color:var(--ink-tertiary)">All · Photos · PDF · Text</span>
+            </div>
+            <div class="ma-sendbar">
+              <div class="ma-input"><span>Paste or type text to send instantly...</span><span style="font-size:10.5px">Enter ↵</span></div>
+              <button class="btn btn-primary" style="height:30px;border-radius:7px">Send File</button>
+            </div>
+            <div class="ma-rows">
+              <div class="ma-row selected"><span>digital_26117000001907384519.pdf</span><small>98.4 KB</small><small>01:42</small></div>
+              <div class="ma-row"><span>IMG_4821_Original.HEIC</span><small>4.82 MB</small><small>01:39</small></div>
+              <div class="ma-row last"><span>https://github.com/XKYuanii/airbridge</span><small>38 B</small><small>01:35</small></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>03 · Native 13px Typography &amp; Tabular Metrics</h2>
+          <span>tabular-nums · >= 5.0:1 AA</span>
+        </div>
+
+        <div class="type-rows">
+          <div class="type-row">
+            <span class="type-spec">Workspace H1</span>
+            <span style="font-size:14px;font-weight:650;letter-spacing:-0.01em">Inbound Transfers</span>
+            <span class="type-badge">14px / 650</span>
+          </div>
+          <div class="type-row">
+            <span class="type-spec">Modal Title</span>
+            <span style="font-size:13.5px;font-weight:620">digital_invoice_2026.pdf</span>
+            <span class="type-badge">13.5px / 620</span>
+          </div>
+          <div class="type-row">
+            <span class="type-spec">Desktop Body</span>
+            <span style="font-size:13px;font-weight:400">Instant LAN file &amp; clipboard bridge</span>
+            <span class="type-badge">13px / 400</span>
+          </div>
+          <div class="type-row">
+            <span class="type-spec">Button Control</span>
+            <span style="font-size:12.5px;font-weight:560">Export &amp; Reveal in Explorer</span>
+            <span class="type-badge">12.5px / 560</span>
+          </div>
+          <div class="type-row">
+            <span class="type-spec">Tabular Meta</span>
+            <span style="font-size:11.5px;color:var(--ink-secondary)">98.4 KB · 1,204 rows · 314%</span>
+            <span class="type-badge">11.5px / 500</span>
+          </div>
+          <div class="type-row">
+            <span class="type-spec">Mono Endpoint</span>
+            <span style="font-family:var(--font-mono);font-size:12px;color:var(--accent)">http://192.168.1.100:54880/dav</span>
+            <span class="type-badge">12px / Mono</span>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Section 4: Signature Capsule + Shape Radius Scale -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2>04 · Signature Non-Activating Corner Capsule &amp; Border Radius Scale</h2>
+        <span>WS_EX_NOACTIVATE · DWM DWMWCP_ROUND</span>
+      </div>
+
+      <div class="sig-row">
+        <div class="capsule-mock">
+          <div class="cap-thumb">PDF</div>
+          <div class="cap-info">
+            <div class="cap-tag">iPhone · Copied to Clipboard</div>
+            <div class="cap-name">digital_26117000001907384519.pdf</div>
+            <div class="cap-sub">98.4 KB · Press Ctrl+V anywhere to paste</div>
+          </div>
+          <button class="btn btn-primary" style="height:26px;padding:0 10px;font-size:12px">View</button>
+        </div>
+
+        <div class="radii-strip">
+          <div class="rad-box" style="border-radius:6px"><strong>6px</strong><span>Controls &amp; Nav</span></div>
+          <div class="rad-box" style="border-radius:8px"><strong>8px</strong><span>Window &amp; Cards</span></div>
+          <div class="rad-box" style="border-radius:10px"><strong>10px</strong><span>Quick Look Modal</span></div>
+          <div class="rad-box" style="border-radius:99px"><strong>99px</strong><span>Zoom &amp; Badges</span></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    function refreshTokens() {
+      const cs = getComputedStyle(document.documentElement);
+      document.querySelectorAll('[data-token]').forEach(el => {
+        const name = el.getAttribute('data-token');
+        el.textContent = cs.getPropertyValue(name).trim();
+      });
+    }
+    document.querySelectorAll('[data-set-theme]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.documentElement.setAttribute('data-theme', btn.getAttribute('data-set-theme'));
+        document.querySelectorAll('[data-set-theme]').forEach(b => b.classList.toggle('active', b === btn));
+        refreshTokens();
+      });
+    });
+    document.querySelectorAll('[data-set-palette]').forEach(card => {
+      card.addEventListener('click', () => {
+        document.documentElement.setAttribute('data-palette', card.getAttribute('data-set-palette'));
+        document.querySelectorAll('[data-set-palette]').forEach(c => c.classList.toggle('active', c === card));
+        refreshTokens();
+      });
+    });
+    refreshTokens();
+  </script>
+</body>
+</html>

@@ -91,6 +91,21 @@ radii:
 # AirBridge (隔空快传) — `DESIGN.md`
 
 > First-party design system specification structured to the [VoltAgent/awesome-design-md](https://github.com/VoltAgent/awesome-design-md) 9-section standard so coding and UI agents (Claude Code, Codex, Cursor, Google Stitch, v0) can generate visually indistinguishable, 240Hz-safe native UI.
+>
+> **Interactive Visual Specimens**: [`assets/design-system/preview.html`](assets/design-system/preview.html) (Light + Live 6-Palette Switcher) · [`assets/design-system/preview-dark.html`](assets/design-system/preview-dark.html) (Dark Mode)
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/design-system/preview-light.png" alt="AirBridge Design System Light Specimen" />
+      <br /><sub><strong>Light Mode Specimen</strong> (<code>preview.html</code>)</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/design-system/preview-dark.png" alt="AirBridge Design System Dark Specimen" />
+      <br /><sub><strong>Dark Mode Specimen</strong> (<code>preview-dark.html</code>)</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 

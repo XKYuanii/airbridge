@@ -1,11 +1,11 @@
 <div align="center">
   <img src="src-tauri/icons/128x128.png" width="84" height="84" alt="AirBridge Logo" />
-  <h1>AirBridge · 隔空快传</h1>
+  <h1>AirBridge</h1>
   <p><strong>Zero-App iPhone ↔ Windows 11 File Transfer, Clipboard Sync &amp; 240Hz Native Quick Look Engine</strong></p>
   <p><sub>A fast, privacy-first, single-binary AirDrop alternative for iOS &amp; Windows built with Rust, Tauri 2, and native Win32/WinRT APIs.</sub></p>
 
   <p>
-    <a href="README.md"><strong>简体中文</strong></a> · <strong>English</strong>
+    <strong>English</strong> · <a href="README.md"><strong>Chinese Documentation</strong></a>
   </p>
 
   <p>
@@ -52,7 +52,7 @@ Moving original `.HEIC` photos, PDF invoices, videos, or clipboard snippets betw
 ### 1. Three-Channel Frictionless iOS ↔ Windows Sync
 - **Zero-Header iOS Shortcuts (`/api/s/<token>/send` & `/pull`)**: Device credentials live safely inside dedicated URL paths—**zero custom HTTP headers required** in iOS Shortcuts. Send multi-photo `.HEIC` bursts, PDFs, or clipboard text straight from the iOS Share Sheet, Back Tap, or Action Button with original filenames preserved.
 - **QR-Paired Safari Web Drop (`/drop`)**: Scan once to pair persistently. Upload original-quality batches with live progress, copy text across devices in one tap, and stream large videos/audio instantly via `HTTP 206 Partial Content`.
-- **Two-Way LAN Folder Access (`SMB` + Built-In `WebDAV`)**: Outbound PC files are atomically mirrored into a local `发往手机/` subfolder with single-handle safety (preserving user-edited files and cleaning up automatically on archive/delete). Mount via native Windows `smb://` in the **iOS Files app** for zero-download browsing, or connect via the built-in RFC 4918 `/dav` WebDAV server.
+- **Two-Way LAN Folder Access (`SMB` + Built-In `WebDAV`)**: Outbound PC files are atomically mirrored into a dedicated local outbound subfolder with single-handle safety (preserving user-edited files and cleaning up automatically on archive/delete). Mount via native Windows `smb://` in the **iOS Files app** for zero-download browsing, or connect via the built-in RFC 4918 `/dav` WebDAV server.
 
 ### 2. Dual-Format Windows Clipboard & Non-Intrusive Corner Capsule
 - **Smart `Ctrl+V` Dual-Format Clipboard (`CF_DIB` + `CF_HDROP`)**: Incoming screenshots and `.HEIC` photos are hardware-decoded via Windows Imaging Component (WIC) and placed onto the Windows clipboard as **both** an uncompressed bitmap (`CF_DIB`) and a file handle (`CF_HDROP`)—press `Ctrl+V` inside chat/docs to paste the crisp image, or `Ctrl+V` in File Explorer to paste the original file.
@@ -161,7 +161,7 @@ flowchart LR
 Download the latest single-file `.exe` from [**GitHub Releases**](https://github.com/XKYuanii/airbridge/releases/latest) and launch it directly—no installer or external runtime required (allow **Private Networks** when Windows Defender Firewall prompts on first launch).
 
 ### 2. Pair Your iPhone in 10 Seconds
-1. Open **Settings** (`设置`) in the bottom-left sidebar and ensure LAN access is enabled.
+1. Open **Settings** in the bottom-left sidebar and ensure LAN access is enabled.
 2. Scan the pairing QR code with your iPhone Camera to open `/drop` in Safari with a persistent device token (optionally tap *Share → Add to Home Screen*).
 
 ### 3. Optional: 1-Minute Zero-Header iOS Shortcuts Setup
@@ -174,7 +174,14 @@ In the `/drop` page's Shortcuts tab, copy your dedicated **Send URL** (`.../api/
 
 ## 🎨 Design System (`DESIGN.md`)
 
-AirBridge ships with a complete first-party [`DESIGN.md`](DESIGN.md) conforming to the [VoltAgent/awesome-design-md](https://github.com/VoltAgent/awesome-design-md) 9-section + YAML frontmatter specification—documenting all 5-tier opaque surface tokens, 6 WCAG AA dual-mode palettes, `13px` tabular typography, component states, and 240Hz compositor guardrails for AI coding agents and contributors.
+AirBridge ships with a complete first-party [`DESIGN.md`](DESIGN.md) and interactive visual specimens ([`preview.html`](assets/design-system/preview.html) · [`preview-dark.html`](assets/design-system/preview-dark.html)) conforming to the [VoltAgent/awesome-design-md](https://github.com/VoltAgent/awesome-design-md) 9-section + YAML frontmatter specification—documenting all 5-tier opaque surface tokens, 6 WCAG AA dual-mode palettes, `13px` tabular typography, component states, and 240Hz compositor guardrails.
+
+<table>
+  <tr>
+    <td width="50%" align="center"><img src="assets/design-system/preview-light.png" alt="Design System Light Specimen" /></td>
+    <td width="50%" align="center"><img src="assets/design-system/preview-dark.png" alt="Design System Dark Specimen" /></td>
+  </tr>
+</table>
 
 ---
 

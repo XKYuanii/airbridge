@@ -171,9 +171,16 @@ flowchart LR
 
 ## 🎨 设计系统与工程规范
 
-本项目遵循严格的原生克制美学与高刷渲染红线，完整视觉令牌（6 套双模色板、WCAG AA 对比度矩阵、`13px` 排版阶梯、窗口几何尺寸、组件交互状态机及 GPU 合成器防掉帧准则）详见项目根目录专属设计规范文档：
+本项目遵循严格的原生克制美学与高刷渲染红线，符合 `VoltAgent/awesome-design-md` 9 大标准章节规范的完整令牌体系、交互式色卡标本页（[`preview.html`](assets/design-system/preview.html) / [`preview-dark.html`](assets/design-system/preview-dark.html)）及 GPU 合成器防掉帧准则详见根目录规范文档：
 
 👉 [**阅读《隔空快传 · AirBridge 设计系统规范》(DESIGN.md)**](DESIGN.md)
+
+<table>
+  <tr>
+    <td width="50%" align="center"><img src="assets/design-system/preview-light.png" alt="Design System Light Preview" /></td>
+    <td width="50%" align="center"><img src="assets/design-system/preview-dark.png" alt="Design System Dark Preview" /></td>
+  </tr>
+</table>
 
 ---
 
