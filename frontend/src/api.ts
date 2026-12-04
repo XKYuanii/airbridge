@@ -238,7 +238,6 @@ export interface TransferQuery {
   kind?: TransferItem['kind'] | 'all'
   q?: string
   limit?: number
-  offset?: number
   archived?: ArchiveFilter
 }
 
@@ -294,15 +293,7 @@ export async function copyTextCrossContext(text: string): Promise<boolean> {
   }
 }
 
-export function mediaUrl(
-  base: string,
-  id: string,
-  type: 'thumb' | 'preview' | 'raw',
-  download = false,
-): string {
-  if (type === 'thumb') {
-    return `${base}/api/transfers/${encodeURIComponent(id)}/preview?size=thumb`
-  }
+export function mediaUrl(base: string, id: string, type: 'preview' | 'raw', download = false): string {
   const q = download ? '?download=1' : ''
   return `${base}/api/transfers/${encodeURIComponent(id)}/${type}${q}`
 }

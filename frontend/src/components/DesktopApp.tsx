@@ -36,12 +36,10 @@ import { SlidingSegmented, useAnimatedPresence } from '../motion'
 import { QuickLook } from './QuickLook'
 import { QuickSendBar } from './QuickSendBar'
 import { SettingsPane } from './SettingsPane'
-import { GRID_ROW_ESTIMATE, LIST_ROW_ESTIMATE, TransferViews } from './TransferViews'
+import { TransferViews } from './TransferViews'
 
 type NavTab = 'all' | 'inbound' | 'outbound' | 'archived' | 'settings'
 type KindFilter = 'all' | 'image' | 'video' | 'pdf' | 'text' | 'other'
-
-const PAGE_SIZE = 350
 
 const KIND_OPTIONS: ReadonlyArray<readonly [KindFilter, string]> = [
   ['all', '全部类型'],
@@ -64,11 +62,7 @@ export function DesktopApp() {
   const [activeItems, setActiveItems] = useState<TransferItem[]>([])
   const [archivedItems, setArchivedItems] = useState<TransferItem[]>([])
   const [archivedLoaded, setArchivedLoaded] = useState(false)
-  const [archivedTotalCount, setArchivedTotalCount] = useState(0)
-  const [hasMoreActive, setHasMoreActive] = useState(false)
-  const [hasMoreArchived, setHasMoreArchived] = useState(false)
-  const [loadingMore, setLoadingMore] = useState(false)
-
+  const [archivedCountHint, setArchivedCountHint] = useState(0)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [anchorId, setAnchorId] = useState<string | null>(null)
 
@@ -90,12 +84,10 @@ export function DesktopApp() {
   const navListRef = useRef<HTMLElement>(null)
   const scrollPaneRef = useRef<HTMLDivElement>(null)
   const gridContainerRef = useRef<HTMLDivElement>(null)
-  const gridColsRef = useRef(4)
   const searchInputRef = useRef<HTMLInputElement>(null)
   const webFileInputRef = useRef<HTMLInputElement>(null)
   const headerDragStart = useRef<{ x: number; y: number } | null>(null)
   const archivedLoadedRef = useRef(false)
-  const countedArchivedIdsRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
     archivedLoadedRef.current = archivedLoaded
@@ -185,67 +177,21 @@ export function DesktopApp() {
       apiFetch<AppSettings>('/api/settings'),
     ])
     setStatus(st)
-    setArchivedTotalCount(st.archived_count)
+    setArchivedCountHint(st.archived_count)
     setSettings(cfg)
   }, [])
 
   const loadActiveTransfers = useCallback(async () => {
-    const act = await fetchTransfers({ archived: 0, limit: PAGE_SIZE, offset: 0 })
+    const act = await fetchTransfers({ archived: 0, limit: 350 })
     setActiveItems(act)
-    setHasMoreActive(act.length >= PAGE_SIZE)
   }, [])
 
   const loadArchivedTransfers = useCallback(async () => {
-    const [arch, st] = await Promise.all([
-      fetchTransfers({ archived: 1, limit: PAGE_SIZE, offset: 0 }),
-      apiFetch<ServerStatus>('/api/status').catch(() => null),
-    ])
-    countedArchivedIdsRef.current = new Set(arch.map(x => x.id))
+    const arch = await fetchTransfers({ archived: 1, limit: 350 })
     setArchivedItems(arch)
     setArchivedLoaded(true)
-    setHasMoreArchived(arch.length >= PAGE_SIZE)
-    if (st) {
-      setStatus(st)
-      setArchivedTotalCount(st.archived_count)
-    } else {
-      setArchivedTotalCount(prev => Math.max(prev, arch.length))
-    }
+    setArchivedCountHint(arch.length)
   }, [])
-
-  const handleLoadMore = useCallback(async () => {
-    if (loadingMore) return
-    setLoadingMore(true)
-    try {
-      if (nav === 'archived') {
-        const more = await fetchTransfers({
-          archived: 1,
-          limit: PAGE_SIZE,
-          offset: archivedItems.length,
-        })
-        more.forEach(m => countedArchivedIdsRef.current.add(m.id))
-        setArchivedItems(prev => {
-          const seen = new Set(prev.map(x => x.id))
-          return [...prev, ...more.filter(x => !seen.has(x.id))]
-        })
-        setHasMoreArchived(more.length >= PAGE_SIZE)
-      } else {
-        const more = await fetchTransfers({
-          archived: 0,
-          limit: PAGE_SIZE,
-          offset: activeItems.length,
-        })
-        setActiveItems(prev => {
-          const seen = new Set(prev.map(x => x.id))
-          return [...prev, ...more.filter(x => !seen.has(x.id))]
-        })
-        setHasMoreActive(more.length >= PAGE_SIZE)
-      }
-    } catch (e) {
-      notify(formatError(e))
-    } finally {
-      setLoadingMore(false)
-    }
-  }, [activeItems.length, archivedItems.length, loadingMore, nav, notify])
 
   const refreshAuthoritativeLists = useCallback(async () => {
     const tasks: Array<Promise<unknown>> = [loadActiveTransfers()]
@@ -255,24 +201,12 @@ export function DesktopApp() {
       tasks.push(
         apiFetch<ServerStatus>('/api/status').then(st => {
           setStatus(st)
-          setArchivedTotalCount(st.archived_count)
+          setArchivedCountHint(st.archived_count)
         }),
       )
     }
     await Promise.all(tasks)
   }, [loadActiveTransfers, loadArchivedTransfers])
-
-  const recordArchiveTransition = useCallback((id: string, isNowArchived: boolean) => {
-    const set = countedArchivedIdsRef.current
-    if (isNowArchived) {
-      if (!set.has(id)) {
-        set.add(id)
-        setArchivedTotalCount(c => c + 1)
-      }
-    } else if (set.delete(id)) {
-      setArchivedTotalCount(c => Math.max(0, c - 1))
-    }
-  }, [])
 
   useEffect(() => {
     void Promise.all([loadStatusAndSettings(), loadActiveTransfers()])
@@ -287,7 +221,7 @@ export function DesktopApp() {
     }
   }, [archivedLoaded, loadArchivedTransfers, nav, notify])
 
-  // Subscribe to SSE real-time stream (authoritative reconcile on reconnect, zero duplicate refetches or double counts!)
+  // Subscribe to SSE real-time stream (authoritative reconcile on reconnect, zero duplicate refetches)
   useEffect(() => {
     let es: EventSource | null = null
     let cancelled = false
@@ -308,42 +242,38 @@ export function DesktopApp() {
           const msg = JSON.parse(ev.data) as RealtimeMessage
           if (msg.event === 'transfer_added') {
             if (msg.data.archived_at) {
-              recordArchiveTransition(msg.data.id, true)
               if (archivedLoadedRef.current) {
                 setArchivedItems(prev => [msg.data, ...prev.filter(x => x.id !== msg.data.id)])
               }
+              setArchivedCountHint(c => c + 1)
             } else {
-              const scroller = scrollPaneRef.current
-              const preserveReadingOffset = Boolean(scroller && scroller.scrollTop > 48)
-              setActiveItems(prev => {
-                const existed = prev.some(x => x.id === msg.data.id)
-                if (!existed && preserveReadingOffset && scroller) {
-                  window.requestAnimationFrame(() => {
-                    scroller.scrollTop += LIST_ROW_ESTIMATE
-                  })
-                }
-                return [msg.data, ...prev.filter(x => x.id !== msg.data.id)]
-              })
+              setActiveItems(prev => [msg.data, ...prev.filter(x => x.id !== msg.data.id)])
             }
           } else if (msg.event === 'transfer_updated') {
             const item = msg.data
             if (item.archived_at) {
               setActiveItems(prev => {
-                if (prev.some(x => x.id === item.id)) {
-                  recordArchiveTransition(item.id, true)
+                const had = prev.some(x => x.id === item.id)
+                if (had && !archivedLoadedRef.current) {
+                  setArchivedCountHint(c => c + 1)
                 }
                 return prev.filter(x => x.id !== item.id)
               })
               if (archivedLoadedRef.current) {
                 setArchivedItems(prev => {
                   const exists = prev.some(x => x.id === item.id)
-                  return exists ? prev.map(x => (x.id === item.id ? item : x)) : [item, ...prev]
+                  const next = exists ? prev.map(x => (x.id === item.id ? item : x)) : [item, ...prev]
+                  setArchivedCountHint(next.length)
+                  return next
                 })
               }
             } else {
-              recordArchiveTransition(item.id, false)
               if (archivedLoadedRef.current) {
-                setArchivedItems(prev => prev.filter(x => x.id !== item.id))
+                setArchivedItems(prev => {
+                  const next = prev.filter(x => x.id !== item.id)
+                  setArchivedCountHint(next.length)
+                  return next
+                })
               }
               setActiveItems(prev => {
                 const exists = prev.some(x => x.id === item.id)
@@ -351,10 +281,13 @@ export function DesktopApp() {
               })
             }
           } else if (msg.event === 'transfer_deleted') {
-            recordArchiveTransition(msg.data.id, false)
             setActiveItems(prev => prev.filter(x => x.id !== msg.data.id))
             if (archivedLoadedRef.current) {
-              setArchivedItems(prev => prev.filter(x => x.id !== msg.data.id))
+              setArchivedItems(prev => {
+                const next = prev.filter(x => x.id !== msg.data.id)
+                setArchivedCountHint(next.length)
+                return next
+              })
             }
             setSelectedIds(prev => {
               if (!prev.has(msg.data.id)) return prev
@@ -377,7 +310,7 @@ export function DesktopApp() {
       cancelled = true
       es?.close()
     }
-  }, [loadStatusAndSettings, recordArchiveTransition, refreshAuthoritativeLists])
+  }, [loadStatusAndSettings, refreshAuthoritativeLists])
 
   // Tauri native events
   useEffect(() => {
@@ -430,7 +363,7 @@ export function DesktopApp() {
     () => activeItems.filter(i => i.direction === 'outbound' && !i.acknowledged_at).length,
     [activeItems],
   )
-  const displayArchivedCount = Math.max(archivedTotalCount, archivedItems.length)
+  const displayArchivedCount = archivedLoaded ? archivedItems.length : archivedCountHint
 
   const sourcePool = useMemo(() => {
     const base = nav === 'archived' ? archivedItems : activeItems
@@ -460,17 +393,7 @@ export function DesktopApp() {
     })
   }, [sourcePool, kindFilter, searchQuery])
 
-  // Visible-scoped archivable items: strictly respects current tab, kind filter, and search query!
-  const archivableVisibleIds = useMemo(
-    () =>
-      nav === 'archived' || nav === 'settings'
-        ? []
-        : filteredItems
-            .filter(i => !i.pinned && (i.direction === 'inbound' || Boolean(i.acknowledged_at)))
-            .map(i => i.id),
-    [filteredItems, nav],
-  )
-
+  // Strictly visible-scoped selection: prevents hidden/filtered items from ever being batch-deleted!
   const visibleSelectedItems = useMemo(
     () => filteredItems.filter(i => selectedIds.has(i.id)),
     [filteredItems, selectedIds],
@@ -512,38 +435,11 @@ export function DesktopApp() {
 
   const activeQlItem = liveQuickLookItem || cachedQlItem
 
-  const scrollItemIntoView = useCallback(
-    (id: string, indexHint?: number) => {
-      const container = scrollPaneRef.current
-      if (!container) return
-      const selector = `[data-transfer-id="${CSS.escape(id)}"]`
-      const el = container.querySelector<HTMLElement>(selector)
-      if (el) {
-        el.scrollIntoView({ block: 'nearest' })
-        el.focus({ preventScroll: true })
-        return
-      }
-      // Target is currently outside virtualized window: scroll to estimated row first, then focus once mounted!
-      if (indexHint !== undefined && indexHint >= 0) {
-        const estTop =
-          viewMode === 'grid'
-            ? Math.floor(indexHint / Math.max(1, gridColsRef.current)) * GRID_ROW_ESTIMATE
-            : indexHint * LIST_ROW_ESTIMATE
-        container.scrollTo({
-          top: Math.max(0, estTop - container.clientHeight * 0.35),
-        })
-        window.requestAnimationFrame(() => {
-          const mounted = container.querySelector<HTMLElement>(selector)
-          mounted?.scrollIntoView({ block: 'nearest' })
-          mounted?.focus({ preventScroll: true })
-        })
-      }
-    },
-    [viewMode],
-  )
-
-  const handleGridColumnsChange = useCallback((cols: number) => {
-    gridColsRef.current = Math.max(1, cols)
+  const scrollItemIntoView = useCallback((id: string) => {
+    const container = scrollPaneRef.current
+    if (!container) return
+    const el = container.querySelector<HTMLElement>(`[data-transfer-id="${CSS.escape(id)}"]`)
+    el?.scrollIntoView({ block: 'nearest' })
   }, [])
 
   const handleSelectClick = useCallback(
@@ -614,7 +510,6 @@ export function DesktopApp() {
       try {
         await apiFetch(`/api/transfers/${encodeURIComponent(item.id)}`, { method: 'DELETE' })
         if (quickLookId === item.id) setQuickLookId(null)
-        recordArchiveTransition(item.id, false)
         setActiveItems(prev => prev.filter(x => x.id !== item.id))
         setArchivedItems(prev => prev.filter(x => x.id !== item.id))
         setSelectedIds(prev => {
@@ -627,7 +522,7 @@ export function DesktopApp() {
         notify(formatError(e))
       }
     },
-    [notify, quickLookId, recordArchiveTransition],
+    [notify, quickLookId],
   )
 
   const handleTogglePin = useCallback(
@@ -645,18 +540,18 @@ export function DesktopApp() {
   )
 
   const handleToggleArchive = useCallback(
-    async (item: TransferItem): Promise<boolean> => {
+    async (item: TransferItem) => {
       const nextArchived = !item.archived_at
       try {
         const updated = await updateTransfer(item.id, { archived: nextArchived })
         if (updated.archived_at) {
-          recordArchiveTransition(updated.id, true)
           setActiveItems(prev => prev.filter(x => x.id !== updated.id))
           if (archivedLoadedRef.current) {
             setArchivedItems(prev => [updated, ...prev.filter(x => x.id !== updated.id)])
+          } else {
+            setArchivedCountHint(c => c + 1)
           }
         } else {
-          recordArchiveTransition(updated.id, false)
           if (archivedLoadedRef.current) {
             setArchivedItems(prev => prev.filter(x => x.id !== updated.id))
           }
@@ -668,15 +563,14 @@ export function DesktopApp() {
           return next
         })
         notify(nextArchived ? '已归档' : '已移出归档')
-        return true
       } catch (e) {
         notify(formatError(e))
-        return false
       }
     },
-    [notify, recordArchiveTransition],
+    [notify],
   )
 
+  // SSE `transfers_batch_changed` already triggers `refreshAuthoritativeLists()`, avoiding double fetches!
   const handleBatchArchive = useCallback(
     async (archive: boolean) => {
       const ids = visibleSelectedItems.map(i => i.id)
@@ -707,19 +601,14 @@ export function DesktopApp() {
     }
   }, [notify, quickLookId, visibleSelectedItems])
 
-  // Scoped strictly to visible `archivableVisibleIds` so filtered-out items are never unexpectedly archived!
-  const handleArchiveVisibleProcessed = useCallback(async () => {
-    if (!archivableVisibleIds.length) {
-      notify('当前视图暂无可归档的已处理项')
-      return
-    }
+  const handleArchiveCompleted = useCallback(async () => {
     try {
-      const res = await batchTransfers('archive', archivableVisibleIds)
-      notify(`已归档当前视图 ${res.changed} 项`)
+      const res = await batchTransfers('archive_completed')
+      notify(res.changed > 0 ? `已归档 ${res.changed} 项已处理记录` : '暂无可归档的已处理记录')
     } catch (e) {
       notify(formatError(e))
     }
-  }, [archivableVisibleIds, notify])
+  }, [notify])
 
   const handleInlineTextSent = useCallback((created: TransferItem) => {
     setActiveItems(prev => [created, ...prev.filter(x => x.id !== created.id)])
@@ -769,7 +658,7 @@ export function DesktopApp() {
     }
   }, [nav, navigateTo, notify])
 
-  // Global keyboard shortcuts
+  // Global keyboard shortcuts (Quick Look handles its own keys when open!)
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (quickLookId) {
@@ -821,8 +710,8 @@ export function DesktopApp() {
       }
 
       if (e.code === 'Space' && nav !== 'settings') {
-        // Never hijack Space when a real button, link, or disclosure summary has focus
-        if (target?.closest('button, a, summary, [role="tab"]')) return
+        // Never hijack Space when a button, link, or disclosure summary has keyboard focus!
+        if (target?.closest('button, a, summary, [role="button"], [role="tab"]')) return
         e.preventDefault()
         const current =
           filteredItems.find(i => i.id === primarySelectedId) || filteredItems[0] || null
@@ -839,13 +728,15 @@ export function DesktopApp() {
         nav !== 'settings' &&
         filteredItems.length > 0
       ) {
-        // Scope arrow navigation to the workspace area (never hijack toolbar/sidebar focus)
-        if (target?.closest('.toolbar, .sidebar, .quick-send-bar')) return
         e.preventDefault()
         const idx = filteredItems.findIndex(i => i.id === primarySelectedId)
         let step = 1
         if (viewMode === 'grid' && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
-          step = Math.max(1, gridColsRef.current)
+          const gridEl = gridContainerRef.current
+          const firstCard = gridEl?.querySelector<HTMLElement>('.tile-card')
+          if (gridEl && firstCard && firstCard.offsetWidth > 0) {
+            step = Math.max(1, Math.round((gridEl.clientWidth + 10) / (firstCard.offsetWidth + 10)))
+          }
         }
         const delta = e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -step : step
         const nextIdx = idx < 0 ? 0 : Math.max(0, Math.min(filteredItems.length - 1, idx + delta))
@@ -853,7 +744,7 @@ export function DesktopApp() {
         if (nextItem) {
           setSelectedIds(new Set([nextItem.id]))
           setAnchorId(nextItem.id)
-          scrollItemIntoView(nextItem.id, nextIdx)
+          scrollItemIntoView(nextItem.id)
         }
         return
       }
@@ -1022,12 +913,6 @@ export function DesktopApp() {
             : '设置'
 
   const showQuickSendBar = nav === 'all' || nav === 'inbound' || nav === 'outbound'
-  const canLoadMore =
-    !searchQuery.trim() &&
-    kindFilter === 'all' &&
-    nav !== 'inbound' &&
-    nav !== 'outbound' &&
-    (nav === 'archived' ? hasMoreArchived : hasMoreActive)
 
   return (
     <div
@@ -1144,35 +1029,41 @@ export function DesktopApp() {
           </button>
         </nav>
 
-        {/* Minimal Single-Line Connection Footer (Sibling Controls, Zero Redundant Loopback Noise) */}
         <div className="sidebar-footer">
-          <button
-            type="button"
-            className="sidebar-status-btn"
+          <div
+            className="status-pill-card"
+            role="button"
+            tabIndex={0}
             onClick={() => navigateTo('settings', !pairedReady)}
-            title={
-              status?.listening_lan
-                ? `局域网直连：${status.lan_ips[0] || status.mdns_host}`
-                : '当前仅本机模式，点击前往设置开启局域网直连'
-            }
+            onKeyDown={e => {
+              if (e.key === 'Enter') navigateTo('settings', !pairedReady)
+            }}
+            title="查看连接与设置"
           >
             <span className={`status-dot ${pairedReady ? 'ready' : 'waiting'}`} />
-            <span className="sidebar-status-text">
-              {pairedReady ? '已连接 iPhone' : status?.listening_lan ? '等待手机配对' : '仅本机模式'}
-            </span>
-          </button>
-
-          {isTauriDesktop() && (
-            <button
-              type="button"
-              className="icon-btn compact"
-              title="打开同步文件夹"
-              aria-label="打开同步文件夹"
-              onClick={() => void openSaveDir().catch(err => notify(formatError(err)))}
-            >
-              <Icon name="folder" size={14} />
-            </button>
-          )}
+            <div className="status-pill-info">
+              <b>{pairedReady ? '已连接 iPhone' : status?.listening_lan ? '等待手机配对' : '仅本机模式'}</b>
+              <small>
+                {status?.listening_lan
+                  ? status.lan_ips[0] || status.mdns_host
+                  : '127.0.0.1'}
+              </small>
+            </div>
+            {isTauriDesktop() && (
+              <button
+                type="button"
+                className="icon-btn compact"
+                title="打开同步文件夹"
+                aria-label="打开同步文件夹"
+                onClick={e => {
+                  e.stopPropagation()
+                  void openSaveDir().catch(err => notify(formatError(err)))
+                }}
+              >
+                <Icon name="folder" size={14} />
+              </button>
+            )}
+          </div>
         </div>
       </aside>
 
@@ -1180,11 +1071,8 @@ export function DesktopApp() {
       <main className="workspace-pane">
         <input ref={webFileInputRef} type="file" multiple hidden onChange={handleWebFilesChosen} />
 
-        {/* Unified Header Plane (No middle double-hairline when QuickSendBar is open!) */}
-        <header
-          className={`toolbar${showQuickSendBar ? ' has-send-bar' : ''}`}
-          {...bindDragRegion()}
-        >
+        {/* Responsive 44px macOS Toolbar (Clean at both 960px and 760px minWidth with Windows buttons!) */}
+        <header className="toolbar" {...bindDragRegion()}>
           <div className="toolbar-left">
             <h1>{navTitle}</h1>
 
@@ -1205,6 +1093,7 @@ export function DesktopApp() {
                   ))}
                 </div>
 
+                {/* Compact fallback select when window is resized below 880px */}
                 <select
                   className="filter-compact-select"
                   aria-label="文件类型筛选"
@@ -1255,26 +1144,15 @@ export function DesktopApp() {
                   ]}
                 />
 
-                {nav !== 'archived' && archivableVisibleIds.length > 0 && (
-                  <>
-                    <button
-                      type="button"
-                      className="subtle-action-btn hide-narrow"
-                      title={`将当前列表 ${archivableVisibleIds.length} 项已处理记录移入已归档`}
-                      onClick={() => void handleArchiveVisibleProcessed()}
-                    >
-                      归档已处理
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-btn compact show-narrow-inline"
-                      title={`归档当前列表已处理项 (${archivableVisibleIds.length})`}
-                      aria-label="归档当前列表已处理项"
-                      onClick={() => void handleArchiveVisibleProcessed()}
-                    >
-                      <Icon name="archive" size={14} />
-                    </button>
-                  </>
+                {nav !== 'archived' && activeItems.length > 0 && (
+                  <button
+                    type="button"
+                    className="subtle-action-btn hide-narrow"
+                    title="将已处理的项目归入已归档"
+                    onClick={() => void handleArchiveCompleted()}
+                  >
+                    归档已读
+                  </button>
                 )}
 
                 {filteredItems.length > 0 && (
@@ -1433,18 +1311,11 @@ export function DesktopApp() {
                 <TransferViews
                   items={filteredItems}
                   viewMode={viewMode}
-                  navScope={nav === 'archived' ? 'archived' : nav}
                   selectedIds={visibleSelectedSet}
-                  primarySelectedId={primarySelectedId}
                   selectionMode={selectionMode}
                   isArchiveView={nav === 'archived'}
                   baseUrl={baseUrl}
-                  scrollContainerRef={scrollPaneRef}
                   gridRef={gridContainerRef}
-                  onGridColumnsChange={handleGridColumnsChange}
-                  hasMore={canLoadMore}
-                  loadingMore={loadingMore}
-                  onLoadMore={() => void handleLoadMore()}
                   onSelectClick={handleSelectClick}
                   onSelectAll={handleSelectAll}
                   onQuickLook={handleQuickLookOpen}
@@ -1452,7 +1323,7 @@ export function DesktopApp() {
                   onReveal={handleRevealItem}
                   onOpenDefault={handleOpenDefaultItem}
                   onTogglePin={handleTogglePin}
-                  onToggleArchive={item => void handleToggleArchive(item)}
+                  onToggleArchive={handleToggleArchive}
                   onDelete={handleDeleteItem}
                   onBatchArchive={arch => void handleBatchArchive(arch)}
                   onBatchDelete={() => void handleBatchDelete()}
@@ -1510,17 +1381,15 @@ export function DesktopApp() {
               </button>
             </div>
           )}
-
-          {dragHover && (
-            <div className="drop-frame-indicator">
-              <div className="drop-frame-pill">
-                <Icon name="send" size={16} />
-                <strong>松手发往手机</strong>
-                {settings?.auto_save_files && <small>· 自动同步至「发往手机」目录</small>}
-              </div>
-            </div>
-          )}
         </div>
+
+        {dragHover && (
+          <div className="drop-overlay">
+            <Icon name="send" size={28} />
+            <strong>松手发往手机</strong>
+            <small>同时同步至本地「发往手机」共享目录</small>
+          </div>
+        )}
       </main>
 
       {/* Spacebar Quick Look Modal */}
@@ -1552,7 +1421,7 @@ export function DesktopApp() {
             setActiveItems(prev => prev.map(x => (x.id === updated.id ? updated : x)))
             setArchivedItems(prev => prev.map(x => (x.id === updated.id ? updated : x)))
           }}
-          onToggleArchive={handleToggleArchive}
+          onToggleArchive={item => void handleToggleArchive(item)}
           notify={notify}
         />
       )}

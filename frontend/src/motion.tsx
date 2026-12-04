@@ -2,14 +2,6 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 export type PresenceStage = 'enter' | 'entered' | 'exit'
 
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  )
-}
-
 /**
  * High-refresh-rate (120Hz / 144Hz / 240Hz) mount + exit hook.
  */
@@ -21,24 +13,14 @@ export function useAnimatedPresence(isOpen: boolean, exitDurationMs = 115): {
   const [stage, setStage] = useState<PresenceStage>(isOpen ? 'entered' : 'exit')
 
   useEffect(() => {
-    const reduced = prefersReducedMotion()
     if (isOpen) {
       setMounted(true)
-      if (reduced) {
-        setStage('entered')
-        return
-      }
       setStage('enter')
       const raf = window.requestAnimationFrame(() => {
         setStage('entered')
       })
       return () => window.cancelAnimationFrame(raf)
     } else if (mounted) {
-      if (reduced) {
-        setStage('exit')
-        setMounted(false)
-        return
-      }
       setStage('exit')
       const timer = window.setTimeout(() => {
         setMounted(false)

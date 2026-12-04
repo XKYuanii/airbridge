@@ -145,7 +145,7 @@ export function CapsuleApp() {
         }}
       >
         {payload.kind === 'image' && payload.has_preview && baseUrl ? (
-          <img src={mediaUrl(baseUrl, payload.id, 'thumb')} alt="" />
+          <img src={mediaUrl(baseUrl, payload.id, 'preview')} alt="" />
         ) : (
           <Icon name={kindIconName(payload.kind)} size={20} />
         )}
@@ -167,12 +167,9 @@ export function CapsuleApp() {
           className="btn btn-primary capsule-open-btn"
           onClick={() => {
             const tid = payload.id
-            const nid = payload.notice_id
             setHovered(false)
             if (isTauriDesktop()) {
-              void showMainWindow(tid, nid).finally(() =>
-                setPayload(curr => (nid === undefined || curr?.notice_id === nid ? null : curr)),
-              )
+              void showMainWindow(tid).finally(() => setPayload(null))
             }
           }}
         >

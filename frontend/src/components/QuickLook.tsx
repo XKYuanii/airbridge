@@ -29,7 +29,7 @@ interface QuickLookProps {
   onNext: () => void
   onClose: () => void
   onUpdated: (updated: TransferItem) => void
-  onToggleArchive: (item: TransferItem) => Promise<boolean>
+  onToggleArchive: (item: TransferItem) => void
   notify: (msg: string) => void
 }
 
@@ -52,23 +52,15 @@ export function QuickLook({
   const [loadingText, setLoadingText] = useState(false)
   const windowRef = useRef<HTMLDivElement>(null)
   const prevFocusRef = useRef<HTMLElement | null>(null)
-  const currentItemIdRef = useRef(item.id)
-  currentItemIdRef.current = item.id
 
   const isTextLike = item.kind === 'text' || item.kind === 'code'
 
-  // Focus modal on mount and restore focus to current item (or previous element) on unmount
+  // Focus modal on mount and restore focus on unmount
   useEffect(() => {
     prevFocusRef.current = document.activeElement as HTMLElement | null
     windowRef.current?.focus({ preventScroll: true })
     return () => {
-      const selector = `[data-transfer-id="${CSS.escape(currentItemIdRef.current)}"]`
-      const itemEl = document.querySelector<HTMLElement>(selector)
-      if (itemEl) {
-        itemEl.focus({ preventScroll: true })
-      } else {
-        prevFocusRef.current?.focus({ preventScroll: true })
-      }
+      prevFocusRef.current?.focus({ preventScroll: true })
     }
   }, [])
 
@@ -138,9 +130,8 @@ export function QuickLook({
     if (e.key.toLowerCase() === 'e' && !e.ctrlKey && !e.metaKey) {
       e.preventDefault()
       e.stopPropagation()
-      void onToggleArchive(item).then(ok => {
-        if (ok) onClose()
-      })
+      onToggleArchive(item)
+      onClose()
       return
     }
     if (e.key === 'ArrowLeft' && hasPrev) {
@@ -162,10 +153,7 @@ export function QuickLook({
       if (focusables.length > 0) {
         const first = focusables[0]
         const last = focusables[focusables.length - 1]
-        if (
-          e.shiftKey &&
-          (document.activeElement === first || document.activeElement === windowRef.current)
-        ) {
+        if (e.shiftKey && document.activeElement === first) {
           e.preventDefault()
           last.focus()
         } else if (!e.shiftKey && document.activeElement === last) {
@@ -233,9 +221,8 @@ export function QuickLook({
               type="button"
               className="btn btn-secondary"
               onClick={() => {
-                void onToggleArchive(item).then(ok => {
-                  if (ok) onClose()
-                })
+                onToggleArchive(item)
+                onClose()
               }}
             >
               <Icon name={item.archived_at ? 'unarchive' : 'archive'} size={13} />

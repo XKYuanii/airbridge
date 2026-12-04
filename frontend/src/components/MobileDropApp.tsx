@@ -428,7 +428,7 @@ export function MobileDropApp() {
                   {uploading ? `正在上传 ${progress}%…` : '选择照片、视频或文件'}
                 </strong>
                 <small style={{ color: 'var(--ink-secondary)', fontSize: 12.5 }}>
-                  原画质直传 · 秒达电脑
+                  原画质直传 · 自动置入电脑剪贴板
                 </small>
               </button>
 

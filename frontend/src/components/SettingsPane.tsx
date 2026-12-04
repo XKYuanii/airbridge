@@ -72,15 +72,6 @@ export function SettingsPane({
   const [barkDraft, setBarkDraft] = useState(settings.bark_url)
   const [tailscaleDraft, setTailscaleDraft] = useState(settings.tailscale_domain)
   const [busy, setBusy] = useState(false)
-  const pairingRef = React.useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    if (!pairingPanel) return
-    const raf = window.requestAnimationFrame(() => {
-      pairingRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
-    })
-    return () => window.cancelAnimationFrame(raf)
-  }, [pairingPanel])
 
   useEffect(() => {
     setBarkDraft(settings.bark_url)
@@ -131,12 +122,10 @@ export function SettingsPane({
         body: JSON.stringify({ name: targetName }),
       })
       const [qrSvg, scUrls] = await Promise.all([
-        fetchQrSvg(res.device.device_id, res.pairing_code).catch(() => ''),
+        fetchQrSvg(res.device.device_id, res.pairing_code),
         issueShortcutToken(res.device.device_id).catch(() => null),
       ])
       setNewDeviceName('')
-      await loadDeviceAndGuide()
-      await onStatusReload()
       setPairingPanel({
         deviceId: res.device.device_id,
         title: res.device.name,
@@ -151,6 +140,8 @@ export function SettingsPane({
           urls: scUrls,
         })
       }
+      await loadDeviceAndGuide()
+      await onStatusReload()
       notify(`已为「${res.device.name}」生成配对码`)
     } catch (err) {
       notify(formatError(err))
@@ -171,7 +162,7 @@ export function SettingsPane({
         `/api/devices/${encodeURIComponent(dev.device_id)}/pairing-code`,
         { method: 'POST' },
       )
-      const qrSvg = await fetchQrSvg(dev.device_id, res.code).catch(() => '')
+      const qrSvg = await fetchQrSvg(dev.device_id, res.code)
       setPairingPanel({
         deviceId: dev.device_id,
         title: dev.name,
@@ -322,7 +313,7 @@ export function SettingsPane({
                 </div>
 
                 <SmoothCollapse open={isShortcutOpen}>
-                  {issuedShortcut && isShortcutOpen && (
+                  {issuedShortcut && (
                     <div className="inline-drawer">
                       <span className="inline-drawer-hint">
                         免请求头专属链接（粘贴到 iPhone「获取 URL 内容」即可，无需填写头部）：
@@ -355,54 +346,48 @@ export function SettingsPane({
                     </div>
                   )}
                 </SmoothCollapse>
-
-                <SmoothCollapse open={isPairing}>
-                  {pairingPanel && isPairing && (
-                    <div ref={pairingRef} className="inline-drawer pairing-drawer">
-                      {pairingPanel.qrSvg ? (
-                        <div className="qr-frame" dangerouslySetInnerHTML={{ __html: pairingPanel.qrSvg }} />
-                      ) : (
-                        <div className="qr-frame qr-fallback">
-                          <span>请在网页端输入配对码</span>
-                        </div>
-                      )}
-                      <div className="pairing-drawer-body">
-                        <div className="pairing-drawer-top">
-                          <div>
-                            <small className="pairing-caption">
-                              {networkReachable
-                                ? `用 iPhone 相机扫码连接「${pairingPanel.title}」，或在网页端输入 6 位码：`
-                                : '当前处于「仅本机模式」，请先开启下方「局域网直连」供手机扫码访问：'}
-                            </small>
-                            <span className="otp-badge">{pairingPanel.code}</span>
-                          </div>
-                          <button
-                            type="button"
-                            className="subtle-action-btn"
-                            onClick={() => setPairingPanel(null)}
-                          >
-                            完成
-                          </button>
-                        </div>
-                        {pairingPanel.primaryToken && (
-                          <div className="pairing-token-row">
-                            <span>设备凭据已签发（兼容第三方 WebDAV 挂载）</span>
-                            <button
-                              type="button"
-                              className="btn btn-secondary"
-                              onClick={() => void copyText(pairingPanel.primaryToken!, '设备凭据')}
-                            >
-                              复制凭据
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </SmoothCollapse>
               </React.Fragment>
             )
           })}
+
+          <SmoothCollapse open={Boolean(pairingPanel)}>
+            {pairingPanel && (
+              <div className="inline-drawer pairing-drawer">
+                <div className="qr-frame" dangerouslySetInnerHTML={{ __html: pairingPanel.qrSvg }} />
+                <div className="pairing-drawer-body">
+                  <div className="pairing-drawer-top">
+                    <div>
+                      <small className="pairing-caption">
+                        {networkReachable
+                          ? `用 iPhone 相机扫码连接「${pairingPanel.title}」，或在网页端输入配对码：`
+                          : '当前处于「仅本机模式」，请先开启下方「局域网直连」供手机扫码访问：'}
+                      </small>
+                      <span className="otp-badge">{pairingPanel.code}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="subtle-action-btn"
+                      onClick={() => setPairingPanel(null)}
+                    >
+                      完成
+                    </button>
+                  </div>
+                  {pairingPanel.primaryToken && (
+                    <div className="pairing-token-row">
+                      <span>设备凭据已签发（兼容第三方 WebDAV 挂载）</span>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => void copyText(pairingPanel.primaryToken!, '设备凭据')}
+                      >
+                        复制凭据
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </SmoothCollapse>
 
           <form className="apple-row add-device-row" onSubmit={handleCreateDevice}>
             <div className="apple-row-label">
@@ -610,13 +595,21 @@ export function SettingsPane({
               </small>
             </div>
             <div className="row-btn-cluster">
-              {reachableDropUrl && (
+              {reachableDropUrl ? (
                 <button
                   type="button"
                   className="btn btn-secondary"
                   onClick={() => void copyText(reachableDropUrl, '手机网页端地址')}
                 >
                   复制网页端地址
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void applyPatch({ listen_lan: true }, '已开启局域网直连')}
+                >
+                  开启局域网直连
                 </button>
               )}
               <button
@@ -709,15 +702,7 @@ export function SettingsPane({
           )}
 
           <div className="guide-advanced-inputs">
-            <form
-              className="advanced-input-row"
-              onSubmit={e => {
-                e.preventDefault()
-                if (barkDraft.trim() !== settings.bark_url.trim()) {
-                  void applyPatch({ bark_url: barkDraft.trim() }, '已保存 Bark 配置')
-                }
-              }}
-            >
+            <div className="advanced-input-row">
               <label htmlFor="bark-url-input">Bark 推送地址（可选）</label>
               <input
                 id="bark-url-input"
@@ -727,23 +712,15 @@ export function SettingsPane({
                 placeholder="https://api.day.app/..."
               />
               <button
-                type="submit"
+                type="button"
                 className="btn btn-secondary"
-                disabled={barkDraft.trim() === settings.bark_url.trim()}
+                onClick={() => void applyPatch({ bark_url: barkDraft.trim() }, '已保存 Bark 配置')}
               >
                 保存
               </button>
-            </form>
+            </div>
 
-            <form
-              className="advanced-input-row"
-              onSubmit={e => {
-                e.preventDefault()
-                if (tailscaleDraft.trim() !== settings.tailscale_domain.trim()) {
-                  void applyPatch({ tailscale_domain: tailscaleDraft.trim() }, '已保存跨网域名')
-                }
-              }}
-            >
+            <div className="advanced-input-row">
               <label htmlFor="ts-domain-input">Tailscale 域名（可选）</label>
               <input
                 id="ts-domain-input"
@@ -753,13 +730,15 @@ export function SettingsPane({
                 placeholder="https://pc.tailnet.ts.net"
               />
               <button
-                type="submit"
+                type="button"
                 className="btn btn-secondary"
-                disabled={tailscaleDraft.trim() === settings.tailscale_domain.trim()}
+                onClick={() =>
+                  void applyPatch({ tailscale_domain: tailscaleDraft.trim() }, '已保存跨网域名')
+                }
               >
                 保存
               </button>
-            </form>
+            </div>
           </div>
         </div>
       </details>

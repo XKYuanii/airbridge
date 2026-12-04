@@ -13,9 +13,6 @@ interface QuickSendBarProps {
  * - Owns its own draft state so typing causes ZERO React commits in the transfer list/grid (240Hz smooth).
  * - Tracks `editRevRef` so if the user keeps typing while a send request is in flight, the response never wipes new text.
  */
-const SUPPORTS_FIELD_SIZING =
-  typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content')
-
 export const QuickSendBar = memo(function QuickSendBar({
   onSent,
   onPickFiles,
@@ -26,23 +23,17 @@ export const QuickSendBar = memo(function QuickSendBar({
   const [sending, setSending] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const editRevRef = useRef(0)
-  const rafMeasureRef = useRef<number | null>(null)
 
   const syncHeight = useCallback((el: HTMLTextAreaElement | null) => {
-    if (!el || SUPPORTS_FIELD_SIZING) return
-    if (!el.value) {
+    if (!el) return
+    // Fast single-line bypass avoids layout read on normal short text
+    if (!el.value.includes('\n') && el.value.length < 48) {
       if (el.style.height !== '26px') el.style.height = '26px'
       return
     }
-    if (rafMeasureRef.current !== null) {
-      window.cancelAnimationFrame(rafMeasureRef.current)
-    }
-    rafMeasureRef.current = window.requestAnimationFrame(() => {
-      rafMeasureRef.current = null
-      el.style.height = 'auto'
-      const next = Math.min(92, Math.max(26, el.scrollHeight))
-      el.style.height = `${next}px`
-    })
+    el.style.height = '26px'
+    const next = Math.min(92, Math.max(26, el.scrollHeight))
+    el.style.height = `${next}px`
   }, [])
 
   const submit = useCallback(async () => {

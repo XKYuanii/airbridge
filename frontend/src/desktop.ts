@@ -53,8 +53,8 @@ export const minimizeWindow = () => invoke<void>('minimize_window')
 export const toggleMaximize = () => invoke<void>('toggle_maximize')
 export const isMaximized = () => invoke<boolean>('is_maximized')
 export const hideToTray = () => invoke<void>('hide_to_tray')
-export const showMainWindow = (transferId?: string, noticeId?: number) =>
-  invoke<void>('show_main_window', { transferId: transferId ?? null, noticeId: noticeId ?? null })
+export const showMainWindow = (transferId?: string) =>
+  invoke<void>('show_main_window', { transferId: transferId ?? null })
 export const presentCapsule = (noticeId?: number) =>
   invoke<void>('present_capsule', { noticeId: noticeId ?? null })
 export const dismissCapsule = (noticeId?: number) =>
