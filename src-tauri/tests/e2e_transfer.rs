@@ -912,3 +912,148 @@ async fn e2e_mirror_same_size_edit_protection_and_505_item_migration() {
         .unwrap();
     assert_eq!(page2.len(), 105);
 }
+
+#[tokio::test]
+async fn e2e_v4_legacy_queue_preservation_and_server_cursor_search() {
+    let h = TestHarness::start().await;
+
+    // 1. Legacy v2 pending_mirror_deletes row (NULL expected_sha256 & NULL expected_file_id) MUST NOT delete user file on startup!
+    let outbox_dir = h.save_dir.join("发往手机");
+    std::fs::create_dir_all(&outbox_dir).unwrap();
+    let legacy_file = outbox_dir.join("legacy-v2-edited.txt");
+    std::fs::write(&legacy_file, "USER_EDITED_16B!").unwrap();
+    {
+        let conn = rusqlite::Connection::open(h.temp_root.join("data").join("airbridge.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT INTO pending_mirror_deletes (mirror_path, expected_size, expected_sha256, expected_file_id)
+             VALUES (?1, 16, NULL, NULL)",
+            [legacy_file.to_string_lossy().to_string()],
+        )
+        .unwrap();
+    }
+    // Re-opening Database runs startup flush_pending_mirrors
+    let reopened = Database::open(&h.temp_root.join("data"), &h.save_dir).unwrap();
+    drop(reopened);
+    assert!(
+        legacy_file.exists(),
+        "legacy v2 queue row without sha256/file_id proof must preserve user file!"
+    );
+
+    // 2. Server-side search/filter & composite cursor pagination across > 350 items (finding unique PDF at item #355)
+    let blob_dir = h.temp_root.join("data").join("blobs").join("bb");
+    std::fs::create_dir_all(&blob_dir).unwrap();
+    let sample_blob = blob_dir.join("doc.bin");
+    std::fs::write(&sample_blob, b"%PDF-1.7 deep").unwrap();
+    let sample_sha = sha256_hex(b"%PDF-1.7 deep");
+
+    {
+        let db = Database::open(&h.temp_root.join("data"), &h.save_dir).unwrap();
+        for idx in 0..355 {
+            let is_target_pdf = idx == 0; // oldest created_at -> item #355 in DESC order!
+            let item = airbridge::models::TransferItem {
+                id: format!("srv-{idx:04}"),
+                direction: if idx % 2 == 0 { "inbound".into() } else { "outbound".into() },
+                kind: if is_target_pdf {
+                    "pdf".into()
+                } else if idx == 1 {
+                    "code".into()
+                } else {
+                    "text".into()
+                },
+                name: if is_target_pdf {
+                    "deep_needle_355.pdf".into()
+                } else {
+                    format!("note_{idx:04}.txt")
+                },
+                mime_type: "application/octet-stream".into(),
+                size_bytes: 13,
+                sha256: sample_sha.clone(),
+                stored_path: sample_blob.to_string_lossy().into_owned(),
+                exported_path: None,
+                has_preview: false,
+                text_preview: Some("needle-preview".into()),
+                text_content: None,
+                image_width: None,
+                image_height: None,
+                device_id: None,
+                device_name: None,
+                channel: "pwa".into(),
+                acknowledged_at: None,
+                archived_at: None,
+                pinned: false,
+                rotation_deg: 0,
+                created_at: format!("2026-12-04T01:{:02}:{:02}.000Z", idx / 60, idx % 60),
+            };
+            db.insert_transfer(&item).unwrap();
+        }
+    }
+
+    let st: serde_json::Value = h
+        .client
+        .get(format!("{}/api/status", h.base_url))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["active_total_count"], 355);
+
+    // Querying kind=pdf finds the needle even though it's #355 globally!
+    let pdfs: Vec<serde_json::Value> = h
+        .client
+        .get(format!("{}/api/transfers?kind=pdf&limit=350", h.base_url))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pdfs.len(), 1);
+    assert_eq!(pdfs[0]["name"], "deep_needle_355.pdf");
+
+    // Composite cursor pagination fetches tail cleanly even if a new item is inserted mid-browse!
+    let p1: Vec<serde_json::Value> = h
+        .client
+        .get(format!("{}/api/transfers?limit=350", h.base_url))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p1.len(), 350);
+    let last = p1.last().unwrap();
+
+    // Insert a brand-new item at top while user is on page 1
+    let _ = h
+        .client
+        .post(format!("{}/api/transfers/text", h.base_url))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .json(&serde_json::json!({ "text": "mid-pagination insert", "direction": "inbound" }))
+        .send()
+        .await
+        .unwrap();
+
+    let p2: Vec<serde_json::Value> = h
+        .client
+        .get(format!(
+            "{}/api/transfers?limit=350&after_pinned={}&after_created={}&after_id={}",
+            h.base_url,
+            if last["pinned"].as_bool().unwrap() { 1 } else { 0 },
+            last["created_at"].as_str().unwrap(),
+            last["id"].as_str().unwrap()
+        ))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p2.len(), 5, "cursor pagination must return exact remaining 5 items without shifting!");
+    assert_eq!(p2.last().unwrap()["name"], "deep_needle_355.pdf");
+}

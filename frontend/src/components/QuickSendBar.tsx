@@ -58,7 +58,7 @@ export const QuickSendBar = memo(function QuickSendBar({
       if (editRevRef.current === submittedRev) {
         setDraft('')
         if (textareaRef.current) {
-          textareaRef.current.style.height = '26px'
+          textareaRef.current.style.height = SUPPORTS_FIELD_SIZING ? '' : '26px'
         }
       }
       onSent(created)

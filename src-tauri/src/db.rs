@@ -5,8 +5,17 @@ use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 use uuid::Uuid;
+
+static NEXT_MIRROR_OP_SEQ: AtomicI64 = AtomicI64::new(1);
+
+fn next_op_seq() -> i64 {
+    let base = Utc::now().timestamp_micros();
+    let seq = NEXT_MIRROR_OP_SEQ.fetch_add(1, Ordering::Relaxed);
+    base.wrapping_add(seq)
+}
 
 pub struct Database {
     conn: Mutex<Connection>,
@@ -77,7 +86,8 @@ impl Database {
                  mirror_path TEXT PRIMARY KEY,
                  expected_size INTEGER,
                  expected_sha256 TEXT,
-                 expected_file_id TEXT
+                 expected_file_id TEXT,
+                 op_seq INTEGER NOT NULL DEFAULT 0
              );
 
              CREATE TABLE IF NOT EXISTS pairing_codes (
@@ -146,6 +156,13 @@ impl Database {
         ).map_err(|e| e.to_string())?;
         if !has_pm_fid {
             let _ = conn.execute("ALTER TABLE pending_mirror_deletes ADD COLUMN expected_file_id TEXT", []);
+        }
+        let has_pm_seq: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pending_mirror_deletes') WHERE name = 'op_seq')",
+            [], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if !has_pm_seq {
+            let _ = conn.execute("ALTER TABLE pending_mirror_deletes ADD COLUMN op_seq INTEGER NOT NULL DEFAULT 0", []);
         }
         conn.execute("CREATE INDEX IF NOT EXISTS idx_transfers_archived ON transfers(archived_at, created_at DESC)", [])
             .map_err(|e| e.to_string())?;
@@ -594,6 +611,19 @@ impl Database {
         offset: usize,
         archived: Option<bool>,
     ) -> Result<Vec<TransferItem>, String> {
+        self.list_transfers_cursor(direction, kind, query, limit, offset, archived, None)
+    }
+
+    pub fn list_transfers_cursor(
+        &self,
+        direction: Option<&str>,
+        kind: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+        archived: Option<bool>,
+        cursor: Option<(bool, &str, &str)>,
+    ) -> Result<Vec<TransferItem>, String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
         let mut sql = String::from(
             "SELECT id, direction, kind, name, mime_type, size_bytes, sha256, stored_path,
@@ -613,8 +643,18 @@ impl Database {
             bind_vals.push(dir.to_string().into());
         }
         if let Some(k) = kind.filter(|s| !s.is_empty() && *s != "all") {
-            sql.push_str(" AND kind = ?");
-            bind_vals.push(k.to_string().into());
+            match k {
+                "text" => {
+                    sql.push_str(" AND kind IN ('text', 'code')");
+                }
+                "other" => {
+                    sql.push_str(" AND kind NOT IN ('image', 'video', 'pdf', 'text', 'code')");
+                }
+                _ => {
+                    sql.push_str(" AND kind = ?");
+                    bind_vals.push(k.to_string().into());
+                }
+            }
         }
         if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
             sql.push_str(" AND (LOWER(name) LIKE ? OR LOWER(COALESCE(text_preview, '')) LIKE ?)");
@@ -622,10 +662,21 @@ impl Database {
             bind_vals.push(pat.clone().into());
             bind_vals.push(pat.into());
         }
+        if let Some((c_pinned, c_created, c_id)) = cursor {
+            let p_val = i64::from(c_pinned);
+            sql.push_str(
+                " AND (pinned < ? OR (pinned = ? AND (created_at < ? OR (created_at = ? AND id < ?))))",
+            );
+            bind_vals.push(p_val.into());
+            bind_vals.push(p_val.into());
+            bind_vals.push(c_created.to_string().into());
+            bind_vals.push(c_created.to_string().into());
+            bind_vals.push(c_id.to_string().into());
+        }
 
-        sql.push_str(" ORDER BY pinned DESC, created_at DESC, rowid DESC LIMIT ? OFFSET ?");
+        sql.push_str(" ORDER BY pinned DESC, created_at DESC, id DESC LIMIT ? OFFSET ?");
         bind_vals.push((limit.min(500) as i64).into());
-        bind_vals.push((offset as i64).into());
+        bind_vals.push((if cursor.is_some() { 0 } else { offset } as i64).into());
 
         let mut list = {
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
@@ -760,39 +811,25 @@ impl Database {
         if mirror_path.is_empty() {
             return;
         }
+        let seq = next_op_seq();
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute(
-                "INSERT OR REPLACE INTO pending_mirror_deletes (mirror_path, expected_size, expected_sha256, expected_file_id)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![mirror_path, expected_size, expected_sha256, expected_file_id],
+                "INSERT OR REPLACE INTO pending_mirror_deletes (mirror_path, expected_size, expected_sha256, expected_file_id, op_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![mirror_path, expected_size, expected_sha256, expected_file_id, seq],
             );
         }
         self.flush_pending_mirrors();
     }
 
-    fn compute_file_sha256(path: &Path) -> std::io::Result<String> {
-        use std::io::Read;
-        let mut f = std::fs::File::open(path)?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 65536];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        Ok(hex::encode(hasher.finalize()))
-    }
-
-    /// Runs filesystem checks & deletions OUTSIDE `self.conn` mutex so slow SMB shares never stall SQLite!
+    /// Runs single-handle Win32 verified deletions OUTSIDE `self.conn` mutex and dequeues strictly by `(mirror_path, op_seq)`!
     pub fn flush_pending_mirrors(&self) {
         let pending = {
             let Ok(conn) = self.conn.lock() else {
                 return;
             };
             let Ok(mut stmt) = conn.prepare(
-                "SELECT p.mirror_path, p.expected_size, p.expected_sha256, p.expected_file_id,
+                "SELECT p.mirror_path, p.expected_size, p.expected_sha256, p.expected_file_id, COALESCE(p.op_seq, 0),
                         EXISTS(SELECT 1 FROM transfers t WHERE t.exported_path = p.mirror_path AND t.archived_at IS NULL)
                  FROM pending_mirror_deletes p",
             ) else {
@@ -804,7 +841,8 @@ impl Database {
                     r.get::<_, Option<i64>>(1)?,
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<String>>(3)?,
-                    r.get::<_, bool>(4)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, bool>(5)?,
                 ))
             }) else {
                 return;
@@ -819,10 +857,10 @@ impl Database {
             return;
         }
 
-        let mut completed: Vec<String> = Vec::new();
-        for (raw, expected_sz, expected_sha, expected_fid, still_referenced) in pending {
+        let mut completed: Vec<(String, i64)> = Vec::new();
+        for (raw, expected_sz, expected_sha, expected_fid, op_seq, still_referenced) in pending {
             if still_referenced {
-                completed.push(raw);
+                completed.push((raw, op_seq));
                 continue;
             }
             let path = Path::new(&raw);
@@ -832,73 +870,28 @@ impl Database {
                 .and_then(|n| n.to_str())
                 == Some(crate::transfer::OUTBOX_MIRROR_SUBDIR);
             if !is_mirror_dir {
-                completed.push(raw);
+                completed.push((raw, op_seq));
                 continue;
             }
 
-            let meta = match std::fs::metadata(path) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    completed.push(raw);
-                    continue;
-                }
-                Err(_) => {
-                    // Transient SMB / sharing violation on metadata: keep in queue for retry!
-                    continue;
-                }
-            };
-
-            if let Some(exp) = expected_sz {
-                if meta.len() != exp.max(0) as u64 {
-                    // User modified size -> preserve user's edited copy!
-                    completed.push(raw);
-                    continue;
-                }
-            }
-
-            if let Some(ref exp_fid) = expected_fid {
-                if let Some((actual_fid, _)) = crate::win_shell::win32_file_identity(path) {
-                    if &actual_fid != exp_fid {
-                        // Path was replaced by a different file -> preserve user's file!
-                        completed.push(raw);
-                        continue;
-                    }
-                }
-            }
-
-            if let Some(ref exp_sha) = expected_sha {
-                match Self::compute_file_sha256(path) {
-                    Ok(actual_sha) => {
-                        if !constant_time_eq(&actual_sha, exp_sha) {
-                            // Same-size user edit -> preserve user's modified file!
-                            completed.push(raw);
-                            continue;
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        completed.push(raw);
-                        continue;
-                    }
-                    Err(_) => {
-                        // Locked for reading right now -> retry later
-                        continue;
-                    }
-                }
-            }
-
-            match std::fs::remove_file(path) {
-                Ok(()) => completed.push(raw),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => completed.push(raw),
-                Err(_) => {
-                    // Still open over SMB / local app -> keep in pending_mirror_deletes for retry!
-                }
+            let res = crate::win_shell::delete_verified_mirror_single_handle(
+                path,
+                expected_sz,
+                expected_sha.as_deref(),
+                expected_fid.as_deref(),
+            );
+            if res == crate::win_shell::MirrorCleanupResult::Dequeue {
+                completed.push((raw, op_seq));
             }
         }
 
         if !completed.is_empty() {
             if let Ok(conn) = self.conn.lock() {
-                for raw in completed {
-                    let _ = conn.execute("DELETE FROM pending_mirror_deletes WHERE mirror_path = ?1", [&raw]);
+                for (raw, op_seq) in completed {
+                    let _ = conn.execute(
+                        "DELETE FROM pending_mirror_deletes WHERE mirror_path = ?1 AND COALESCE(op_seq, 0) = ?2",
+                        params![raw, op_seq],
+                    );
                 }
             }
         }
@@ -916,12 +909,13 @@ impl Database {
             let mut conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             if archived == Some(true) {
+                let seq = next_op_seq();
                 tx.execute(
-                    "INSERT OR REPLACE INTO pending_mirror_deletes (mirror_path, expected_size, expected_sha256, expected_file_id)
-                     SELECT exported_path, size_bytes, sha256, exported_file_id
+                    "INSERT OR REPLACE INTO pending_mirror_deletes (mirror_path, expected_size, expected_sha256, expected_file_id, op_seq)
+                     SELECT exported_path, size_bytes, sha256, exported_file_id, ?2
                      FROM transfers
                      WHERE id = ?1 AND direction = 'outbound' AND exported_path IS NOT NULL",
-                    params![id],
+                    params![id, seq],
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -950,13 +944,14 @@ impl Database {
             let now = now_iso();
             let mut count = 0;
             if action == BatchAction::ArchiveCompleted {
+                let seq = next_op_seq();
                 tx.execute(
-                    "INSERT OR REPLACE INTO pending_mirror_deletes (mirror_path, expected_size, expected_sha256, expected_file_id)
-                     SELECT exported_path, size_bytes, sha256, exported_file_id FROM transfers
+                    "INSERT OR REPLACE INTO pending_mirror_deletes (mirror_path, expected_size, expected_sha256, expected_file_id, op_seq)
+                     SELECT exported_path, size_bytes, sha256, exported_file_id, ?1 FROM transfers
                      WHERE pinned = 0 AND archived_at IS NULL
                        AND direction = 'outbound' AND acknowledged_at IS NOT NULL
                        AND exported_path IS NOT NULL",
-                    [],
+                    params![seq],
                 )
                 .map_err(|e| e.to_string())?;
                 count = tx.execute(
@@ -977,11 +972,12 @@ impl Database {
                 let mut stmt = tx.prepare(sql).map_err(|e| e.to_string())?;
                 for id in ids {
                     if matches!(action, BatchAction::Archive | BatchAction::Delete) {
+                        let seq = next_op_seq();
                         tx.execute(
-                            "INSERT OR REPLACE INTO pending_mirror_deletes (mirror_path, expected_size, expected_sha256, expected_file_id)
-                             SELECT exported_path, size_bytes, sha256, exported_file_id FROM transfers
+                            "INSERT OR REPLACE INTO pending_mirror_deletes (mirror_path, expected_size, expected_sha256, expected_file_id, op_seq)
+                             SELECT exported_path, size_bytes, sha256, exported_file_id, ?2 FROM transfers
                              WHERE id = ?1 AND direction = 'outbound' AND exported_path IS NOT NULL",
-                            [id],
+                            params![id, seq],
                         )
                         .map_err(|e| e.to_string())?;
                     }
@@ -1028,13 +1024,14 @@ impl Database {
         Ok(())
     }
 
-    pub fn counts(&self) -> Result<(usize, usize, usize), String> {
+    pub fn counts(&self) -> Result<(usize, usize, usize, usize), String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
         conn.query_row("SELECT
+            COUNT(*) FILTER (WHERE archived_at IS NULL),
             COUNT(*) FILTER (WHERE archived_at IS NULL AND direction = 'inbound'),
             COUNT(*) FILTER (WHERE archived_at IS NULL AND direction = 'outbound' AND acknowledged_at IS NULL),
             COUNT(archived_at) FROM transfers", [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).map_err(|e| e.to_string())
     }
 

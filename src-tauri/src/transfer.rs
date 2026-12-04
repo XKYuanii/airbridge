@@ -4,6 +4,7 @@ use image::ImageReader;
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast;
@@ -18,6 +19,7 @@ pub const OUTBOX_MIRROR_SUBDIR: &str = "发往手机";
 pub struct TransferEngine {
     pub db: Arc<Database>,
     blob_commit: tokio::sync::Mutex<()>,
+    migration_gen: AtomicU64,
     pub events: broadcast::Sender<RealtimeEvent>,
     pub on_inbound_hooks: Option<Arc<dyn Fn(TransferItem) + Send + Sync>>,
 }
@@ -192,7 +194,9 @@ impl TransferEngine {
     ) -> Self {
         Self {
             db,
-            blob_commit: tokio::sync::Mutex::new(()),            events,
+            blob_commit: tokio::sync::Mutex::new(()),
+            migration_gen: AtomicU64::new(0),
+            events,
             on_inbound_hooks,
         }
     }
@@ -304,7 +308,42 @@ impl TransferEngine {
         }
     }
 
+    pub async fn export_inbound_for_item(&self, item: &TransferItem) -> Option<String> {
+        if item.direction != "inbound" || item.archived_at.is_some() {
+            return item.exported_path.clone();
+        }
+        let settings = self.db.get_settings().ok()?;
+        if !settings.auto_save_files || settings.save_dir.trim().is_empty() {
+            return None;
+        }
+        let target_save_root = settings.save_dir.trim().to_string();
+        let blob_path = Path::new(&item.stored_path);
+        if !blob_path.exists() {
+            return None;
+        }
+        let created = self
+            .export_to_explicit_root(blob_path, &item.name, "inbound", Path::new(&target_save_root))
+            .await?;
+        let created_fid = crate::win_shell::win32_file_identity(Path::new(&created)).map(|(fid, _)| fid);
+        if self
+            .db
+            .set_transfer_exported_path_cas(
+                &item.id,
+                item.exported_path.as_deref(),
+                Some(&created),
+                created_fid.as_deref(),
+            )
+            .unwrap_or(false)
+        {
+            Some(created)
+        } else {
+            let _ = tokio::fs::remove_file(&created).await;
+            None
+        }
+    }
+
     pub async fn sync_outbound_mirrors(&self) {
+        let my_gen = self.migration_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let Ok(settings) = self.db.get_settings() else {
             return;
         };
@@ -313,6 +352,9 @@ impl TransferEngine {
         };
         if !settings.auto_save_files || settings.save_dir.trim().is_empty() {
             for (item, exp_fid) in active_outbound {
+                if self.migration_gen.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
                 if let Some(old_exp) = item.exported_path.as_deref() {
                     if self
                         .db
@@ -332,6 +374,9 @@ impl TransferEngine {
         }
         let target_dir = PathBuf::from(settings.save_dir.trim()).join(OUTBOX_MIRROR_SUBDIR);
         for (item, exp_fid) in active_outbound {
+            if self.migration_gen.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
             let old_exp = item.exported_path.clone();
             let already_valid = old_exp.as_deref().is_some_and(|p| {
                 Self::is_valid_independent_mirror(Path::new(p), &target_dir, Path::new(&item.stored_path))
@@ -615,22 +660,9 @@ impl TransferEngine {
             None
         };
 
-        let exported_path = self
-            .export_to_save_dir(&temp_path, &clean_name, &meta.direction)
-            .await;
-
         let guard = self.blob_commit.lock().await;
         if let Some(existing) = self.db.get_transfer(&transfer_id)? {
             let _ = tokio::fs::remove_file(&temp_path).await;
-            if let Some(ref exp) = exported_path {
-                let exp_fid = crate::win_shell::win32_file_identity(Path::new(exp)).map(|(fid, _)| fid);
-                self.db.queue_mirror_cleanup(
-                    exp,
-                    total_bytes as i64,
-                    Some(&actual_sha),
-                    exp_fid.as_deref(),
-                );
-            }
             if constant_time_eq(&existing.sha256, &actual_sha) {
                 return Ok((existing, true));
             } else {
@@ -654,7 +686,7 @@ impl TransferEngine {
         }
 
         let text_content = if matches!(kind.as_str(), "text" | "code") { small_text } else { None };
-        let item = TransferItem {
+        let mut item = TransferItem {
             text_content,
             id: transfer_id,
             direction: meta.direction.clone(),
@@ -664,7 +696,7 @@ impl TransferEngine {
             size_bytes: total_bytes as i64,
             sha256: actual_sha,
             stored_path: blob_path.to_string_lossy().into_owned(),
-            exported_path,
+            exported_path: None,
             has_preview,
             text_preview,
             image_width,
@@ -681,6 +713,17 @@ impl TransferEngine {
 
         self.db.insert_transfer(&item)?;
         drop(guard);
+
+        // Unified post-commit export/mirror with CAS writeback & save_dir verification!
+        let exported = if meta.direction == "outbound" {
+            self.ensure_outbound_mirror_for_item(&item).await
+        } else {
+            self.export_inbound_for_item(&item).await
+        };
+        if let Some(exp) = exported {
+            item.exported_path = Some(exp);
+        }
+
         let _ = self.events.send(RealtimeEvent::TransferAdded(item.clone()));
 
         if meta.direction == "inbound" {
@@ -725,16 +768,6 @@ impl TransferEngine {
             )
             .await?;
         Ok(item)
-    }
-
-    async fn export_to_save_dir(&self, blob_path: &Path, clean_name: &str, direction: &str) -> Option<String> {
-        let settings = self.db.get_settings().ok()?;
-        if !settings.auto_save_files || settings.save_dir.trim().is_empty() {
-            return None;
-        }
-        let root_dir = PathBuf::from(settings.save_dir.trim());
-        self.export_to_explicit_root(blob_path, clean_name, direction, &root_dir)
-            .await
     }
 
     async fn export_to_explicit_root(
@@ -793,9 +826,9 @@ impl TransferEngine {
                     }
                 };
                 let target = save_dir.join(candidate_name);
-                // `hard_link` from our own staged temp copy on the same volume is atomic and never overwrites `target`;
-                // once `stage_tmp` is removed below, `target` has link count = 1 (completely independent of `blobs/`!).
-                match std::fs::hard_link(&stage_tmp, &target) {
+                // `atomic_move_no_overwrite` (`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`) atomically renames
+                // the fully-written `stage_tmp` to `target` on NTFS, SMB, exFAT, and FAT32 alike — zero partial files!
+                match crate::win_shell::atomic_move_no_overwrite(&stage_tmp, &target) {
                     Ok(()) => break Some(target.to_string_lossy().into_owned()),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                         idx = match idx.checked_add(1) {
@@ -803,34 +836,7 @@ impl TransferEngine {
                             None => break None,
                         };
                     }
-                    Err(_) => {
-                        // Fallback for filesystems without hardlink support (e.g. exFAT / FAT32)
-                        match std::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&target)
-                        {
-                            Ok(mut dst_file) => {
-                                if let Ok(mut staged_in) = std::fs::File::open(&stage_tmp) {
-                                    if std::io::copy(&mut staged_in, &mut dst_file).is_ok()
-                                        && dst_file.sync_data().is_ok()
-                                    {
-                                        break Some(target.to_string_lossy().into_owned());
-                                    }
-                                }
-                                drop(dst_file);
-                                let _ = std::fs::remove_file(&target);
-                                break None;
-                            }
-                            Err(e2) if e2.kind() == std::io::ErrorKind::AlreadyExists => {
-                                idx = match idx.checked_add(1) {
-                                    Some(n) => n,
-                                    None => break None,
-                                };
-                            }
-                            Err(_) => break None,
-                        }
-                    }
+                    Err(_) => break None,
                 }
             };
             let _ = std::fs::remove_file(&stage_tmp);

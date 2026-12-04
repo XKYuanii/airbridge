@@ -542,7 +542,7 @@ async fn api_status(
         .iter()
         .filter(|d| d.revoked_at.is_none() && d.last_seen_at.is_some())
         .count();
-    let (inbound_count, outbound_pending_count, archived_count) = state.db.counts()
+    let (active_total_count, inbound_count, outbound_pending_count, archived_count) = state.db.counts()
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     let base = preferred_base_url(&state, port, &lan_ips, &settings);
     let externally_reachable = listening_lan || !settings.tailscale_domain.trim().is_empty();
@@ -560,6 +560,7 @@ async fn api_status(
         quick_pull_url: format!("{base}/api/quick-pull"),
         active_devices,
         paired_devices,
+        active_total_count,
         archived_count,
         inbound_count,
         outbound_pending_count,
@@ -660,10 +661,13 @@ where
         .db
         .save_settings(&next)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    if prev.save_dir != next.save_dir || prev.auto_save_files != next.auto_save_files {
+    let need_mirror_sync = prev.save_dir != next.save_dir || prev.auto_save_files != next.auto_save_files;
+    // Release `settings_lock` BEFORE running mirror migration so unrelated settings toggles never block!
+    drop(_guard);
+    let _ = state.events.send(RealtimeEvent::SettingsChanged);
+    if need_mirror_sync {
         state.engine.sync_outbound_mirrors().await;
     }
-    let _ = state.events.send(RealtimeEvent::SettingsChanged);
     Ok(next)
 }
 
@@ -1955,6 +1959,16 @@ async fn api_list_transfers(
         .get("offset")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
+    let cursor = match (
+        q.get("after_pinned"),
+        q.get("after_created"),
+        q.get("after_id"),
+    ) {
+        (Some(p), Some(c), Some(id)) if !c.is_empty() && !id.is_empty() => {
+            Some((p == "1" || p == "true", c.as_str(), id.as_str()))
+        }
+        _ => None,
+    };
     let archived = match q.get("archived").map(String::as_str) {
         None | Some("0" | "false") => Some(false),
         Some("1" | "true") => Some(true),
@@ -1963,7 +1977,7 @@ async fn api_list_transfers(
     };
     let list = state
         .db
-        .list_transfers_paged(direction, kind, search, limit, offset, archived)
+        .list_transfers_cursor(direction, kind, search, limit, offset, archived, cursor)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     Ok(Json(list))
 }

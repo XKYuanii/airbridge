@@ -159,13 +159,36 @@ fn acquire_single_instance(
                             return None;
                         }
                     }
-                }
-                let wait = WaitForSingleObject(mutex, 4500);
-                if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
-                    let _ = CloseHandle(wake);
-                    let _ = CloseHandle(quit);
+                    let wait = WaitForSingleObject(mutex, 4500);
+                    if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+                        let _ = CloseHandle(wake);
+                        let _ = CloseHandle(quit);
+                        let _ = CloseHandle(mutex);
+                        return None;
+                    }
+                } else {
+                    // Legacy v1/v2 did not own the mutex or write PID: close our handle so the kernel object
+                    // is destroyed as soon as v1/v2 exits, then re-create with `bInitialOwner = true`!
                     let _ = CloseHandle(mutex);
-                    return None;
+                    let mut acquired = None;
+                    for _ in 0..90 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        if let Ok(m2) = CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())) {
+                            if GetLastError() != ERROR_ALREADY_EXISTS {
+                                acquired = Some(m2);
+                                break;
+                            }
+                            let _ = CloseHandle(m2);
+                        }
+                    }
+                    let Some(m2) = acquired else {
+                        let _ = CloseHandle(wake);
+                        let _ = CloseHandle(quit);
+                        return None;
+                    };
+                    let _ = std::fs::write(&marker_path, &my_exe);
+                    let _ = std::fs::write(&pid_marker_path, format!("{my_pid}\n{my_exe}\n"));
+                    return Some((SendHandle(m2), SendHandle(wake), SendHandle(quit)));
                 }
             } else {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -585,6 +608,10 @@ pub fn run() {
                 events_tx.clone(),
                 Some(inbound_hook),
             ));
+            let engine_for_boot = engine.clone();
+            tokio_rt().spawn(async move {
+                engine_for_boot.sync_outbound_mirrors().await;
+            });
 
             // Wire Tauri embedded asset resolver so packaged .exe serves /drop PWA with zero external files!
             let resolver_handle = handle.clone();

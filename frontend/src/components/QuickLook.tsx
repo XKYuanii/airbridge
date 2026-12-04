@@ -63,7 +63,9 @@ export function QuickLook({
     windowRef.current?.focus({ preventScroll: true })
     return () => {
       const selector = `[data-transfer-id="${CSS.escape(currentItemIdRef.current)}"]`
-      const itemEl = document.querySelector<HTMLElement>(selector)
+      const itemEl =
+        document.querySelector<HTMLElement>(selector) ||
+        document.querySelector<HTMLElement>('.transfer-views-root [tabindex="0"]')
       if (itemEl) {
         itemEl.focus({ preventScroll: true })
       } else {

@@ -15,13 +15,11 @@ function applyThemeImmediate(mode?: string, palette?: TraditionalPalette) {
   const mq = window.matchMedia('(prefers-color-scheme: dark)')
   const pal = palette || 'apple-blue'
   const resolved =
-    pal === 'apple-space'
-      ? 'dark'
-      : !mode || mode === 'system'
-        ? mq.matches
-          ? 'dark'
-          : 'light'
-        : mode
+    !mode || mode === 'system'
+      ? mq.matches
+        ? 'dark'
+        : 'light'
+      : mode
   document.documentElement.setAttribute('data-palette', pal)
   document.documentElement.setAttribute('data-theme', resolved)
 }

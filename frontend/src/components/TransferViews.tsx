@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   channelLabels,
   formatBytes,
@@ -10,8 +10,17 @@ import { isTauriDesktop, startNativeFileDrag } from '../desktop'
 import { Icon, kindIconName } from '../icons'
 import { useAnimatedPresence } from '../motion'
 
-export const LIST_ROW_ESTIMATE = 49
-export const GRID_ROW_ESTIMATE = 172
+export const DEFAULT_LIST_PITCH = 48
+export const DEFAULT_GRID_PITCH = 175
+
+function formatSourceSubline(item: TransferItem): string {
+  const ch = channelLabels[item.channel] || item.channel
+  if (item.direction === 'outbound') {
+    return item.channel === 'desktop' ? '本机投送' : `本机 · ${ch}`
+  }
+  const dev = (item.device_name || 'iPhone').trim()
+  return dev === ch ? dev : `${dev} · ${ch}`
+}
 
 interface TransferViewsProps {
   items: TransferItem[]
@@ -25,6 +34,8 @@ interface TransferViewsProps {
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>
   gridRef?: React.RefObject<HTMLDivElement | null>
   onGridColumnsChange?: (cols: number) => void
+  onPitchMeasured?: (listPitch: number, gridPitch: number) => void
+  onContextOpenChange?: (open: boolean) => void
   hasMore?: boolean
   loadingMore?: boolean
   onLoadMore?: () => void
@@ -53,6 +64,8 @@ export const TransferViews = memo(function TransferViews({
   scrollContainerRef,
   gridRef,
   onGridColumnsChange,
+  onPitchMeasured,
+  onContextOpenChange,
   hasMore = false,
   loadingMore = false,
   onLoadMore,
@@ -70,14 +83,25 @@ export const TransferViews = memo(function TransferViews({
 }: TransferViewsProps) {
   const [ctxOpen, setCtxOpen] = useState(false)
   const [ctxData, setCtxData] = useState<{ x: number; y: number; item: TransferItem } | null>(null)
+  const [ctxPos, setCtxPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 })
   const [hoveredId, setHoveredId] = useState<string | null>(null)
-  const [focusedId, setFocusedId] = useState<string | null>(null)
+  const [kbdFocusedId, setKbdFocusedId] = useState<string | null>(null)
   const [gridCols, setGridCols] = useState(4)
+  const [listPitch, setListPitch] = useState(DEFAULT_LIST_PITCH)
+  const [gridPitch, setGridPitch] = useState(DEFAULT_GRID_PITCH)
   const [viewport, setViewport] = useState({ scrollTop: 0, height: 600 })
 
   const localGridRef = useRef<HTMLDivElement | null>(null)
+  const tbodyRef = useRef<HTMLTableSectionElement | null>(null)
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null)
+  const ctxTriggerIdRef = useRef<string | null>(null)
+  const pointerFocusGuardRef = useRef(false)
   const ctxPresence = useAnimatedPresence(ctxOpen, 95)
   const dragRef = useRef<{ id: string; kind: string; x: number; y: number } | null>(null)
+
+  useEffect(() => {
+    onContextOpenChange?.(ctxOpen)
+  }, [ctxOpen, onContextOpenChange])
 
   const setMergedGridRef = (el: HTMLDivElement | null) => {
     localGridRef.current = el
@@ -86,7 +110,7 @@ export const TransferViews = memo(function TransferViews({
     }
   }
 
-  // Track scroll container position & height for lightweight windowing when items > 48
+  // Track scroll container position & height, committing state only when row buckets or height change!
   useLayoutEffect(() => {
     const scroller = scrollContainerRef?.current
     if (!scroller) return
@@ -96,11 +120,14 @@ export const TransferViews = memo(function TransferViews({
       rafId = null
       const nextTop = scroller.scrollTop
       const nextH = scroller.clientHeight || 600
-      setViewport(prev =>
-        Math.abs(prev.scrollTop - nextTop) < 24 && prev.height === nextH
+      const step = viewMode === 'grid' ? gridPitch : listPitch
+      setViewport(prev => {
+        const prevBucket = Math.floor(prev.scrollTop / Math.max(24, step))
+        const nextBucket = Math.floor(nextTop / Math.max(24, step))
+        return prevBucket === nextBucket && prev.height === nextH
           ? prev
-          : { scrollTop: nextTop, height: nextH },
-      )
+          : { scrollTop: nextTop, height: nextH }
+      })
     }
 
     updateViewport()
@@ -121,37 +148,82 @@ export const TransferViews = memo(function TransferViews({
       ro?.disconnect()
       if (rafId !== null) window.cancelAnimationFrame(rafId)
     }
-  }, [scrollContainerRef])
+  }, [gridPitch, listPitch, scrollContainerRef, viewMode])
 
-  // Cache grid column count via ResizeObserver (zero synchronous layout reads on ArrowUp/ArrowDown!)
+  // Cache grid column count & measure real rendered row/grid pitch once on mount / resize!
   useLayoutEffect(() => {
-    if (viewMode !== 'grid') return
-    const el = localGridRef.current
-    if (!el || typeof ResizeObserver === 'undefined') return
+    const measureGeometry = () => {
+      let nextList = listPitch
+      let nextGrid = gridPitch
 
-    const computeCols = () => {
-      const w = el.clientWidth
-      if (w <= 0) return
-      const cols = Math.max(1, Math.floor((w + 10) / (154 + 10)))
-      setGridCols(prev => (prev === cols ? prev : cols))
-      onGridColumnsChange?.(cols)
+      if (viewMode === 'list' && tbodyRef.current) {
+        const rows = tbodyRef.current.querySelectorAll<HTMLElement>('tr.finder-row')
+        if (rows.length >= 2) {
+          const diff = rows[1].getBoundingClientRect().top - rows[0].getBoundingClientRect().top
+          if (diff >= 32 && diff <= 96) nextList = Math.round(diff)
+        } else if (rows.length === 1) {
+          const h = rows[0].getBoundingClientRect().height
+          if (h >= 32 && h <= 96) nextList = Math.round(h)
+        }
+      }
+
+      if (viewMode === 'grid' && localGridRef.current) {
+        const el = localGridRef.current
+        const w = el.clientWidth
+        if (w > 0) {
+          const cols = Math.max(1, Math.floor((w + 10) / (154 + 10)))
+          setGridCols(prev => (prev === cols ? prev : cols))
+          onGridColumnsChange?.(cols)
+
+          const cards = el.querySelectorAll<HTMLElement>('.tile-card')
+          if (cards.length > cols) {
+            const diff =
+              cards[cols].getBoundingClientRect().top - cards[0].getBoundingClientRect().top
+            if (diff >= 120 && diff <= 260) nextGrid = Math.round(diff)
+          } else if (cards.length >= 1) {
+            const h = cards[0].getBoundingClientRect().height
+            if (h >= 110 && h <= 250) nextGrid = Math.round(h + 10)
+          }
+        }
+      }
+
+      if (nextList !== listPitch) setListPitch(nextList)
+      if (nextGrid !== gridPitch) setGridPitch(nextGrid)
+      onPitchMeasured?.(nextList, nextGrid)
     }
-    computeCols()
-    const ro = new ResizeObserver(computeCols)
-    ro.observe(el)
+
+    measureGeometry()
+    const target = viewMode === 'grid' ? localGridRef.current : tbodyRef.current
+    if (!target || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(measureGeometry)
+    ro.observe(target)
     return () => ro.disconnect()
-  }, [onGridColumnsChange, viewMode, items.length])
+  }, [gridPitch, items.length, listPitch, onGridColumnsChange, onPitchMeasured, viewMode])
+
+  // Clamp context menu by its real rendered size & focus menu for keyboard navigation
+  useLayoutEffect(() => {
+    if (!ctxOpen || !ctxData) return
+    const menuEl = ctxMenuRef.current
+    if (!menuEl) {
+      setCtxPos({ left: ctxData.x, top: ctxData.y })
+      return
+    }
+    const rect = menuEl.getBoundingClientRect()
+    const left = Math.max(8, Math.min(ctxData.x, window.innerWidth - rect.width - 8))
+    const top = Math.max(8, Math.min(ctxData.y, window.innerHeight - rect.height - 8))
+    setCtxPos({ left, top })
+    const firstBtn = menuEl.querySelector<HTMLButtonElement>('button.ctx-item:not(:disabled)')
+    firstBtn?.focus({ preventScroll: true })
+  }, [ctxData, ctxOpen])
 
   useEffect(() => {
     if (!ctxOpen) return
-    const close = () => setCtxOpen(false)
-    window.addEventListener('mousedown', close)
-    window.addEventListener('scroll', close, true)
-    window.addEventListener('keydown', close)
+    const closeOnPointerOrScroll = () => setCtxOpen(false)
+    window.addEventListener('mousedown', closeOnPointerOrScroll)
+    window.addEventListener('scroll', closeOnPointerOrScroll, true)
     return () => {
-      window.removeEventListener('mousedown', close)
-      window.removeEventListener('scroll', close, true)
-      window.removeEventListener('keydown', close)
+      window.removeEventListener('mousedown', closeOnPointerOrScroll)
+      window.removeEventListener('scroll', closeOnPointerOrScroll, true)
     }
   }, [ctxOpen])
 
@@ -163,11 +235,20 @@ export const TransferViews = memo(function TransferViews({
     const range = e.shiftKey
     onSelectClick(item.id, { toggle, range })
 
-    // Move keyboard focus directly onto the item so Spacebar reliably opens Quick Look immediately!
+    // Mark pointer-originated focus so mouse selection stays visually uncluttered while Spacebar still works!
+    pointerFocusGuardRef.current = true
+    setKbdFocusedId(null)
     e.currentTarget.focus({ preventScroll: true })
+    pointerFocusGuardRef.current = false
 
     if (!selectionMode && !toggle && !range && isTauriDesktop()) {
       dragRef.current = { id: item.id, kind: item.kind, x: e.clientX, y: e.clientY }
+    }
+  }
+
+  function handleItemFocus(id: string) {
+    if (!pointerFocusGuardRef.current) {
+      setKbdFocusedId(id)
     }
   }
 
@@ -189,17 +270,57 @@ export const TransferViews = memo(function TransferViews({
     if (!selectedIds.has(item.id)) {
       onSelectClick(item.id, { toggle: false, range: false })
     }
-    const x = Math.min(e.clientX, window.innerWidth - 210)
-    const y = Math.min(e.clientY, window.innerHeight - 256)
-    setCtxData({ x, y, item })
+    ctxTriggerIdRef.current = item.id
+    setCtxPos({ left: e.clientX, top: e.clientY })
+    setCtxData({ x: e.clientX, y: e.clientY, item })
     setCtxOpen(true)
   }
 
-  const visibleSelectedCount = items.reduce((acc, i) => acc + (selectedIds.has(i.id) ? 1 : 0), 0)
+  function closeContextAndRestoreFocus() {
+    setCtxOpen(false)
+    const tid = ctxTriggerIdRef.current
+    if (tid) {
+      window.requestAnimationFrame(() => {
+        document
+          .querySelector<HTMLElement>(`[data-transfer-id="${CSS.escape(tid)}"]`)
+          ?.focus({ preventScroll: true })
+      })
+    }
+  }
+
+  function handleContextKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    e.stopPropagation()
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      closeContextAndRestoreFocus()
+      return
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      const menuEl = ctxMenuRef.current
+      if (!menuEl) return
+      const btns = Array.from(
+        menuEl.querySelectorAll<HTMLButtonElement>('button.ctx-item:not(:disabled)'),
+      )
+      if (!btns.length) return
+      const idx = btns.indexOf(document.activeElement as HTMLButtonElement)
+      const next =
+        e.key === 'ArrowDown'
+          ? (idx + 1) % btns.length
+          : (idx - 1 + btns.length) % btns.length
+      btns[next]?.focus({ preventScroll: true })
+    }
+  }
+
+  // Memoize selection count outside scroll render path!
+  const visibleSelectedCount = useMemo(
+    () => items.reduce((acc, i) => acc + (selectedIds.has(i.id) ? 1 : 0), 0),
+    [items, selectedIds],
+  )
   const allSelected = items.length > 0 && visibleSelectedCount === items.length
   const multiActive = selectionMode || visibleSelectedCount > 1
   const showListCheckColumn = multiActive
-  const activeTabStopId = primarySelectedId ?? items[0]?.id ?? null
+  const preferredTabStopId = primarySelectedId ?? items[0]?.id ?? null
 
   const useWindowing = items.length > 48
   let listStart = 0
@@ -209,13 +330,18 @@ export const TransferViews = memo(function TransferViews({
 
   if (useWindowing && viewMode === 'list') {
     const overscan = 10
-    listStart = Math.max(0, Math.floor(viewport.scrollTop / LIST_ROW_ESTIMATE) - overscan)
-    listEnd = Math.min(
-      items.length,
-      Math.ceil((viewport.scrollTop + viewport.height) / LIST_ROW_ESTIMATE) + overscan,
+    const totalHeight = items.length * listPitch
+    const clampedTop = Math.min(viewport.scrollTop, Math.max(0, totalHeight - viewport.height))
+    listEnd = Math.max(
+      1,
+      Math.min(items.length, Math.ceil((clampedTop + viewport.height) / listPitch) + overscan),
     )
-    listTopPad = listStart * LIST_ROW_ESTIMATE
-    listBottomPad = Math.max(0, (items.length - listEnd) * LIST_ROW_ESTIMATE)
+    listStart = Math.min(
+      Math.max(0, Math.floor(clampedTop / listPitch) - overscan),
+      Math.max(0, listEnd - 1),
+    )
+    listTopPad = listStart * listPitch
+    listBottomPad = Math.max(0, (items.length - listEnd) * listPitch)
   }
 
   let gridStart = 0
@@ -225,21 +351,32 @@ export const TransferViews = memo(function TransferViews({
 
   if (useWindowing && viewMode === 'grid') {
     const cols = Math.max(1, gridCols)
-    const totalRows = Math.ceil(items.length / cols)
+    const totalRows = Math.max(1, Math.ceil(items.length / cols))
     const overscanRows = 3
-    const startRow = Math.max(0, Math.floor(viewport.scrollTop / GRID_ROW_ESTIMATE) - overscanRows)
-    const endRow = Math.min(
-      totalRows,
-      Math.ceil((viewport.scrollTop + viewport.height) / GRID_ROW_ESTIMATE) + overscanRows,
+    const totalHeight = totalRows * gridPitch
+    const clampedTop = Math.min(viewport.scrollTop, Math.max(0, totalHeight - viewport.height))
+    const endRow = Math.max(
+      1,
+      Math.min(totalRows, Math.ceil((clampedTop + viewport.height) / gridPitch) + overscanRows),
+    )
+    const startRow = Math.min(
+      Math.max(0, Math.floor(clampedTop / gridPitch) - overscanRows),
+      Math.max(0, endRow - 1),
     )
     gridStart = startRow * cols
     gridEnd = Math.min(items.length, endRow * cols)
-    gridTopPad = startRow * GRID_ROW_ESTIMATE
-    gridBottomPad = Math.max(0, (totalRows - endRow) * GRID_ROW_ESTIMATE)
+    gridTopPad = startRow * gridPitch
+    gridBottomPad = Math.max(0, (totalRows - endRow) * gridPitch)
   }
 
   const renderedItems =
     viewMode === 'grid' ? items.slice(gridStart, gridEnd) : items.slice(listStart, listEnd)
+
+  // Guarantee at least ONE mounted item in the viewport ALWAYS holds tabIndex={0} for Tab entry!
+  const effectiveTabStopId = renderedItems.some(i => i.id === preferredTabStopId)
+    ? preferredTabStopId
+    : (renderedItems[0]?.id ?? null)
+
   const colSpanCount = showListCheckColumn ? 5 : 4
 
   return (
@@ -259,26 +396,30 @@ export const TransferViews = memo(function TransferViews({
         >
           {renderedItems.map(item => {
             const selected = selectedIds.has(item.id)
-            const interactive = hoveredId === item.id || focusedId === item.id
-            const showCheck = multiActive || interactive
+            const actionVisible =
+              !multiActive && (hoveredId === item.id || kbdFocusedId === item.id)
             const showImg = item.kind === 'image' && item.has_preview && Boolean(baseUrl)
             const snippet = (item.text_content ?? item.text_preview ?? '').slice(0, 120)
-            const showDirBadge = !(navScope === 'inbound' && item.direction === 'inbound')
+            const pendingOut = item.direction === 'outbound' && !item.acknowledged_at
+            const subMetaLabel =
+              navScope === 'all' || navScope === 'archived'
+                ? `${formatBytes(item.size_bytes)} · ${item.direction === 'inbound' ? '来件' : item.acknowledged_at ? '已收' : '发往手机'}`
+                : formatBytes(item.size_bytes)
 
             return (
               <div
                 key={item.id}
                 data-transfer-id={item.id}
                 role="option"
-                tabIndex={item.id === activeTabStopId ? 0 : -1}
+                tabIndex={item.id === effectiveTabStopId ? 0 : -1}
                 aria-selected={selected}
                 className={`tile-card${selected ? ' selected' : ''}`}
                 onPointerEnter={() => setHoveredId(item.id)}
                 onPointerLeave={() => setHoveredId(curr => (curr === item.id ? null : curr))}
-                onFocus={() => setFocusedId(item.id)}
+                onFocus={() => handleItemFocus(item.id)}
                 onBlur={e => {
                   if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                    setFocusedId(curr => (curr === item.id ? null : curr))
+                    setKbdFocusedId(curr => (curr === item.id ? null : curr))
                   }
                 }}
                 onPointerDown={e => handlePointerDown(e, item)}
@@ -290,11 +431,11 @@ export const TransferViews = memo(function TransferViews({
                 onContextMenu={e => openContext(e, item)}
               >
                 <div className="tile-thumb">
-                  {showCheck && (
+                  {multiActive && (
                     <button
                       type="button"
                       tabIndex={-1}
-                      className={`select-check${selected && multiActive ? ' checked' : ''}`}
+                      className={`select-check${selected ? ' checked' : ''}`}
                       aria-label={`${selected ? '取消选中' : '选中'} ${item.name}`}
                       onClick={e => {
                         e.stopPropagation()
@@ -321,30 +462,14 @@ export const TransferViews = memo(function TransferViews({
                     </div>
                   )}
 
-                  {(showDirBadge || item.pinned) && (
+                  {(pendingOut || item.pinned) && (
                     <div className="tile-badges">
-                      {showDirBadge && (
-                        <span
-                          className={`dir-tag${
-                            item.direction === 'outbound'
-                              ? item.acknowledged_at
-                                ? ' acked'
-                                : ' outbound'
-                              : ''
-                          }`}
-                        >
-                          {item.direction === 'inbound'
-                            ? '来件'
-                            : item.acknowledged_at
-                              ? '已收'
-                              : '待收'}
-                        </span>
-                      )}
+                      {pendingOut && <span className="dir-tag outbound">待收</span>}
                       {item.pinned && <span className="dir-tag">置顶</span>}
                     </div>
                   )}
 
-                  {interactive && !multiActive && (
+                  {actionVisible && (
                     <div className="tile-hover-actions">
                       <button
                         type="button"
@@ -358,20 +483,6 @@ export const TransferViews = memo(function TransferViews({
                       >
                         <Icon name="copy" size={13} />
                       </button>
-                      {isTauriDesktop() && (
-                        <button
-                          type="button"
-                          className="tile-action-btn"
-                          title="在文件夹中显示"
-                          aria-label={`定位 ${item.name}`}
-                          onClick={e => {
-                            e.stopPropagation()
-                            onReveal(item)
-                          }}
-                        >
-                          <Icon name="folder" size={13} />
-                        </button>
-                      )}
                       <button
                         type="button"
                         className="tile-action-btn"
@@ -393,7 +504,7 @@ export const TransferViews = memo(function TransferViews({
                     {item.name}
                   </div>
                   <div className="tile-sub">
-                    <span>{formatBytes(item.size_bytes)}</span>
+                    <span>{subMetaLabel}</span>
                     <span>{formatRelativeTime(item.created_at)}</span>
                   </div>
                 </div>
@@ -420,12 +531,12 @@ export const TransferViews = memo(function TransferViews({
                   </th>
                 )}
                 <th>名称</th>
-                <th style={{ width: 84 }}>状态</th>
+                <th style={{ width: 82 }}>状态</th>
                 <th style={{ width: 76 }}>大小</th>
-                <th style={{ width: 112, textAlign: 'right' }}>时间</th>
+                <th style={{ width: 96, textAlign: 'right' }}>时间</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody ref={tbodyRef}>
               {listTopPad > 0 && (
                 <tr aria-hidden="true" style={{ height: listTopPad }}>
                   <td colSpan={colSpanCount} style={{ padding: 0, border: 0 }} />
@@ -433,21 +544,23 @@ export const TransferViews = memo(function TransferViews({
               )}
               {renderedItems.map(item => {
                 const selected = selectedIds.has(item.id)
-                const interactive = hoveredId === item.id || focusedId === item.id
+                const actionVisible =
+                  !multiActive && (hoveredId === item.id || kbdFocusedId === item.id)
                 const showImg = item.kind === 'image' && item.has_preview && Boolean(baseUrl)
+                const isPendingOut = item.direction === 'outbound' && !item.acknowledged_at
                 return (
                   <tr
                     key={item.id}
                     data-transfer-id={item.id}
-                    tabIndex={item.id === activeTabStopId ? 0 : -1}
+                    tabIndex={item.id === effectiveTabStopId ? 0 : -1}
                     aria-selected={selected}
                     className={`finder-row${selected ? ' selected' : ''}`}
                     onPointerEnter={() => setHoveredId(item.id)}
                     onPointerLeave={() => setHoveredId(curr => (curr === item.id ? null : curr))}
-                    onFocus={() => setFocusedId(item.id)}
+                    onFocus={() => handleItemFocus(item.id)}
                     onBlur={e => {
                       if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                        setFocusedId(curr => (curr === item.id ? null : curr))
+                        setKbdFocusedId(curr => (curr === item.id ? null : curr))
                       }
                     }}
                     onPointerDown={e => handlePointerDown(e, item)}
@@ -478,7 +591,12 @@ export const TransferViews = memo(function TransferViews({
                       <div className="row-name-cell">
                         <div className="row-mini-thumb">
                           {showImg ? (
-                            <img src={mediaUrl(baseUrl, item.id, 'thumb')} alt="" loading="lazy" decoding="async" />
+                            <img
+                              src={mediaUrl(baseUrl, item.id, 'thumb')}
+                              alt=""
+                              loading="lazy"
+                              decoding="async"
+                            />
                           ) : (
                             <Icon name={kindIconName(item.kind)} size={15} />
                           )}
@@ -488,35 +606,22 @@ export const TransferViews = memo(function TransferViews({
                             {item.pinned ? '📌 ' : ''}
                             {item.name}
                           </div>
-                          <small className="row-subtitle">
-                            {item.direction === 'inbound' ? item.device_name || 'iPhone' : '本机'} ·{' '}
-                            {channelLabels[item.channel] || item.channel}
-                          </small>
+                          <small className="row-subtitle">{formatSourceSubline(item)}</small>
                         </div>
                       </div>
                     </td>
                     <td>
-                      <span
-                        className="row-status-text"
-                        style={{
-                          color:
-                            item.direction === 'outbound'
-                              ? item.acknowledged_at
-                                ? 'var(--success)'
-                                : 'var(--accent)'
-                              : 'var(--ink-secondary)',
-                        }}
-                      >
+                      <span className={`row-status-text${isPendingOut ? ' pending-out' : ''}`}>
                         {item.direction === 'inbound'
-                          ? '手机来件'
+                          ? '来件'
                           : item.acknowledged_at
-                            ? '手机已收'
+                            ? '已接收'
                             : '待手机收'}
                       </span>
                     </td>
                     <td className="row-muted-cell">{formatBytes(item.size_bytes)}</td>
                     <td className="row-tail-cell">
-                      {interactive && !multiActive ? (
+                      {actionVisible ? (
                         <div className="row-actions">
                           <button
                             type="button"
@@ -530,20 +635,6 @@ export const TransferViews = memo(function TransferViews({
                           >
                             <Icon name="copy" size={13} />
                           </button>
-                          {isTauriDesktop() && (
-                            <button
-                              type="button"
-                              className="icon-btn compact"
-                              title="在资源管理器中定位"
-                              aria-label={`定位 ${item.name}`}
-                              onClick={e => {
-                                e.stopPropagation()
-                                onReveal(item)
-                              }}
-                            >
-                              <Icon name="folder" size={13} />
-                            </button>
-                          )}
                           <button
                             type="button"
                             className="icon-btn compact"
@@ -555,18 +646,6 @@ export const TransferViews = memo(function TransferViews({
                             }}
                           >
                             <Icon name="eye" size={14} />
-                          </button>
-                          <button
-                            type="button"
-                            className="icon-btn compact"
-                            title={item.archived_at ? '移出归档' : '归档 (E)'}
-                            aria-label={`${item.archived_at ? '移出归档' : '归档'} ${item.name}`}
-                            onClick={e => {
-                              e.stopPropagation()
-                              onToggleArchive(item)
-                            }}
-                          >
-                            <Icon name={item.archived_at ? 'unarchive' : 'archive'} size={13} />
                           </button>
                         </div>
                       ) : (
@@ -601,14 +680,19 @@ export const TransferViews = memo(function TransferViews({
 
       {ctxPresence.mounted && ctxData && (
         <div
+          ref={ctxMenuRef}
+          role="menu"
+          tabIndex={-1}
           className={`ctx-menu ${ctxPresence.stage}`}
-          style={{ left: ctxData.x, top: ctxData.y }}
+          style={{ left: ctxPos.left, top: ctxPos.top }}
           onMouseDown={e => e.stopPropagation()}
+          onKeyDown={handleContextKeyDown}
         >
           {visibleSelectedCount > 1 && selectedIds.has(ctxData.item.id) ? (
             <>
               <button
                 type="button"
+                role="menuitem"
                 className="ctx-item"
                 onClick={() => {
                   setCtxOpen(false)
@@ -623,6 +707,7 @@ export const TransferViews = memo(function TransferViews({
               <div className="ctx-sep" />
               <button
                 type="button"
+                role="menuitem"
                 className="ctx-item danger"
                 onClick={() => {
                   setCtxOpen(false)
@@ -638,6 +723,7 @@ export const TransferViews = memo(function TransferViews({
             <>
               <button
                 type="button"
+                role="menuitem"
                 className="ctx-item"
                 onClick={() => {
                   const target = ctxData.item
@@ -651,6 +737,7 @@ export const TransferViews = memo(function TransferViews({
               </button>
               <button
                 type="button"
+                role="menuitem"
                 className="ctx-item"
                 onClick={() => {
                   const target = ctxData.item
@@ -666,6 +753,7 @@ export const TransferViews = memo(function TransferViews({
                 <>
                   <button
                     type="button"
+                    role="menuitem"
                     className="ctx-item"
                     onClick={() => {
                       const target = ctxData.item
@@ -678,6 +766,7 @@ export const TransferViews = memo(function TransferViews({
                   </button>
                   <button
                     type="button"
+                    role="menuitem"
                     className="ctx-item"
                     onClick={() => {
                       const target = ctxData.item
@@ -693,6 +782,7 @@ export const TransferViews = memo(function TransferViews({
               <div className="ctx-sep" />
               <button
                 type="button"
+                role="menuitem"
                 className="ctx-item"
                 onClick={() => {
                   const target = ctxData.item
@@ -705,6 +795,7 @@ export const TransferViews = memo(function TransferViews({
               </button>
               <button
                 type="button"
+                role="menuitem"
                 className="ctx-item"
                 onClick={() => {
                   const target = ctxData.item
@@ -719,6 +810,7 @@ export const TransferViews = memo(function TransferViews({
               <div className="ctx-sep" />
               <button
                 type="button"
+                role="menuitem"
                 className="ctx-item danger"
                 onClick={() => {
                   const target = ctxData.item
