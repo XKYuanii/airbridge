@@ -2,6 +2,11 @@
   <img src="src-tauri/icons/128x128.png" width="84" height="84" alt="AirBridge Logo" />
   <h1>隔空快传 · AirBridge</h1>
   <p><strong>面向 iPhone 与 Windows 11 的零常驻 App、高刷原生双向文件与剪贴板互通引擎</strong></p>
+  <p><sub>Zero-App iPhone ↔ Windows 11 File Transfer, Clipboard Sync &amp; 240Hz Quick Look Engine (Lightweight AirDrop Alternative in Rust &amp; Tauri 2)</sub></p>
+
+  <p>
+    <strong>简体中文</strong> · <a href="README.en.md"><strong>English (README.en.md)</strong></a>
+  </p>
 
   <p>
     <a href="https://github.com/XKYuanii/airbridge/releases/latest"><img src="https://img.shields.io/badge/Release-v1.3.0-0066CC?style=flat-square" alt="Release v1.3.0" /></a>

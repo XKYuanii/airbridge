@@ -1,162 +1,300 @@
-# 隔空快传 · AirBridge 设计系统与交互工程规范 (`DESIGN.md`)
+---
+version: "1.3.0"
+name: "AirBridge (隔空快传) Native Desktop Design System"
+analyzedBy: "AirBridge Core Team (First-Party Canonical Specification)"
+license: "MIT License — https://github.com/XKYuanii/airbridge/blob/main/LICENSE"
+description: "A compact, hardware-accelerated native desktop utility design language blending macOS Finder spatial clarity with Windows 11 DWM rounded surfaces — built on a five-tier opaque surface hierarchy, 13px tabular-numeral typography, six WCAG AA dual-mode palettes, inline zero-modal workflows, and 240Hz+ compositor-safe motion."
 
-> **文档定位**：本文档定义「隔空快传 · AirBridge」的视觉语言、空间几何、色彩与对比度令牌、组件交互契约以及高刷渲染性能红线，作为后续界面演进与代码审查的唯一基准。
+colors:
+  accent: "#0066CC"
+  accent-hover: "#0055AD"
+  accent-soft: "rgba(0, 102, 204, 0.11)"
+  on-accent: "#FFFFFF"
+  accent-dark: "#4DA3FF"
+  accent-btn-dark: "#0066CC"
+  bg-shell: "#ECEEF2"
+  bg-sidebar: "#E8EAEF"
+  bg-canvas: "#F6F7F9"
+  bg-toolbar: "#FBFCFD"
+  bg-subtle: "#E8EBEF"
+  bg-elevated: "#FFFFFF"
+  bg-shell-dark: "#17181B"
+  bg-sidebar-dark: "#1A1B1F"
+  bg-canvas-dark: "#1F2126"
+  bg-toolbar-dark: "#23252B"
+  bg-elevated-dark: "#282B32"
+  ink-primary: "#16181C"
+  ink-secondary: "#4E5561"
+  ink-tertiary: "#636B78"
+  ink-primary-dark: "#F3F5F8"
+  ink-secondary-dark: "#B2B8C4"
+  ink-tertiary-dark: "#969DAA"
+  hairline: "rgba(15, 23, 42, 0.085)"
+  hairline-strong: "rgba(15, 23, 42, 0.15)"
+  success: "#188038"
+  warning: "#C26401"
+  danger: "#C5221F"
+
+typography:
+  workspace-title:
+    fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'PingFang SC', 'Microsoft YaHei UI', sans-serif"
+    fontSize: "14px"
+    fontWeight: 650
+    lineHeight: "18px"
+    letterSpacing: "-0.01em"
+  brand-and-modal-title:
+    fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'PingFang SC', 'Microsoft YaHei UI', sans-serif"
+    fontSize: "13.5px"
+    fontWeight: 620
+    lineHeight: "18px"
+    letterSpacing: "-0.01em"
+  desktop-body:
+    fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'PingFang SC', 'Microsoft YaHei UI', sans-serif"
+    fontSize: "13px"
+    fontWeight: 400
+    lineHeight: "18.85px"
+    letterSpacing: "0"
+  mobile-body:
+    fontFamily: "-apple-system, BlinkMacSystemFont, 'PingFang SC', system-ui, sans-serif"
+    fontSize: "14px"
+    fontWeight: 400
+    lineHeight: "20px"
+    letterSpacing: "0"
+  compact-control:
+    fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'PingFang SC', sans-serif"
+    fontSize: "12.5px"
+    fontWeight: 560
+    lineHeight: "16px"
+    letterSpacing: "0"
+  caption-and-meta:
+    fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'PingFang SC', sans-serif"
+    fontSize: "11.5px"
+    fontWeight: 500
+    lineHeight: "16px"
+    letterSpacing: "0"
+  mono-endpoint:
+    fontFamily: "'SF Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace"
+    fontSize: "12px"
+    fontWeight: 500
+    lineHeight: "17px"
+    letterSpacing: "0"
+
+radii:
+  window: "8px"
+  modal: "10px"
+  card-and-input: "7px"
+  control: "6px"
+  compact-icon: "5px"
+  pill: "99px"
+---
+
+# AirBridge (隔空快传) — `DESIGN.md`
+
+> First-party design system specification structured to the [VoltAgent/awesome-design-md](https://github.com/VoltAgent/awesome-design-md) 9-section standard so coding and UI agents (Claude Code, Codex, Cursor, Google Stitch, v0) can generate visually indistinguishable, 240Hz-safe native UI.
 
 ---
 
-## 1. 设计哲学与核心信条
+## 1. Visual Theme & Atmosphere (`Overview`)
 
-AirBridge 不是一个需要用户“停留浏览”的内容型网页，而是一件常驻在 Windows 11 托盘与快捷键背后的**跨设备高频系统工具**。所有设计决策严格服从以下四条原则：
+AirBridge is a resident system-level bridge between **iPhone and Windows 11**, not a marketing website or bloated SaaS dashboard. Its visual personality is **quiet, tactile, instrument-grade desktop utility**:
 
-1. **原生克制优于网页装饰（Native Restraint over Web Chrome）**
-   拒绝大面积留白膨胀、渐变炫光与悬浮装饰挂件。桌面端采用紧凑的 `13px` 基准字号、`28px` 控件高度与纯正双栏工具台比例（`960×620`），视觉质感对齐 macOS Finder 与 Windows 11 原生系统工具。
-2. **帧率即核心视觉品质（Frame Pacing IS Visual Quality）**
-   在 `144Hz / 165Hz / 240Hz / 360Hz` 高刷显示器上，任何导致掉帧或合成器降级的视觉特性（如全窗口 `backdrop-filter: blur(...)`、透明窗口逐像素预乘 Alpha 混合、输入热路径同步回流）一律禁用，优先采用实色表面层级与硬件独立翻转（DirectComposition Independent Flip）。
-3. **一步直达，消灭次级弹窗（Inline Actionability）**
-   高频操作必须在当前视野内一步完成：发送文本直接在顶栏内联输入框按 `Enter` 完成，不弹遮罩模态框；发文件直接居中唤起原生系统 `IFileOpenDialog`；来件通知不抢占当前输入焦点。
-4. **渐进披露，拒绝参数堆砌（Progressive Disclosure）**
-   设置页首屏仅呈现用户高频关心的三件事：**已配对手机、核心自动化开关、主题外观**。端口修改、协议地址与请求诊断日志统一收入折叠抽屉，保持界面呼吸感。
-
-### 明确反目标（Anti-Goals）
-- **严禁生造概念词汇**：按钮与标签只用直白准确的通用软件术语（「手机来件」「发往手机」「归档」「定位」「设置」），禁止自造浮夸名词。
-- **严禁半透明矩形外框伪影**：无边框窗口与角落胶囊必须基于不透明 DWM 硬件圆角表面（`DWMWCP_ROUND`）构建，绝不允许在圆角外侧露出半透明 WebView 底色。
-- **严禁抢夺前台焦点**：后台收到手机投送时，角落胶囊必须以 `WS_EX_NOACTIVATE`（`focus: false`）弹出，绝不打断用户正在进行的打字、会议或全屏应用。
+- **Mood & Aesthetic**: Hybridizes **macOS Finder's calm silver-grey spatial hierarchy** with **Windows 11 DWM hardware-rounded surfaces (`DWMWCP_ROUND`)**. Surfaces are crisp, opaque, and physical—zero neon gradients, zero glassmorphic blur halos, zero decorative illustrations.
+- **Information Density**: High-signal desktop density anchored at a **`960 × 620` golden window footprint** and **`13px` base type**. Controls sit at `26px–34px` heights so dozens of file transfers, inline quick-send actions, and status indicators fit effortlessly without scrolling chrome.
+- **Core Philosophy — Frame Pacing IS Visual Quality**: Every visual decision obeys `144Hz / 165Hz / 240Hz / 360Hz` frame-time discipline. Opaque five-step surface luminance replaces expensive `backdrop-filter` blurs, enabling DirectComposition Independent Flip swapchains and sub-millisecond style recalculation.
+- **Inline Over Modal**: Frequent actions happen in place. Text is dispatched directly from an inline auto-growing bar in the top workspace chrome (`Enter` to send); incoming files surface in a non-activating `336 × 72` corner capsule (`WS_EX_NOACTIVATE`) that never steals keyboard focus.
 
 ---
 
-## 2. 窗口形态与空间栅格体系
+## 2. Color Palette & Roles (`Colors`)
 
-### 2.1 四端窗口几何规格
+### 2.1 Five-Tier Opaque Surface Hierarchy (Default Palette: `apple-blue` · 海蓝)
 
-| 窗口载体 | 默认尺寸 | 最小约束 | 窗口属性与表面策略 |
-| :--- | :--- | :--- | :--- |
-| **桌面主窗口（Main）** | `960 × 620` | `760 × 480` | `decorations: false`, `transparent: false` + DWM 原生 `8px` 硬件圆角（最大化时自动归零为直角无边框） |
-| **角落通知胶囊（Capsule）** | `336 × 72` | 固定不可调 | 右下角工作区安全边距锚定，`alwaysOnTop: true`, `focus: false`, `skipTaskbar: true`，纯实色 `--bg-elevated` |
-| **快速查看舞台（Quick Look）** | `min(92vw, 880px)` × `min(88vh, 560px)` | 自适应视口 | 顶栏 `44px` + 高刷抓手画布 + 底栏提示；入场动画结束后立即置 `transform: none` 释放外层合成纹理锁 |
-| **手机网页收发台（`/drop`）** | 视口自适应 | `320px` 宽 | 独立单栏触控布局，`14px` 字号基准，适配 iOS `safe-area-inset` 与 `≥ 40px` 触控热区 |
+Instead of translucent blur layers, depth is communicated by stepping luminance monotonically from the outer window shell up to elevated white cards:
 
-### 2.2 桌面主窗口双栏解剖结构
-
-```text
-┌───────────────────────────────────────────────────────────────────────────┐
-│  Sidebar (180px)  │  Toolbar (44px, --bg-toolbar)          [搜索][视图][- □ ×] │
-│  --bg-sidebar     ├───────────────────────────────────────────────────────┤
-│                   │  Inline Quick-Send Bar (min 34px, Enter 直发 / 发文件)   │
-│  [Logo] 隔空快传   ├───────────────────────────────────────────────────────┤
-│                   │                                                       │
-│  ● 最近记录        │  Workspace Canvas (--bg-canvas)                       │
-│    手机来件   12   │  - 列表视图：静态 <colgroup> + 固定槽位 DOM 节点池       │
-│    发往手机        │  - 网格视图：minmax(154px, 1fr) 自适应缩略图卡片        │
-│    已归档          │  - 设置视图：最大内容宽受控的渐进披露分组卡片            │
-│  ───────────────  │                                                       │
-│  ● 手机已配对  [⚙] │                                                       │
-└───────────────────────────────────────────────────────────────────────────┘
-```
-
-- **窄窗自适应降级**：当窗口宽度收窄至 `760px–840px` 区间时，工具栏类型筛选胶囊自动收拢为紧凑原生下拉框（`.filter-compact-select`），搜索框弹性伸缩为 `clamp(106px, 15vw, 150px)`，保证顶栏控件零换行、零裁切。
-
----
-
-## 3. 色彩系统与双模无障碍对比度令牌
-
-### 3.1 五阶实色表面深度（Surface Hierarchy）
-
-AirBridge 不依赖高开销的高斯模糊区分前后景，而是通过经过精细明度校准的**五阶实色表面令牌**建立清晰的空间秩序：
-
-| 语义令牌 | 角色用途 | 默认浅色（海蓝） | 默认深色（海蓝） |
-| :--- | :--- | :---: | :---: |
-| `--bg-shell` | 窗口底壳基色 | `#ECEEF2` | `#17181B` |
-| `--bg-sidebar` | 左侧导航栏背景 | `#E8EAEF` | `#1A1B1F` |
-| `--bg-canvas` | 主工作区内容画布 | `#F6F7F9` | `#1F2126` |
-| `--bg-toolbar` | 顶部工具栏与快速发送区 | `#FBFCFD` | `#23252B` |
-| `--bg-elevated` | 浮动卡片、输入框、弹窗与胶囊本体 | `#FFFFFF` | `#282B32` |
-
-### 3.2 墨色层级与 WCAG AA 硬性对比度标准
-
-所有主题色板在浅色与深色模式下，正文及辅助信息在 `--bg-elevated` 与 `--bg-canvas` 上的对比度均经过校准（次级与三级文本对比度 `≥ 5.0:1`，杜绝发灰看不清的小字）：
-
-| 文本与线条令牌 | 用途规范 | 浅色基准值 | 深色基准值 |
-| :--- | :--- | :---: | :---: |
-| `--ink-primary` | 文件名、主标题、正文输入内容 | `#16181C` | `#F3F5F8` |
-| `--ink-secondary` | 导航常态、工具按钮、文件元信息 | `#4E5561` | `#B2B8C4` |
-| `--ink-tertiary` | 时间戳、输入占位符、快捷键角标 | `#636B78` | `#969DAA` |
-| `--hairline` | 常规分割线、表格行底边、卡片细边 | `rgba(15,23,42,0.085)` | `rgba(255,255,255,0.08)` |
-| `--hairline-strong` | 窗口外轮廓、输入框与次按钮描边 | `rgba(15,23,42,0.15)` | `rgba(255,255,255,0.14)` |
-
-### 3.3 六套内置主题色板与深色双轨强调色
-
-深色模式下采用**双轨强调色分离机制**：文本/图标高亮使用高明度 `--accent`（保证深底可读性），实心主按钮底色使用低明度高饱和 `--accent-btn`（保证 `#FFFFFF` 白字对比度 `≥ 4.6:1`）：
-
-| 色板标识 (`data-palette`) | 中文名称 | 气质定位 | 浅色 `--accent` | 深色 `--accent`（文字/高亮） | 深色 `--accent-btn`（实心按钮） |
-| :--- | :---: | :--- | :---: | :---: | :---: |
-| `apple-blue`（默认） | **海蓝** | 纯正系统银灰与经典海蓝 | `#0066CC` | `#4DA3FF` | `#0066CC` |
-| `warm-paper` | **宣纸** | 温润暖米纸感与松石黛绿 | `#175C4A` | `#58C7A3` | `#175C4A` |
-| `classic-cobalt` | **群青** | 清冷矿物蓝白与深邃群青 | `#1D4EA8` | `#82B0FF` | `#2156B8` |
-| `celadon-slate` | **青灰** | 宋瓷青灰岩板与克制雾蓝 | `#345066` | `#9EC0D8` | `#345066` |
-| `ink-graphite` | **水墨** | 中性无彩纸墨与纯粹石墨 | `#32363B` | `#C2C8D0` | `#3D4249` |
-| `apple-space` | **深空** | 精密金属冷灰与星夜钢蓝 | `#2C313A` | `#8AB8FF` | `#2A4B7C` |
-
-**语义状态色**：成功在线 `--success`（浅 `#188038` / 深 `#34D058`）、等待确认 `--warning`（浅 `#C26401` / 深 `#FFAB2E`）、危险删除与关闭悬停 `--danger`（浅 `#C5221F` / 深 `#FF5A52`）。
-
----
-
-## 4. 字体排印与数字度量规范
-
-### 4.1 原生字体栈
-- **界面无衬线栈（`--font-sans`）**：`-apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif`
-- **代码与地址等宽栈（`--font-mono`）**：`"SF Mono", "Cascadia Mono", Consolas, ui-monospace, monospace`
-
-### 4.2 字号与字重阶梯
-
-| 层级 | 字号 / 行高 | 字重 | 典型应用场景 |
+| Token | Light Hex | Dark Hex | Functional Role |
 | :--- | :---: | :---: | :--- |
-| **工作区顶栏标题** | `14px / 1.3` | `650` (`-0.01em`) | 当前视图主标题（「手机来件」「设置」） |
-| **品牌标识与弹窗主标题** | `13.5px / 1.35` | `620–650` | 侧栏应用名、Quick Look 预览文件名 |
-| **桌面全局基准（Body）** | `13px / 1.45` | `400–500` | 列表文件名、导航项、内联文本输入 |
-| **紧凑按钮与操作芯片** | `12px–12.5px` | `500–560` | 主次按钮（`.btn`）、筛选胶囊、状态栏文案 |
-| **辅助元信息与徽标** | `11px–11.5px` | `500–600` | 文件大小、时间戳、侧栏计数徽标、快捷键提示 |
+| `--bg-shell` | `#ECEEF2` | `#17181B` | Root window frame & base chrome backing |
+| `--bg-sidebar` | `#E8EAEF` | `#1A1B1F` | Left navigation rail (`180px` width) |
+| `--bg-canvas` | `#F6F7F9` | `#1F2126` | Primary scrollable transfer list / grid / Quick Look stage backdrop |
+| `--bg-toolbar` | `#FBFCFD` | `#23252B` | `44px` top workspace header & inline quick-send bar |
+| `--bg-subtle` | `#E8EBEF` | `#2A2D34` | Active filter pills, subtle wells, disabled primary button fill |
+| `--bg-elevated` | `#FFFFFF` | `#282B32` | Cards, text inputs, secondary buttons, modals, and notification capsule |
 
-### 4.3 强制等宽数字（Tabular Numerals）
-全局根节点启用 `font-variant-numeric: tabular-nums`。文件大小（`98.4 KB`）、时间（`01:28`）、列表计数、上传百分比与 Quick Look 缩放倍率（`100% → 314%`）在动态变化时必须保持固定字符宽度，严禁产生横向推挤抖动。
+### 2.2 Ink & Text Hierarchy (WCAG AA `>= 5.0:1` Calibrated)
+
+All secondary and tertiary text tokens are contrast-calibrated to maintain **`>= 5.0:1` WCAG AA readability** against both `--bg-elevated` and `--bg-canvas` in light and dark modes:
+
+| Token | Light Hex | Dark Hex | Functional Role |
+| :--- | :---: | :---: | :--- |
+| `--ink-primary` | `#16181C` | `#F3F5F8` | File names, section titles, active navigation labels, body input |
+| `--ink-secondary` | `#4E5561` | `#B2B8C4` | Resting nav items, toolbar icon buttons, file size & device metadata |
+| `--ink-tertiary` | `#636B78` | `#969DAA` | Timestamps, input placeholders, keyboard shortcut hints |
+
+### 2.3 Brand Accent, Semantic States & Hairlines
+
+Dark mode splits **text/icon accent (`--accent`)** from **filled button background (`--accent-btn`)** so illuminated labels stay legible on dark surfaces while white button labels (`#FFFFFF`) preserve `>= 4.6:1` contrast:
+
+| Token | Light Value | Dark Value | Functional Role |
+| :--- | :---: | :---: | :--- |
+| `--accent` | `#0066CC` | `#4DA3FF` | Focus rings, active nav icon, selected badge text, links |
+| `--accent-btn` | `#0066CC` | `#0066CC` | Primary CTA button fill & brand squircle background |
+| `--accent-hover` | `#0055AD` | `#0077ED` | Primary CTA hover fill |
+| `--accent-soft` | `rgba(0, 102, 204, 0.11)` | `rgba(77, 163, 255, 0.18)` | Selected row/card wash & active badge background |
+| `--success` | `#188038` | `#34D058` | Paired phone online dot, verified status |
+| `--warning` | `#C26401` | `#FFAB2E` | Waiting-for-pairing dot, transient caution |
+| `--danger` | `#C5221F` | `#FF5A52` | Delete actions, revoke pairing, window close button hover (`#C5221F`) |
+| `--hairline` | `rgba(15, 23, 42, 0.085)` | `rgba(255, 255, 255, 0.08)` | `1px` structural dividers, table row borders, card outlines |
+| `--hairline-strong` | `rgba(15, 23, 42, 0.15)` | `rgba(255, 255, 255, 0.14)` | Window frame border, input borders, secondary button outlines |
+
+### 2.4 Built-In Six Curated Cultural & Desktop Palettes (`data-palette`)
+
+| Slug | Name | Atmosphere | Light `--bg-canvas` | Light `--accent` | Dark `--accent` | Dark `--accent-btn` |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: |
+| `apple-blue` | **海蓝** | Native macOS silver & system blue | `#F6F7F9` | `#0066CC` | `#4DA3FF` | `#0066CC` |
+| `warm-paper` | **宣纸** | Warm archival rice-paper & pine jade | `#F5F3EE` | `#175C4A` | `#58C7A3` | `#175C4A` |
+| `classic-cobalt` | **群青** | Crisp mineral ice & deep cobalt | `#F3F6FB` | `#1D4EA8` | `#82B0FF` | `#2156B8` |
+| `celadon-slate` | **青灰** | Song-porcelain celadon grey & mist slate | `#F2F5F7` | `#345066` | `#9EC0D8` | `#345066` |
+| `ink-graphite` | **水墨** | Neutral monochrome ink & pure graphite | `#F4F4F2` | `#32363B` | `#C2C8D0` | `#3D4249` |
+| `apple-space` | **深空** | Machined anodized aluminium & steel blue | `#F5F6F8` | `#2C313A` | `#8AB8FF` | `#2A4B7C` |
 
 ---
 
-## 5. 核心组件与微交互规范
+## 3. Typography Rules (`Typography`)
 
-### 5.1 控件圆角与高度标尺
-- **圆角阶梯**：外窗圆角 `8px` · 模态窗 `10px` · 输入框与网格卡片 `7px–8px` · 标准按钮与导航项 `6px` · 紧凑图标按钮 `5px` · 徽标与悬浮缩放条 `99px`（全胶囊）。
-- **高度标尺**：顶栏 `44px` · 内联发送栏与「发文件」主入口 `34px` · 侧栏导航项 `30px` · 标准按钮与搜索框 `28px` · 紧凑次级按钮 `26px` · 筛选标签 `24px`。
+### 3.1 Font Families
+- **UI Sans (`--font-sans`)**: `-apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif`
+- **Code & Network Mono (`--font-mono`)**: `"SF Mono", "Cascadia Mono", Consolas, ui-monospace, monospace`
+- **Note on Font Substitutes**: Zero webfont downloads or proprietary font files are bundled. Always rely on the native OS variable UI font (`Segoe UI Variable Text` on Windows 11, `SF Pro` / `PingFang SC` on Apple devices) for `0ms` FOIT and authentic OS rendering.
 
-### 5.2 顶栏内联直发器（Inline Quick-Send Bar）
-- 使用 `field-sizing: content` 实现 `26px → 92px` 自适应多行生长，常态仅占单行高度。
-- 键盘契约：**`Enter` 立即发送并清空**，`Shift + Enter` 插入换行；右侧并列同高 `34px`「发文件」按钮，覆盖 95% 主动外发动作。
+### 3.2 Full Type Hierarchy
 
-### 5.3 虚拟化记录视图与系统级拖拽剪贴板
-- **固定槽位节点池（DOM Slot Pooling）**：列表与网格统一按可视窗口分配固定数量槽位（`key={idx}`），滚动时原地替换数据属性与文本，零节点销毁重建。
-- **剪贴板与原生拖放契约**：
-  - 双击行或按 `Space` 打开/关闭 Quick Look；`← / →` 切换前后项；`E` 键一键归档并自动顺移。
-  - 从列表、网格或角落胶囊按住任意文件向外拖动时，调用 Win32 OLE `DoDragDrop` 发起系统级原生文件拖放，可直接落入微信、邮件、桌面或任意编辑器。
+| Role | Size | Weight | Line Height | Tracking | Usage |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Workspace Header (`h1`)** | `14px` | `650` | `1.30` | `-0.01em` | Top toolbar view title (`手机来件`, `设置`) |
+| **Brand & Modal Title** | `13.5px` | `620–650` | `1.35` | `-0.01em` | Sidebar app title, Quick Look filename |
+| **Desktop Base (`body`)** | `13px` | `400–500` | `1.45` | `0` | File rows, sidebar nav items, inline quick-send textarea |
+| **Mobile Base (`body.mobile-mode`)** | `14px` | `400–500` | `1.45` | `0` | iPhone `/drop` web station body & list rows |
+| **Primary / Secondary Button** | `12.5px` | `560` | `1.25` | `0` | `.btn` standard action buttons |
+| **Filter Pill & Subtle Action** | `12px` | `500–600` | `1.25` | `0` | `.filter-pill`, `.subtle-action-btn`, status footer |
+| **Badge, Hint & Micro-Meta** | `11px–11.5px` | `500–600` | `1.35` | `0` | `.nav-badge`, file byte size, timestamps, `.ql-zoom-pill` |
 
-### 5.4 高刷抓手级预览画布（`PanZoomStage`）
-PDF（含横向电子发票、多页文档）与图片统一采用无滚动条抓手画布，严禁回退使用会裁切版面且拦截拖拽事件的浏览器内置 PDF `<iframe>`（加密受保护 PDF 除外）：
-- **初始构图**：打开瞬间自动以 `100%` 完整装入画布中心，保留纸白微投影（`0 0 0 1px rgba(0,0,0,0.1)` 零盒模型占用阴影），不裁切任何边缘。
-- **指针交互**：画布内按住左键抓手平移（`cursor: grab` → `grabbing`）；滚轮以当前鼠标指针所在像素为不动点在 `50%–550%` 间无级缩放；双击画布在「点击处 `220%` 放大」与「`100%` 复位」间切换。
-- **双态超清重采样协议**：
-  1. **手势进行期**：挂载 `data-interacting="true"` 提升合成层，按 VSync 帧合并写入 `translate3d(tx, ty, 0) scale(z / b)`，缩放胶囊通过 DOM `textContent` 直写，全程 **0 React 重渲染、0 布局读取**。
-  2. **停手 `180ms` 静止期**：移除 `data-interacting` 释放纹理比例锁，在同一同步提交帧内将倍率 `b` 写入真实浮点宽高并将外层残余缩放修正为 `z / b`，实现 **误差 `< 0.01px` 的零跳变超清重采样**。
+### 3.3 Mandatory Tabular Numerals
+`font-variant-numeric: tabular-nums` is enforced globally on `html, body, #root`. Byte sizes (`98.4 KB`), timestamps (`01:58`), item badges, upload progress percentages, and Quick Look zoom readouts (`100%` → `314%`) never jitter horizontally when digits change.
 
 ---
 
-## 6. 动效曲线与高刷性能工程红线
+## 4. Layout Principles (`Layout`)
 
-### 6.1 瞬态动效标准
-- **统一缓动曲线**：`--ease-snappy: cubic-bezier(0.2, 0.9, 0.3, 1)`（初速果断响应，末段干净刹停，无果冻回弹）。
-- **时长上限**：按钮按压反馈 `80ms`（`scale(0.98)`）· 视图淡入与模态遮罩 `90ms–100ms` · 侧栏激活胶囊滑动与双击缩放过渡 `130ms`。严禁使用超过 `180ms` 的慢速阻滞动画。
+### 4.1 Spacing Scale
+Tight desktop rhythm built on `2px / 4px` micro-steps inside controls and `8px / 12px / 14px` structural padding:
+- **Micro gaps**: `2px` (nav stack, zoom pill buttons), `5px–6px` (icon-to-label inside buttons, toolbar cluster), `8px` (header groups, sidebar icon-to-text).
+- **Container padding**: Sidebar `11px 8px 9px` · Toolbar `0 6px 0 14px` · Inline send bar `2px 14px 9px` · Main scroll canvas `12px 14px 64px` · Grid gap `10px`.
 
-### 6.2 五条前端与窗口渲染硬红线（Code Review 必查）
+### 4.2 Grid & Window Geometry
+- **Desktop Main Window**: `960 × 620` default (`760 × 480` minimum), `display: grid; grid-template-columns: 180px minmax(0, 1fr)`.
+- **Notification Capsule**: `336 × 72` fixed frameless window anchored at bottom-right work-area inset.
+- **Quick Look Stage**: `width: min(92vw, 880px); height: min(88vh, 560px)` centered over `--bg-modal-backdrop`.
+- **Finder Tile Grid**: `grid-template-columns: repeat(auto-fill, minmax(154px, 1fr)); gap: 10px`.
 
-1. **禁止使用全屏或大面积 `backdrop-filter: blur(...)`**：WebView2 在高分高刷屏上执行实时背景模糊会导致严重合成掉帧，模态遮罩一律使用纯色半透明 `--bg-modal-backdrop`。
-2. **禁止在外层容器常驻静态 `will-change: transform`**：外层模态窗入场动画结束后必须置为 `transform: none`；交互画布仅在手指拖动或滚轮滚动期间动态挂载 `will-change: transform`，停手即放，防止 Chromium 合成器将子层栅格分辨率锁死在 `1.0×` 缩略图密度。
-3. **禁止在 `wheel` / `pointermove` / `scroll` 热路径同步读取几何属性**：`getBoundingClientRect()` 必须在手势起点与 `ResizeObserver` 中缓存复用，严禁每事件触发强制同步回流（Forced Synchronous Layout）。
-4. **禁止在高频列表中每个单元重复实例化格式化器与内联样式对象**：`<colgroup>`、空选择集常量、`Intl.DateTimeFormat` 与静态 `<Icon>` SVG 元素必须保持模块级单例缓存；表尾去底边统一使用显式类名（`.last-row`），禁止在动态增删表上依赖 `:last-child` 引发全表样式失效。
-5. **严控多页预览内存驻留边界**：WinRT PDF 光栅化在分配前必须经过系统 DPI 物理像素校准（1–2 页上限 `2880px`、3 页以上 `2048px`），前端仅挂载当前可视页及相邻 `±1` 页的 `<img>` 实例，后端采用 `24 MiB` 有界内存 LRU 缓存且不落盘污染预览目录。
+### 4.3 Whitespace & Progressive Disclosure Philosophy
+Whitespace is functional separation, never decorative padding. In **Settings (`SettingsPane`)**, the primary viewport shows only three clean cards: **Paired Devices & QR**, **Core Automation Toggles**, and **Theme & Palette Swatches**. Low-frequency items (custom port, SMB/WebDAV URLs, live HTTP request logs) live inside `<details>` disclosure drawers.
+
+---
+
+## 5. Depth, Elevation & Shapes (`Elevation & Shapes`)
+
+### 5.1 Shadow System & Hardware Surfaces
+- **Level 0 — Flat Structural Panes (`--bg-sidebar`, `--bg-canvas`, `--bg-toolbar`)**: Separated strictly by `1px solid var(--hairline)`, zero drop shadow.
+- **Level 1 — Resting Controls & Grid Tiles (`--shadow-xs` / `--shadow-card`)**:
+  - Light: `0 1px 2px rgba(15, 23, 42, 0.055), 0 0 0 0.5px rgba(15, 23, 42, 0.04)`
+  - Dark: `0 1px 3px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(255, 255, 255, 0.045)`
+- **Level 2 — PDF Page Sheet on Stage**: Zero-layout-offset shadow `0 0 0 1px rgba(0, 0, 0, 0.1), 0 2px 12px rgba(0, 0, 0, 0.09)` on `#FFFFFF` paper (never use `border: 1px` on scaled sheets so floating-point layout baking stays exact).
+- **Level 3 — Floating Quick Look Modal (`--shadow-float`)**:
+  - Light: `0 16px 40px rgba(10, 14, 24, 0.22), 0 2px 6px rgba(10, 14, 24, 0.08)`
+  - Dark: `0 20px 48px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.1)`
+- **Window Outer Edge**: Hardware DWM `DWMWCP_ROUND` (`transparent: false`), crisp `1px solid var(--hairline-strong)`, zero WebView alpha-border bleed.
+
+### 5.2 Border Radius Scale
+- `10px` — Quick Look modal window (`.quicklook-window`)
+- `8px` — Root desktop frame (`.window-frame`, `0px` when maximized), grid tile cards (`.tile-card`)
+- `7px` — Inline quick-send input wrapper (`.quick-send-input-wrap`), `34px` file send CTA (`.quick-file-btn`)
+- `6.5px` — `26 × 26` sidebar brand squircle (`.brand-squircle`)
+- `6px` — Standard buttons (`.btn`), sidebar nav items (`.nav-btn`), search input
+- `5px` — Filter pills, compact icon buttons (`26 × 26`), window caption buttons (`29 × 28`), inline send submit
+- `99px` — Count badges (`.nav-badge`), status dots, floating zoom control pill (`.ql-zoom-pill`)
+
+---
+
+## 6. Component Stylings (`Components`)
+
+### 6.1 Buttons (`.btn`, `.icon-btn`, `.subtle-action-btn`)
+- **Primary (`.btn-primary`)**: Height `28px` (`34px` for `.quick-file-btn`), padding `0 11px`, radius `6px`, fill `var(--accent-btn, var(--accent))`, text `#FFFFFF`.
+  - *Hover*: `var(--accent-hover)` · *Active*: `transform: scale(0.98)` (`80ms`) · *Disabled*: opaque `var(--bg-subtle)` fill, `var(--ink-tertiary)` text, `1px solid var(--hairline)` · *Focus*: `2px solid var(--accent)` (`outline-offset: 1px`).
+- **Secondary (`.btn-secondary`)**: Fill `var(--bg-elevated)`, border `1px solid var(--hairline-strong)`, text `var(--ink-primary)`. Hover washes to `var(--bg-hover)`; toggled state `.active-btn` uses `var(--accent)` border/text on `var(--accent-soft)`.
+- **Window Caption Controls (`.win-controls button`)**: `29 × 28`, radius `5px`, `var(--ink-secondary)`; `.win-close:hover` turns solid `#C5221F` with `#FFFFFF` glyph.
+
+### 6.2 Inline Quick-Send Bar (`.quick-send-bar`)
+- Sits directly beneath `.toolbar` in `--bg-toolbar` (`border-bottom: 1px solid var(--hairline)`).
+- `.quick-send-input-wrap`: `min-height: 34px`, `--bg-elevated`, `1px solid var(--hairline-strong)`, radius `7px`; border shifts to `var(--accent)` on `:focus-within`.
+- Auto-sizing `<textarea>` (`field-sizing: content`, `min-height: 26px`, `max-height: 92px`): `Enter` submits immediately, `Shift+Enter` inserts newline.
+
+### 6.3 Pooled Finder Table & Tile Cards (`TransferViews`)
+- **DOM Slot Pool**: Renders a fixed pool of `<tr>` or `.tile-card` slots (`key={idx}`) translated on a GPU virtual stage (`contain: layout style`), zero DOM allocation during high-speed scrolling.
+- **States**: Resting transparent row with `1px` `--hairline` bottom divider (`.last-row` omits border without `:last-child` selector invalidation); Hover `var(--bg-hover)`; Selected `var(--bg-selected)`. Supports native Win32 OLE `DoDragDrop` out to Explorer/WeChat.
+
+### 6.4 Sidebar Navigation (`.sidebar`)
+- `30px` row height, `6px` radius, `8px` icon-text gap, sliding `.nav-active-pill` (`var(--bg-nav-active)`, `transition: transform 0.13s cubic-bezier(0.2, 0.9, 0.3, 1)`).
+- Active item promotes font-weight `500 → 600` and colors its `15px` SVG icon in `var(--accent)`.
+
+### 6.5 Signature Components
+- **240Hz Grab-to-Pan Stage (`PanZoomStage`)**: Unified canvas for electronic invoices, multi-page PDFs (rendered via native Direct2D `Windows.Data.Pdf`), and full-resolution images. Opens framed at `100%` with zero scrollbars; `cursor: grab` → `grabbing` press-to-pan; cursor-anchored wheel zoom (`50%–550%`); floating bottom-center `.ql-zoom-pill` (`height: 28px`, `− | 100% | +`).
+- **Non-Activating Corner Capsule**: `336 × 72` elevated toast showing file thumbnail/icon, source badge (`我的 iPhone · 已置入剪贴板`), filename, `Ctrl+V` hint, primary `查看` button, and dismiss `×`. Draggable directly as a native file source.
+
+---
+
+## 7. Do's and Don'ts (`Guardrails`)
+
+### Do
+- **Do** keep desktop UI strictly anchored to the `13px` type scale, `28px–34px` control heights, and `tabular-nums` alignment.
+- **Do** use the five-tier opaque surface tokens (`--bg-shell` through `--bg-elevated`) and `--ease-snappy: cubic-bezier(0.2, 0.9, 0.3, 1)` (`90ms–130ms`) for crisp, instant transitions.
+- **Do** coalesce high-frequency pointer/wheel transforms to `<= 1` DOM write per `requestAnimationFrame`, and bake zoom scale into floating-point layout dimensions `180ms` after gesture idle while releasing `data-interacting` so Blink resamples crisp native glyphs with `< 0.01px` drift.
+- **Do** cache `getBoundingClientRect()` at gesture start / `ResizeObserver`, and retain module-level singletons for `<colgroup>`, `<Icon>` SVGs, and `Intl.DateTimeFormat`.
+- **Do** center native Win32 file dialogs on the root `GA_ROOT` `HWND` and keep background notification capsules non-focus-stealing (`focus: false`).
+
+### Don't
+- **Don't** use fullscreen or large-area `backdrop-filter: blur(...)` anywhere—it breaks Independent Flip and drops frames on `165Hz–360Hz` HiDPI displays.
+- **Don't** leave permanent `will-change: transform` on `.quicklook-window.entered` (`transform: none` after entrance!) or idle `.ql-pan-canvas`—permanent promotion locks Chromium's `PictureLayerImpl` raster scale to a blurry `1.0x` thumbnail when zooming.
+- **Don't** reintroduce modal popups for sending plain text, or render PDFs inside browser `<iframe src="...pdf">` (except as an automatic fallback for password-encrypted PDFs).
+- **Don't** invent whimsical/cringe feature jargon or copy casual user phrasing verbatim into UI labels; use clean, standard desktop terminology.
+- **Don't** mount all `<img>` pages of a long PDF at once—virtualize to visible pages `± 1` neighbor (`2880px` physical cap for 1–2 page invoices, `2048px` for 3+ pages, `24 MiB` in-memory LRU, zero disk cache clutter).
+
+---
+
+## 8. Responsive Behavior (`Responsive`)
+
+### 8.1 Desktop Window Breakpoints (`760px` – `1920px+`)
+- **`>= 840px` (Default `960 × 620`)**: Full `180px` sidebar + `44px` toolbar showing inline filter pills (`全部 / 图片 / 视频 / PDF / 文本 / 其他`), fluid search box (`clamp(106px, 15vw, 150px)`), view switcher, batch actions, and window controls with zero wrapping.
+- **`760px – 839px` (Compact Narrow Window)**: Filter pill strip collapses automatically into `.filter-compact-select` (`height: 26px`), sidebar tightens gracefully, preserving zero horizontal overflow down to the hard `760 × 480` minimum window bound.
+- **Maximized State (`.window-frame.maximized`)**: Outer `border-radius` and `1px` frame border drop to `0` for edge-to-edge screen flushness.
+
+### 8.2 Mobile Web Drop Station (`/?mode=mobile` & `/drop`)
+- Switches root to `body.mobile-mode` (`14px` type, `user-select: auto`), single-column stacked cards, `env(safe-area-inset-bottom)` padding, and **`>= 40px` minimum touch targets** for upload, copy, and streaming playback controls.
+
+---
+
+## 9. Agent Prompt Guide (`Prompting & Quick Reference`)
+
+### 9.1 Quick Token Cheat Sheet
+- **Canvas / Elevated / Sidebar (Light)**: `#F6F7F9` / `#FFFFFF` / `#E8EAEF`
+- **Canvas / Elevated / Sidebar (Dark)**: `#1F2126` / `#282B32` / `#1A1B1F`
+- **Ink Primary / Secondary / Tertiary (Light)**: `#16181C` / `#4E5561` / `#636B78`
+- **Primary Accent (Light / Dark Text / Dark Button)**: `#0066CC` / `#4DA3FF` / `#0066CC`
+- **Geometry**: Window `960×620`, Sidebar `180px`, Toolbar `44px`, Button `28px` (`radius: 6px`), Base Font `13px` (`tabular-nums`), Motion `90ms–130ms cubic-bezier(0.2, 0.9, 0.3, 1)`.
+
+### 9.2 Ready-to-Use Prompts for AI Coding Agents
+
+> **New Feature / Panel Prompt**
+> *"Read `./DESIGN.md` before writing any UI or CSS. Match AirBridge's compact `13px` native desktop density (`28px` buttons, `6px–8px` radii, `tabular-nums`, 5-tier opaque surface tokens `--bg-shell` to `--bg-elevated` across light and dark modes). Do not add modal dialogs for inline tasks, do not use `backdrop-filter: blur()`, and ensure zero layout reflow or React state churn on high-refresh-rate scroll/drag paths."*
+
+> **UI Audit / Refactor Prompt**
+> *"Audit this component against `./DESIGN.md` Sections 2, 6, and 7. Verify `>= 5.0:1` WCAG AA contrast in both light and dark palettes, confirm `--accent` vs `--accent-btn` dark-mode separation, verify zero clipping at `760×480` min-window size, and check that `will-change: transform` is never left permanently active on idle containers."*
