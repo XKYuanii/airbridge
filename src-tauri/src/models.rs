@@ -46,12 +46,19 @@ pub struct AppSettings {
     /// Color palette (6 options): "apple-blue" | "apple-space" | "warm-paper" | "classic-cobalt" | "celadon-slate" | "ink-graphite"
     #[serde(default = "default_palette")]
     pub palette: String,
-    /// UI language ("zh" | "en"); empty string on legacy DB triggers one-time OS UI language detection & persist
-    #[serde(default)]
+    /// UI language ("zh" | "en"); empty/null on legacy DB triggers one-time OS UI language detection & persist
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub language: String,
     pub bark_url: String,
     pub tailscale_domain: String,
     pub webdav_enabled: bool,
+}
+
+fn deserialize_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 pub fn default_capsule_position() -> String {

@@ -543,10 +543,12 @@ async fn import_local_files_to_outbox(
             let (_, port) = app_state.controller.current_binding();
             let lan_ips = mdns::detect_lan_ipv4s();
             let ip = lan_ips.first().cloned().unwrap_or_else(|| app_state.mdns_host.clone());
+            let is_en = settings.language == "en";
             bark::notify_bark_async(
                 settings.bark_url,
                 first.clone(),
                 format!("http://{ip}:{port}/drop"),
+                is_en,
             );
         }
     }

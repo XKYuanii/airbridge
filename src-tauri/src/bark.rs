@@ -1,7 +1,7 @@
 use crate::models::TransferItem;
 use std::time::Duration;
 
-pub fn notify_bark_async(bark_base_url: String, item: TransferItem, pull_url: String) {
+pub fn notify_bark_async(bark_base_url: String, item: TransferItem, pull_url: String, is_en: bool) {
     let trimmed = bark_base_url.trim().trim_end_matches('/').to_string();
     if trimmed.is_empty() || (!trimmed.starts_with("https://") && !trimmed.starts_with("http://")) {
         return;
@@ -16,7 +16,11 @@ pub fn notify_bark_async(bark_base_url: String, item: TransferItem, pull_url: St
             Err(_) => return,
         };
 
-        let title = "隔空快传 · 来自电脑";
+        let title = if is_en {
+            "AirBridge · From PC"
+        } else {
+            "隔空快传 · 来自电脑"
+        };
         let body = if item.kind == "text" {
             item.text_preview
                 .as_deref()

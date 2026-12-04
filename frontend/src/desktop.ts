@@ -50,6 +50,12 @@ export function refreshRuntimeInfo(): Promise<RuntimeInfo> {
   return getRuntimeInfo()
 }
 
+export function updateCachedRuntimeLanguage(lang: 'zh' | 'en'): void {
+  if (cachedRuntime) {
+    cachedRuntime = cachedRuntime.then(rt => ({ ...rt, language: lang }))
+  }
+}
+
 export const minimizeWindow = () => invoke<void>('minimize_window')
 export const toggleMaximize = () => invoke<void>('toggle_maximize')
 export const isMaximized = () => invoke<boolean>('is_maximized')

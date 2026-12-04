@@ -16,11 +16,21 @@ const HEIF_BRANDS: &[&[u8; 4]] = &[
 
 pub const OUTBOX_MIRROR_SUBDIR: &str = "发往手机";
 
+struct RecentTextEntry {
+    direction: String,
+    sha256: String,
+    custom_title: Option<String>,
+    created: std::time::Instant,
+    created_at_iso: String,
+    id: String,
+}
+
 pub struct TransferEngine {
     pub db: Arc<Database>,
     blob_commit: tokio::sync::Mutex<()>,
     mirror_commit_gate: std::sync::Mutex<()>,
     migration_gen: AtomicU64,
+    recent_texts: std::sync::Mutex<Vec<RecentTextEntry>>,
     pub events: broadcast::Sender<RealtimeEvent>,
     pub on_inbound_hooks: Option<Arc<dyn Fn(TransferItem) + Send + Sync>>,
 }
@@ -198,6 +208,7 @@ impl TransferEngine {
             blob_commit: tokio::sync::Mutex::new(()),
             mirror_commit_gate: std::sync::Mutex::new(()),
             migration_gen: AtomicU64::new(0),
+            recent_texts: std::sync::Mutex::new(Vec::new()),
             events,
             on_inbound_hooks,
         }
@@ -216,6 +227,10 @@ impl TransferEngine {
     pub async fn batch_transfers(&self, action: BatchAction, ids: &[String]) -> Result<usize, String> {
         let _guard = if action == BatchAction::Delete { Some(self.blob_commit.lock().await) } else { None };
         let changed = self.db.batch_transfers(action, ids)?;
+        if action == BatchAction::Delete && !ids.is_empty() {
+            let mut recent = self.recent_texts.lock().unwrap_or_else(|e| e.into_inner());
+            recent.retain(|e| !ids.contains(&e.id));
+        }
         if action == BatchAction::Unarchive && changed > 0 {
             for id in ids {
                 if let Ok(Some(item)) = self.db.get_transfer(id) {
@@ -525,37 +540,85 @@ impl TransferEngine {
         channel: &str,
     ) -> Result<(TransferItem, bool), String> {
         let trimmed = text.trim();
+        let is_en = self
+            .db
+            .get_settings()
+            .map(|s| s.language == "en")
+            .unwrap_or(false);
         if trimmed.is_empty() {
-            return Err("文本内容不能为空".into());
+            return Err(if is_en {
+                "Text content cannot be empty".into()
+            } else {
+                "文本内容不能为空".into()
+            });
         }
         let bytes = text.as_bytes();
         let sha = sha256_hex(bytes);
 
-        let auto_title = if let Some(h) = title_hint.map(str::trim).filter(|s| !s.is_empty()) {
-            h.chars().take(80).collect::<String>()
+        let custom_title_opt = title_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|h| h.chars().take(80).collect::<String>());
+        let auto_title = if let Some(ref clean) = custom_title_opt {
+            clean.clone()
         } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            format!("网页链接 · {}", trimmed.chars().take(48).collect::<String>())
+            let short = trimmed.chars().take(48).collect::<String>();
+            if is_en {
+                format!("Web Link · {short}")
+            } else {
+                format!("网页链接 · {short}")
+            }
         } else {
-            let first_line = trimmed.lines().next().unwrap_or("文本片段").trim();
+            let default_line = if is_en { "Text Snippet" } else { "文本片段" };
+            let first_line = trimmed.lines().next().unwrap_or(default_line).trim();
             let snippet: String = first_line.chars().take(36).collect();
             if snippet.is_empty() {
-                "剪贴板文本.txt".into()
+                if is_en {
+                    "Clipboard Text.txt".into()
+                } else {
+                    "剪贴板文本.txt".into()
+                }
             } else {
                 format!("{snippet}.txt")
             }
         };
 
         let guard = self.blob_commit.lock().await;
-        // Deduplicate rapid accidental double-taps within 5 seconds
-        if let Some(dup) = self.db.find_recent_duplicate(direction, &sha, &auto_title, 5)? {
-            return Ok((dup, true));
+        // Deduplicate rapid accidental double-taps within 5 seconds strictly against `ingest_text` calls
+        // (zero collision with uploaded `.txt` or WebDAV files, and language-invariant when `custom_title_opt` is `None`).
+        let matched = {
+            let mut recent = self.recent_texts.lock().unwrap_or_else(|e| e.into_inner());
+            recent.retain(|e| e.created.elapsed() < std::time::Duration::from_secs(5));
+            recent
+                .iter()
+                .rev()
+                .find(|e| {
+                    e.direction == direction
+                        && e.sha256 == sha
+                        && e.custom_title == custom_title_opt
+                })
+                .map(|e| (e.id.clone(), e.created_at_iso.clone()))
+        };
+        if let Some((prev_id, prev_iso)) = matched {
+            if let Some(existing) = self.db.get_transfer(&prev_id)? {
+                if existing.archived_at.is_none()
+                    && existing.kind == "text"
+                    && existing.direction == direction
+                    && existing.sha256 == sha
+                    && existing.created_at == prev_iso
+                {
+                    return Ok((existing, true));
+                }
+            }
         }
 
         let blobs = self.blobs_dir().join(&sha[..2]);
+        let blob_path = blobs.join(format!("{sha}.txt"));
+        let blob_path_str = blob_path.to_string_lossy().into_owned();
+
         tokio::fs::create_dir_all(&blobs)
             .await
             .map_err(|e| format!("创建存储目录失败：{e}"))?;
-        let blob_path = blobs.join(format!("{sha}.txt"));
         if !blob_path.exists() {
             tokio::fs::write(&blob_path, bytes)
                 .await
@@ -570,8 +633,8 @@ impl TransferEngine {
             name: auto_title,
             mime_type: "text/plain; charset=utf-8".into(),
             size_bytes: bytes.len() as i64,
-            sha256: sha,
-            stored_path: blob_path.to_string_lossy().into_owned(),
+            sha256: sha.clone(),
+            stored_path: blob_path_str,
             exported_path: None,
             has_preview: false,
             text_preview: Some(preview_snippet),
@@ -589,6 +652,17 @@ impl TransferEngine {
         };
 
         self.db.insert_transfer(&item)?;
+        {
+            let mut recent = self.recent_texts.lock().unwrap_or_else(|e| e.into_inner());
+            recent.push(RecentTextEntry {
+                direction: direction.to_string(),
+                sha256: sha,
+                custom_title: custom_title_opt,
+                created: std::time::Instant::now(),
+                created_at_iso: item.created_at.clone(),
+                id: item.id.clone(),
+            });
+        }
         drop(guard);
 
         // Export mirror OUTSIDE `blob_commit` so slow SMB/network drives never stall text sends or DB writes!

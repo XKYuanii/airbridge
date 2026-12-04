@@ -280,7 +280,7 @@ const EN_DICT: Dict = {
   appName: 'AirBridge',
   navMainAria: 'Main navigation',
   navAll: 'Recent',
-  navRecentTitle: 'Recent Transfers',
+  navRecentTitle: 'Recent',
   navInbound: 'Inbound',
   navOutbound: 'Outbound',
   navArchived: 'Archived',

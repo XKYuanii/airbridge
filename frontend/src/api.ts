@@ -183,6 +183,21 @@ export async function apiBase(): Promise<{ base: string; headers: Record<string,
   return resolved
 }
 
+function localizeServerDetail(detail: string): string {
+  if (getActiveUiLang() !== 'en') return detail
+  if (detail.includes('配对码无效或已过期')) return 'Invalid or expired pairing code'
+  if (detail.includes('配对尝试过于频繁') || detail.includes('请求过于频繁')) {
+    return 'Too many attempts — please wait a moment and try again'
+  }
+  if (detail.includes('未授权访问') || detail.includes('设备凭据无效') || detail.includes('已吊销')) {
+    return 'Unauthorized or revoked device — please pair again'
+  }
+  if (detail.includes('记录不存在')) return 'Transfer item not found'
+  if (detail.includes('未选择任何上传文件')) return 'No files selected for upload'
+  if (detail.includes('设备名称需在')) return 'Device name must be between 1 and 80 characters'
+  return detail
+}
+
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const { base, headers } = await apiBase()
   const mergedHeaders: Record<string, string> = {
@@ -201,7 +216,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     let detail = getActiveUiLang() === 'en' ? `Request failed (${res.status})` : `请求失败 (${res.status})`
     try {
       const json = await res.json()
-      if (json && typeof json.detail === 'string') detail = json.detail
+      if (json && typeof json.detail === 'string') detail = localizeServerDetail(json.detail)
     } catch {
       // ignore non-JSON
     }
@@ -377,7 +392,11 @@ export async function uploadFilesWithProgress(
           reject(
             new ApiError(
               xhr.status,
-              body.detail || (isEn ? `Upload failed (${xhr.status})` : `上传失败 (${xhr.status})`),
+              body.detail
+                ? localizeServerDetail(String(body.detail))
+                : isEn
+                  ? `Upload failed (${xhr.status})`
+                  : `上传失败 (${xhr.status})`,
             ),
           )
         }
@@ -403,24 +422,87 @@ export async function uploadFilesWithProgress(
   })
 }
 
+export interface VersionedSettings {
+  epoch: bigint
+  rev: bigint
+  reqSeq: number
+  settings: AppSettings
+}
+
+let settingsHttpSeq = 0
+
+export function bumpSettingsHttpSeq(): number {
+  return ++settingsHttpSeq
+}
+
+export function parseSettingsRevHeader(raw: string | null): { epoch: bigint; rev: bigint } {
+  if (!raw) return { epoch: 0n, rev: 0n }
+  const trimmed = raw.trim()
+  const m = /^([1-9]\d*):([1-9]\d*)$/.exec(trimmed)
+  if (!m) return { epoch: 0n, rev: 0n }
+  try {
+    return { epoch: BigInt(m[1]), rev: BigInt(m[2]) }
+  } catch {
+    return { epoch: 0n, rev: 0n }
+  }
+}
+
+async function requestSettingsWithRev(init: RequestInit = {}): Promise<VersionedSettings> {
+  const { base, headers } = await apiBase()
+  const mergedHeaders: Record<string, string> = {
+    ...headers,
+    ...(init.headers as Record<string, string> | undefined),
+  }
+  if (init.body && typeof init.body === 'string' && !mergedHeaders['Content-Type']) {
+    mergedHeaders['Content-Type'] = 'application/json'
+  }
+  const reqSeq = bumpSettingsHttpSeq()
+  const res = await fetch(`${base}/api/settings`, {
+    ...init,
+    headers: mergedHeaders,
+    credentials: isTauriDesktop() ? 'omit' : 'same-origin',
+  })
+  if (!res.ok) {
+    let detail = getActiveUiLang() === 'en' ? `Request failed (${res.status})` : `请求失败 (${res.status})`
+    try {
+      const json = await res.json()
+      if (json && typeof json.detail === 'string') detail = localizeServerDetail(json.detail)
+    } catch {
+      // ignore non-JSON
+    }
+    throw new ApiError(res.status, detail)
+  }
+  const { epoch, rev } = parseSettingsRevHeader(res.headers.get('X-Settings-Rev'))
+  const settings = (await res.json()) as AppSettings
+  return { epoch, rev, reqSeq, settings }
+}
+
+export function fetchSettingsWithRev(): Promise<VersionedSettings> {
+  return requestSettingsWithRev()
+}
+
 let settingsSaveChain: Promise<unknown> = Promise.resolve()
 
 /**
  * Serialized partial settings PATCH so rapid consecutive toggle clicks never clobber each other!
  */
-export function patchSettingsQueued(patch: Partial<AppSettings>): Promise<AppSettings> {
+export function patchSettingsQueuedWithRev(patch: Partial<AppSettings>): Promise<VersionedSettings> {
   const nextOp = settingsSaveChain.then(async () => {
-    const saved = await apiFetch<AppSettings>('/api/settings', {
+    const out = await requestSettingsWithRev({
       method: 'PATCH',
       body: JSON.stringify(patch),
     })
     if (patch.listen_lan !== undefined || patch.port !== undefined || patch.save_dir !== undefined) {
       await refreshRuntimeInfo()
     }
-    return saved
+    return out
   })
   settingsSaveChain = nextOp.catch(() => {})
   return nextOp
+}
+
+export function patchSettingsQueued(patch: Partial<AppSettings>): Promise<AppSettings> {
+  return patchSettingsQueuedWithRev(patch).then(r => r.settings)
 }
 
 export async function saveSettingsAndRefresh(next: AppSettings): Promise<AppSettings> {
@@ -431,7 +513,8 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+  const gb = bytes / (1024 * 1024 * 1024)
+  return gb >= 100 ? `${gb.toFixed(0)} GB` : `${gb.toFixed(2)} GB`
 }
 
 // Reusable singleton ICU formatters + parsed ISO cache (lazy per-language slots, 0 bulk re-format on switch!)

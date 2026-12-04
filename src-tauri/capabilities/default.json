@@ -27,6 +27,7 @@
     "allow-pick-outbox-files",
     "allow-import-dropped-paths",
     "allow-get-autostart",
-    "allow-set-autostart"
+    "allow-set-autostart",
+    "allow-sync-native-language"
   ]
 }

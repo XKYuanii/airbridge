@@ -616,7 +616,7 @@ button:disabled {
   align-items: center;
   gap: 5px;
   height: 28px;
-  width: clamp(106px, 15vw, 150px);
+  width: clamp(96px, 12.5vw, 136px);
   padding: 0 8px;
   border-radius: 6px;
   background: var(--bg-canvas);
@@ -655,8 +655,8 @@ button:disabled {
   display: none !important;
 }
 
-/* Responsive Toolbar Overflow Adaptation for 760px - 880px Windows */
-@media (max-width: 880px) {
+/* Responsive Toolbar Overflow Adaptation for 760px - 940px Windows */
+@media (max-width: 940px) {
   .filter-pills {
     display: none;
   }
@@ -673,7 +673,7 @@ button:disabled {
 
 @media (max-width: 820px) {
   .search-box {
-    width: clamp(92px, 12.5vw, 130px);
+    width: clamp(90px, 12vw, 124px);
   }
 }
 
@@ -1295,6 +1295,8 @@ button:disabled {
   font-size: 12px;
   color: var(--ink-secondary);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .row-tail-cell {

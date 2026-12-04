@@ -6,13 +6,14 @@ import {
   formatError,
   invalidateApiBaseCache,
   issueShortcutToken,
-  patchSettingsQueued,
+  patchSettingsQueuedWithRev,
   TRADITIONAL_PALETTES,
   type AppSettings,
   type DeviceRecord,
   type IssuedShortcutToken,
   type ServerStatus,
   type ShortcutsGuide,
+  type VersionedSettings,
 } from '../api'
 import {
   getAutostart,
@@ -21,9 +22,8 @@ import {
   pickSaveDir,
   refreshRuntimeInfo,
   setAutostart,
-  syncNativeLanguage,
 } from '../desktop'
-import { PALETTE_LABELS, setActiveUiLang, type UiLang } from '../i18n'
+import { PALETTE_LABELS, type UiLang } from '../i18n'
 import { Icon } from '../icons'
 import { SlidingSegmented, SmoothCollapse } from '../motion'
 
@@ -32,7 +32,9 @@ interface SettingsPaneProps {
   lang: UiLang
   status: ServerStatus | null
   highlightPairing?: boolean
-  onSettingsChanged: (next: AppSettings) => void
+  onSwitchLanguage: (next: UiLang) => Promise<void>
+  onReloadSettings: () => Promise<void>
+  onSettingsChanged: (res: VersionedSettings) => void
   onStatusReload: () => Promise<void>
   notify: (msg: string) => void
 }
@@ -61,6 +63,8 @@ export function SettingsPane({
   lang,
   status,
   highlightPairing,
+  onSwitchLanguage,
+  onReloadSettings,
   onSettingsChanged,
   onStatusReload,
   notify,
@@ -277,8 +281,8 @@ export function SettingsPane({
 
   async function applyPatch(patch: Partial<AppSettings>, successMsg?: string) {
     try {
-      const next = await patchSettingsQueued(patch)
-      onSettingsChanged(next)
+      const res = await patchSettingsQueuedWithRev(patch)
+      onSettingsChanged(res)
       const networkTouched =
         patch.listen_lan !== undefined ||
         patch.port !== undefined ||
@@ -312,12 +316,7 @@ export function SettingsPane({
 
   function handleLanguageSwitch(nextLang: UiLang) {
     if (nextLang === lang) return
-    setActiveUiLang(nextLang)
-    if (isTauriDesktop()) {
-      void syncNativeLanguage(nextLang).catch(() => {})
-    }
-    onSettingsChanged({ ...settings, language: nextLang })
-    void applyPatch({ language: nextLang })
+    void onSwitchLanguage(nextLang)
   }
 
   const activeDevices = devices.filter(d => !d.revoked_at)
@@ -668,9 +667,9 @@ export function SettingsPane({
                     className="btn btn-secondary"
                     onClick={() =>
                       void pickSaveDir()
-                        .then(chosen => {
+                        .then(async chosen => {
                           if (chosen) {
-                            onSettingsChanged({ ...settings, save_dir: chosen })
+                            await onReloadSettings().catch(() => {})
                             notify(
                               isEn
                                 ? 'Updated sync folder & migrated pending files'

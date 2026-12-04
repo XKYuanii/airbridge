@@ -4,18 +4,22 @@ import {
   apiBase,
   apiFetch,
   batchTransfers,
+  bumpSettingsHttpSeq,
   copyTextCrossContext,
+  fetchSettingsWithRev,
   fetchTransferById,
   fetchTransferFullText,
   fetchTransfers,
   formatBytes,
   formatError,
+  patchSettingsQueuedWithRev,
   updateTransfer,
   uploadFilesWithProgress,
   type AppSettings,
   type RealtimeMessage,
   type ServerStatus,
   type TransferItem,
+  type VersionedSettings,
 } from '../api'
 import {
   copyTransferToClipboard,
@@ -31,7 +35,9 @@ import {
   pickOutboxFiles,
   revealTransferInExplorer,
   startWindowDrag,
+  syncNativeLanguage,
   toggleMaximize,
+  updateCachedRuntimeLanguage,
 } from '../desktop'
 import { Icon } from '../icons'
 import { getActiveUiLang, getDict, normalizeLang, setActiveUiLang, type UiLang } from '../i18n'
@@ -307,30 +313,146 @@ export function DesktopApp() {
     return run
   }, [])
 
-  const applySettingsState = useCallback((cfg: AppSettings) => {
-    if (cfg.language) {
-      const resolved = normalizeLang(cfg.language)
-      setActiveUiLang(resolved)
-      setLang(prev => (prev === resolved ? prev : resolved))
+  const serverConfirmedLangRef = useRef<UiLang>(getActiveUiLang())
+  const latestServerSettingsRef = useRef<AppSettings | null>(null)
+  const appliedServerEpochRef = useRef<bigint>(0n)
+  const appliedServerRevRef = useRef<bigint>(0n)
+  const maxSeenEpochRef = useRef<bigint>(0n)
+  const settingsProtoModeRef = useRef<'versioned' | 'legacy'>('legacy')
+  const settingsBarrierSeqRef = useRef(0)
+  const pendingLangCountRef = useRef(0)
+  const langOpSeqRef = useRef(0)
+  const optimisticLangRef = useRef<UiLang>(getActiveUiLang())
+  optimisticLangRef.current = lang
+  const didSeedRuntimeLangRef = useRef(false)
+  const lastSyncedNativeLangRef = useRef<UiLang | null>(null)
+
+  const syncUiAndTrayLang = useCallback((target: UiLang) => {
+    setActiveUiLang(target)
+    updateCachedRuntimeLanguage(target)
+    setLang(prev => (prev === target ? prev : target))
+    if (isTauriDesktop() && lastSyncedNativeLangRef.current !== target) {
+      lastSyncedNativeLangRef.current = target
+      void syncNativeLanguage(target).catch(() => {})
     }
-    setSettings(cfg)
   }, [])
+
+  const acceptServerVersionedResponse = useCallback(
+    (epoch: bigint, rev: bigint, reqSeq: number): boolean => {
+      if (epoch > 0n && rev > 0n) {
+        if (settingsProtoModeRef.current === 'legacy' && maxSeenEpochRef.current > 0n) {
+          if (epoch <= maxSeenEpochRef.current && reqSeq <= settingsBarrierSeqRef.current) {
+            return false
+          }
+        }
+        if (epoch < appliedServerEpochRef.current) return false
+        if (epoch === appliedServerEpochRef.current && rev < appliedServerRevRef.current) return false
+        settingsProtoModeRef.current = 'versioned'
+        appliedServerEpochRef.current = epoch
+        appliedServerRevRef.current = rev
+        if (epoch > maxSeenEpochRef.current) {
+          maxSeenEpochRef.current = epoch
+        }
+        settingsBarrierSeqRef.current = bumpSettingsHttpSeq()
+        return true
+      }
+      if (reqSeq <= settingsBarrierSeqRef.current) return false
+      settingsProtoModeRef.current = 'legacy'
+      appliedServerEpochRef.current = 0n
+      appliedServerRevRef.current = 0n
+      settingsBarrierSeqRef.current = bumpSettingsHttpSeq()
+      return true
+    },
+    [],
+  )
+
+  const applyVersionedSettings = useCallback(
+    (res: VersionedSettings) => {
+      const { epoch, rev, reqSeq, settings: cfg } = res
+      if (!acceptServerVersionedResponse(epoch, rev, reqSeq)) {
+        if (pendingLangCountRef.current === 0 && latestServerSettingsRef.current) {
+          const latest = latestServerSettingsRef.current
+          syncUiAndTrayLang(normalizeLang(latest.language))
+          setSettings(latest)
+        }
+        return
+      }
+
+      latestServerSettingsRef.current = cfg
+      if (cfg.language) {
+        const resolved = normalizeLang(cfg.language)
+        didSeedRuntimeLangRef.current = true
+        serverConfirmedLangRef.current = resolved
+        if (pendingLangCountRef.current > 0) {
+          const currentUi = optimisticLangRef.current
+          setSettings({ ...cfg, language: currentUi })
+          return
+        }
+        syncUiAndTrayLang(resolved)
+      }
+      setSettings(cfg)
+    },
+    [acceptServerVersionedResponse, syncUiAndTrayLang],
+  )
+
+  const reloadSettingsMonotonic = useCallback(async () => {
+    const res = await fetchSettingsWithRev()
+    applyVersionedSettings(res)
+  }, [applyVersionedSettings])
+
+  const handleSwitchLanguage = useCallback(
+    async (nextLang: UiLang) => {
+      if (nextLang === optimisticLangRef.current && pendingLangCountRef.current === 0) return
+      const mySeq = ++langOpSeqRef.current
+      pendingLangCountRef.current += 1
+      optimisticLangRef.current = nextLang
+      syncUiAndTrayLang(nextLang)
+      setSettings(prev => (prev ? { ...prev, language: nextLang } : prev))
+      try {
+        const res = await patchSettingsQueuedWithRev({ language: nextLang })
+        pendingLangCountRef.current = Math.max(0, pendingLangCountRef.current - 1)
+        if (acceptServerVersionedResponse(res.epoch, res.rev, res.reqSeq)) {
+          latestServerSettingsRef.current = res.settings
+          serverConfirmedLangRef.current = normalizeLang(res.settings.language)
+        }
+        if (mySeq === langOpSeqRef.current) {
+          const effective = latestServerSettingsRef.current ?? res.settings
+          syncUiAndTrayLang(normalizeLang(effective.language))
+          setSettings(effective)
+        }
+      } catch (err) {
+        pendingLangCountRef.current = Math.max(0, pendingLangCountRef.current - 1)
+        if (mySeq === langOpSeqRef.current) {
+          const fallback = serverConfirmedLangRef.current
+          const baseCfg = latestServerSettingsRef.current
+          syncUiAndTrayLang(fallback)
+          if (baseCfg) {
+            setSettings({ ...baseCfg, language: fallback })
+          }
+        }
+        notify(formatError(err))
+      }
+    },
+    [acceptServerVersionedResponse, notify, syncUiAndTrayLang],
+  )
 
   const loadStatusAndSettings = useCallback(async () => {
     const info = await getRuntimeInfo()
     setBaseUrl(info.backend_url)
-    if (info.language) {
+    if (!didSeedRuntimeLangRef.current && info.language) {
+      didSeedRuntimeLangRef.current = true
       const earlyLang = normalizeLang(info.language)
+      serverConfirmedLangRef.current = earlyLang
       setActiveUiLang(earlyLang)
       setLang(prev => (prev === earlyLang ? prev : earlyLang))
     }
-    const [st, cfg] = await Promise.all([
+    const [st, versioned] = await Promise.all([
       apiFetch<ServerStatus>('/api/status'),
-      apiFetch<AppSettings>('/api/settings'),
+      fetchSettingsWithRev(),
     ])
     setStatus(st)
-    applySettingsState(cfg)
-  }, [applySettingsState])
+    applyVersionedSettings(versioned)
+  }, [applyVersionedSettings])
 
   const fetchServerQuery = useCallback(
     async (
@@ -498,6 +620,7 @@ export function DesktopApp() {
           void reconcileCurrentViewAndCounts()
         }
         connectedOnce = true
+        void reloadSettingsMonotonic().catch(() => {})
       }
       es.onmessage = ev => {
         try {
@@ -548,12 +671,11 @@ export function DesktopApp() {
             })
           } else if (msg.event === 'transfers_batch_changed') {
             void reconcileCurrentViewAndCounts()
+            void reloadSettingsMonotonic().catch(() => {})
           } else if (msg.event === 'device_changed') {
             void loadStatusAndSettings()
           } else if (msg.event === 'settings_changed') {
-            void apiFetch<AppSettings>('/api/settings')
-              .then(applySettingsState)
-              .catch(() => {})
+            void reloadSettingsMonotonic().catch(() => {})
           }
         } catch {
           // ignore
@@ -565,7 +687,7 @@ export function DesktopApp() {
       cancelled = true
       es?.close()
     }
-  }, [applySettingsState, captureFirstVisibleAnchor, loadStatusAndSettings, reconcileCurrentViewAndCounts, refreshStatusOnly])
+  }, [captureFirstVisibleAnchor, loadStatusAndSettings, reconcileCurrentViewAndCounts, refreshStatusOnly, reloadSettingsMonotonic])
 
   // Tauri native events
   useEffect(() => {
@@ -1361,7 +1483,10 @@ export function DesktopApp() {
     }
   }
 
-  const qlIndex = activeQlItem ? filteredItems.findIndex(i => i.id === activeQlItem.id) : -1
+  const qlIndex = useMemo(
+    () => (qlPresence.mounted && activeQlItem ? filteredItems.findIndex(i => i.id === activeQlItem.id) : -1),
+    [activeQlItem, filteredItems, qlPresence.mounted],
+  )
   const networkReachable = Boolean(status?.listening_lan || settings?.tailscale_domain.trim())
   const pairedReady = Boolean(status && networkReachable && status.paired_devices > 0)
   const selectedTotalBytes = useMemo(
@@ -1732,7 +1857,9 @@ export function DesktopApp() {
                     lang={lang}
                     status={status}
                     highlightPairing={highlightPairing}
-                    onSettingsChanged={applySettingsState}
+                    onSwitchLanguage={handleSwitchLanguage}
+                    onReloadSettings={reloadSettingsMonotonic}
+                    onSettingsChanged={applyVersionedSettings}
                     onStatusReload={loadStatusAndSettings}
                     notify={notify}
                   />

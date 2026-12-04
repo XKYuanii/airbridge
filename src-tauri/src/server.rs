@@ -319,7 +319,9 @@ async fn cors_and_logging_middleware(
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, orig.parse().unwrap());
         h.insert(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            "X-AirBridge-Id, X-AirBridge-Kind, X-AirBridge-Name".parse().unwrap(),
+            "X-AirBridge-Id, X-AirBridge-Kind, X-AirBridge-Name, X-Settings-Rev"
+                .parse()
+                .unwrap(),
         );
     }
     if !h.contains_key(header::CACHE_CONTROL) {
@@ -613,16 +615,35 @@ async fn api_get_settings(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> Result<Json<AppSettings>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     require_local_admin(&state, Some(peer), &headers)?;
-    let s = state.db.get_settings().map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    Ok(Json(s))
+    let (rev, s) = state
+        .db
+        .get_settings_with_rev()
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let mut res = Json(s).into_response();
+    if let Ok(val) = format!("{}:{rev}", state.db.settings_epoch).parse() {
+        res.headers_mut().insert("X-Settings-Rev", val);
+    }
+    Ok(res)
 }
 
 pub async fn update_settings_serialized<F>(
     state: &AppState,
     mutate: F,
 ) -> Result<AppSettings, (StatusCode, Json<serde_json::Value>)>
+where
+    F: FnOnce(&AppSettings) -> Result<AppSettings, (StatusCode, Json<serde_json::Value>)>,
+{
+    update_settings_serialized_with_rev(state, mutate)
+        .await
+        .map(|(_, s)| s)
+}
+
+pub async fn update_settings_serialized_with_rev<F>(
+    state: &AppState,
+    mutate: F,
+) -> Result<(u64, AppSettings), (StatusCode, Json<serde_json::Value>)>
 where
     F: FnOnce(&AppSettings) -> Result<AppSettings, (StatusCode, Json<serde_json::Value>)>,
 {
@@ -654,7 +675,11 @@ where
         next.palette = "apple-blue".into();
     }
     if !matches!(next.language.as_str(), "zh" | "en") {
-        next.language = crate::win_shell::detect_system_ui_language().into();
+        next.language = if matches!(prev.language.as_str(), "zh" | "en") {
+            prev.language.clone()
+        } else {
+            crate::win_shell::detect_system_ui_language().into()
+        };
     }
 
     let need_rebind = prev.listen_lan != next.listen_lan || prev.port != next.port;
@@ -669,9 +694,9 @@ where
         }
     }
 
-    state
+    let rev = state
         .db
-        .save_settings(&next)
+        .save_settings_with_rev(&next)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     let need_mirror_sync = prev.save_dir != next.save_dir || prev.auto_save_files != next.auto_save_files;
     if need_mirror_sync {
@@ -685,7 +710,7 @@ where
     if need_mirror_sync {
         state.engine.sync_outbound_mirrors().await;
     }
-    Ok(next)
+    Ok((rev, next))
 }
 
 async fn api_put_settings(
@@ -693,10 +718,14 @@ async fn api_put_settings(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(next): Json<AppSettings>,
-) -> Result<Json<AppSettings>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     require_local_admin(&state, Some(peer), &headers)?;
-    let updated = update_settings_serialized(&state, |_| Ok(next)).await?;
-    Ok(Json(updated))
+    let (rev, updated) = update_settings_serialized_with_rev(&state, |_| Ok(next)).await?;
+    let mut res = Json(updated).into_response();
+    if let Ok(val) = format!("{}:{rev}", state.db.settings_epoch).parse() {
+        res.headers_mut().insert("X-Settings-Rev", val);
+    }
+    Ok(res)
 }
 
 async fn api_patch_settings(
@@ -704,9 +733,9 @@ async fn api_patch_settings(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(patch): Json<serde_json::Value>,
-) -> Result<Json<AppSettings>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     require_local_admin(&state, Some(peer), &headers)?;
-    let updated = update_settings_serialized(&state, |prev| {
+    let (rev, updated) = update_settings_serialized_with_rev(&state, |prev| {
         let mut merged = serde_json::to_value(prev)
             .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
         if let (Some(dst), Some(src)) = (merged.as_object_mut(), patch.as_object()) {
@@ -718,7 +747,11 @@ async fn api_patch_settings(
             .map_err(|e| json_err(StatusCode::BAD_REQUEST, &format!("设置字段格式错误：{e}")))
     })
     .await?;
-    Ok(Json(updated))
+    let mut res = Json(updated).into_response();
+    if let Ok(val) = format!("{}:{rev}", state.db.settings_epoch).parse() {
+        res.headers_mut().insert("X-Settings-Rev", val);
+    }
+    Ok(res)
 }
 
 async fn api_list_devices(
@@ -1859,7 +1892,8 @@ fn trigger_bark_for_outbound(state: &AppState, items: &[TransferItem]) {
     let base = preferred_base_url(state, port, &lan_ips, &settings);
     let drop_url = format!("{base}/drop");
     if let Some(first) = items.first() {
-        notify_bark_async(settings.bark_url, first.clone(), drop_url);
+        let is_en = settings.language == "en";
+        notify_bark_async(settings.bark_url, first.clone(), drop_url, is_en);
     }
 }
 

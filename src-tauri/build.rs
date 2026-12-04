@@ -21,6 +21,7 @@ fn main() {
         "import_dropped_paths",
         "get_autostart",
         "set_autostart",
+        "sync_native_language",
     ];
     tauri_build::try_build(
         tauri_build::Attributes::new()

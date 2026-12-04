@@ -641,7 +641,7 @@ pub fn copy_transfer_to_system_clipboard(
                 }
             })?
         };
-        set_clipboard_data_blocks(owner_hwnd_raw, Some(&content), None, None)?;
+        set_clipboard_data_blocks(owner_hwnd_raw, Some(&content), None, None, is_en)?;
         return Ok(if is_en {
             "Copied text to clipboard".into()
         } else {
@@ -654,7 +654,7 @@ pub fn copy_transfer_to_system_clipboard(
     if item.kind == "image" && mode != "file" {
         if let Some((rgba, w, h)) = load_rgba_for_clipboard(Path::new(&item.stored_path), preview_png) {
             let dib = build_cf_dib_bgra(&rgba, w, h);
-            set_clipboard_data_blocks(owner_hwnd_raw, None, Some(&dib), Some(&named_file))?;
+            set_clipboard_data_blocks(owner_hwnd_raw, None, Some(&dib), Some(&named_file), is_en)?;
             return Ok(if is_en {
                 "Copied image to clipboard".into()
             } else {
@@ -663,7 +663,7 @@ pub fn copy_transfer_to_system_clipboard(
         }
     }
 
-    set_clipboard_data_blocks(owner_hwnd_raw, None, None, Some(&named_file))?;
+    set_clipboard_data_blocks(owner_hwnd_raw, None, None, Some(&named_file), is_en)?;
     Ok(if is_en {
         format!("Copied \"{}\" to clipboard", item.name)
     } else {
@@ -807,8 +807,15 @@ fn set_clipboard_data_blocks(
     text: Option<&str>,
     dib_bytes: Option<&[u8]>,
     hdrop_file: Option<&Path>,
+    is_en: bool,
 ) -> Result<(), String> {
-    let _serial = CLIPBOARD_LOCK.lock().map_err(|_| "剪贴板同步锁异常".to_string())?;
+    let _serial = CLIPBOARD_LOCK.lock().map_err(|_| {
+        if is_en {
+            "Clipboard lock error".to_string()
+        } else {
+            "剪贴板同步锁异常".to_string()
+        }
+    })?;
     let owner_opt = if owner_hwnd_raw != 0 {
         Some(HWND(owner_hwnd_raw as *mut _))
     } else {
@@ -824,32 +831,57 @@ fn set_clipboard_data_blocks(
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         if !opened {
-            return Err("系统剪贴板正被其他程序占用，请稍后重试".into());
+            return Err(if is_en {
+                "System clipboard is busy in another app — please try again".into()
+            } else {
+                "系统剪贴板正被其他程序占用，请稍后重试".into()
+            });
         }
 
         let res: Result<(), String> = (|| {
-            EmptyClipboard().map_err(|e| format!("清空系统剪贴板失败：{e}"))?;
+            EmptyClipboard().map_err(|e| {
+                if is_en {
+                    format!("Failed to clear clipboard: {e}")
+                } else {
+                    format!("清空系统剪贴板失败：{e}")
+                }
+            })?;
 
             if let Some(t) = text {
                 let wide = to_wide(t);
                 let raw_bytes =
                     std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
                 let hmem = alloc_global_bytes(raw_bytes)?;
-                SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0)))
-                    .map_err(|e| format!("写入剪贴板文本失败：{e}"))?;
+                SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).map_err(|e| {
+                    if is_en {
+                        format!("Failed to write clipboard text: {e}")
+                    } else {
+                        format!("写入剪贴板文本失败：{e}")
+                    }
+                })?;
             }
 
             if let Some(dib) = dib_bytes {
                 let hmem = alloc_global_bytes(dib)?;
-                SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hmem.0)))
-                    .map_err(|e| format!("写入剪贴板图像失败：{e}"))?;
+                SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hmem.0))).map_err(|e| {
+                    if is_en {
+                        format!("Failed to write clipboard image: {e}")
+                    } else {
+                        format!("写入剪贴板图像失败：{e}")
+                    }
+                })?;
             }
 
             if let Some(fp) = hdrop_file {
                 let drop_bytes = build_cf_hdrop_bytes(fp);
                 let hmem = alloc_global_bytes(&drop_bytes)?;
-                SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hmem.0)))
-                    .map_err(|e| format!("写入剪贴板文件失败：{e}"))?;
+                SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hmem.0))).map_err(|e| {
+                    if is_en {
+                        format!("Failed to write clipboard file: {e}")
+                    } else {
+                        format!("写入剪贴板文件失败：{e}")
+                    }
+                })?;
             }
             Ok(())
         })();

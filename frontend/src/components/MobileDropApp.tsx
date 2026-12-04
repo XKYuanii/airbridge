@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ApiError,
   apiFetch,
@@ -43,6 +43,10 @@ export function MobileDropApp() {
   const toastPresence = useAnimatedPresence(Boolean(toast), 130)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const textRevRef = useRef(0)
+  const unackedCount = useMemo(
+    () => outboundItems.reduce((acc, i) => (i.acknowledged_at ? acc : acc + 1), 0),
+    [outboundItems],
+  )
 
   const notify = useCallback((msg: string) => {
     setToastText(msg)
@@ -420,8 +424,6 @@ export function MobileDropApp() {
       </div>
     )
   }
-
-  const unackedCount = outboundItems.filter(i => !i.acknowledged_at).length
 
   return (
     <div className="mobile-container">

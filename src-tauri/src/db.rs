@@ -5,7 +5,7 @@ use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
@@ -19,7 +19,9 @@ fn next_op_seq() -> i64 {
 
 pub struct Database {
     conn: Mutex<Connection>,
-    settings_cache: RwLock<Option<AppSettings>>,
+    settings_cache: RwLock<Option<(u64, AppSettings)>>,
+    settings_rev: AtomicU64,
+    pub settings_epoch: u64,
     pub data_dir: PathBuf,
     default_save_dir: String,
 }
@@ -181,9 +183,30 @@ impl Database {
         // A previous process may have exited after committing a delete.
         let _ = Self::clean_pending_blobs(&conn);
 
+        let prev_epoch: u64 = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'settings_epoch'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let now_us = Utc::now().timestamp_micros().max(1) as u64;
+        let next_epoch = now_us.max(prev_epoch.saturating_add(1));
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('settings_epoch', ?1)",
+            params![next_epoch.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
+
         let db = Self {
             conn: Mutex::new(conn),
             settings_cache: RwLock::new(None),
+            settings_rev: AtomicU64::new(0),
+            settings_epoch: next_epoch,
             data_dir: data_dir.to_path_buf(),
             default_save_dir: default_save_dir.to_string_lossy().into_owned(),
         };
@@ -193,13 +216,23 @@ impl Database {
     }
 
     pub fn get_settings(&self) -> Result<AppSettings, String> {
+        self.get_settings_with_rev().map(|(_, s)| s)
+    }
+
+    pub fn get_settings_with_rev(&self) -> Result<(u64, AppSettings), String> {
         if let Ok(guard) = self.settings_cache.read() {
-            if let Some(ref cached) = *guard {
-                return Ok(cached.clone());
+            if let Some((rev, ref cached)) = *guard {
+                return Ok((rev, cached.clone()));
             }
         }
 
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
+        // Double-check under `conn` lock so two concurrent cold callers never mint out-of-order revisions
+        if let Ok(guard) = self.settings_cache.read() {
+            if let Some((rev, ref cached)) = *guard {
+                return Ok((rev, cached.clone()));
+            }
+        }
         let raw: Option<String> = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = 'app_settings'",
@@ -211,23 +244,64 @@ impl Database {
 
         if let Some(json_str) = raw {
             if let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&json_str) {
-                // Legacy DB upgrade: preserve ALL user settings, detect OS UI language once, and persist!
+                let saved_lang: Option<String> = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'ui_language'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+
                 if !matches!(parsed.language.as_str(), "zh" | "en") {
-                    parsed.language = crate::win_shell::detect_system_ui_language().into();
+                    parsed.language = match saved_lang.as_deref() {
+                        Some("zh") => "zh".into(),
+                        Some("en") => "en".into(),
+                        _ => crate::win_shell::detect_system_ui_language().into(),
+                    };
                     let serialized = serde_json::to_string(&parsed).map_err(|e| e.to_string())?;
-                    conn.execute(
+                    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                    tx.execute(
                         "INSERT OR REPLACE INTO settings (key, value) VALUES ('app_settings', ?1)",
                         params![serialized],
                     )
                     .map_err(|e| e.to_string())?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO settings (key, value) VALUES ('ui_language', ?1)",
+                        params![parsed.language],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    tx.commit().map_err(|e| e.to_string())?;
+                } else if saved_lang.as_deref() != Some(parsed.language.as_str()) {
+                    // Backfill `ui_language` sidecar key for existing v1.4.0 DBs atomically
+                    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO settings (key, value) VALUES ('ui_language', ?1)",
+                        params![parsed.language],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    tx.commit().map_err(|e| e.to_string())?;
+                }
+                let rev = self.settings_rev.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Ok(mut w) = self.settings_cache.write() {
+                    *w = Some((rev, parsed.clone()));
                 }
                 drop(conn);
-                if let Ok(mut w) = self.settings_cache.write() {
-                    *w = Some(parsed.clone());
-                }
-                return Ok(parsed);
+                return Ok((rev, parsed));
             }
         }
+
+        let detected_lang: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'ui_language'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .filter(|v| matches!(v.as_str(), "zh" | "en"))
+            .unwrap_or_else(|| crate::win_shell::detect_system_ui_language().into());
 
         let defaults = AppSettings {
             listen_lan: true,
@@ -239,36 +313,59 @@ impl Database {
             save_dir: self.default_save_dir.clone(),
             theme_mode: "system".into(),
             palette: "apple-blue".into(),
-            language: crate::win_shell::detect_system_ui_language().into(),
+            language: detected_lang,
             bark_url: String::new(),
             tailscale_domain: String::new(),
             webdav_enabled: true,
         };
         let serialized = serde_json::to_string(&defaults).map_err(|e| e.to_string())?;
-        conn.execute(
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES ('app_settings', ?1)",
             params![serialized],
         )
         .map_err(|e| e.to_string())?;
-        drop(conn);
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('ui_language', ?1)",
+            params![defaults.language],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        let rev = self.settings_rev.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut w) = self.settings_cache.write() {
-            *w = Some(defaults.clone());
+            *w = Some((rev, defaults.clone()));
         }
-        Ok(defaults)
+        drop(conn);
+        Ok((rev, defaults))
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
+        self.save_settings_with_rev(settings).map(|_| ())
+    }
+
+    pub fn save_settings_with_rev(&self, settings: &AppSettings) -> Result<u64, String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
         let serialized = serde_json::to_string(settings).map_err(|e| e.to_string())?;
-        conn.execute(
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES ('app_settings', ?1)",
             params![serialized],
         )
         .map_err(|e| e.to_string())?;
-        if let Ok(mut w) = self.settings_cache.write() {
-            *w = Some(settings.clone());
+        if matches!(settings.language.as_str(), "zh" | "en") {
+            tx.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('ui_language', ?1)",
+                params![settings.language],
+            )
+            .map_err(|e| e.to_string())?;
         }
-        Ok(())
+        tx.commit().map_err(|e| e.to_string())?;
+        let rev = self.settings_rev.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut w) = self.settings_cache.write() {
+            *w = Some((rev, settings.clone()));
+        }
+        drop(conn);
+        Ok(rev)
     }
 
     pub fn create_device(&self, name: &str) -> Result<(DeviceRecord, String), String> {
@@ -558,36 +655,6 @@ impl Database {
 
     pub fn get_transfer(&self, id: &str) -> Result<Option<TransferItem>, String> {
         let mut opt = self.get_transfer_row_only(id)?;
-        if let Some(ref mut it) = opt {
-            Self::hydrate_inline_text(it);
-        }
-        Ok(opt)
-    }
-
-    pub fn find_recent_duplicate(
-        &self,
-        direction: &str,
-        sha256: &str,
-        name: &str,
-        within_secs: i64,
-    ) -> Result<Option<TransferItem>, String> {
-        let cutoff = (Utc::now() - chrono::Duration::seconds(within_secs))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let mut opt = {
-            let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-            conn.query_row(
-                "SELECT id, direction, kind, name, mime_type, size_bytes, sha256, stored_path,
-                        exported_path, has_preview, text_preview, image_width, image_height,
-                        device_id, device_name, channel, acknowledged_at, pinned, rotation_deg, created_at, archived_at
-                 FROM transfers
-                 WHERE archived_at IS NULL AND direction = ?1 AND sha256 = ?2 AND name = ?3 AND created_at >= ?4
-                 ORDER BY created_at DESC LIMIT 1",
-                params![direction, sha256, name, cutoff],
-                Self::map_transfer_row,
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
-        };
         if let Some(ref mut it) = opt {
             Self::hydrate_inline_text(it);
         }
