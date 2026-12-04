@@ -12,3 +12,9 @@ data/
 *.log
 .DS_Store
 Thumbs.db
+
+!/screenshots/
+!/screenshots/**
+!/隔空快传.exe
+!/VERSION_README.md
+
