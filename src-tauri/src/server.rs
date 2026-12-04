@@ -2376,6 +2376,57 @@ async fn api_transfer_preview(
     Ok(resp)
 }
 
+const PDF_MEM_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+
+#[derive(Default)]
+struct PdfPageMemCache {
+    entries: std::collections::VecDeque<(String, axum::body::Bytes)>,
+    total_bytes: usize,
+}
+
+impl PdfPageMemCache {
+    fn get(&mut self, key: &str) -> Option<axum::body::Bytes> {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
+            let pair = self.entries.remove(pos)?;
+            let val = pair.1.clone();
+            self.entries.push_back(pair);
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: String, val: axum::body::Bytes) {
+        if val.len() > PDF_MEM_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            if let Some((_, old)) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
+        }
+        while self.total_bytes + val.len() > PDF_MEM_CACHE_MAX_BYTES {
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            } else {
+                break;
+            }
+        }
+        self.total_bytes += val.len();
+        self.entries.push_back((key, val));
+    }
+}
+
+fn pdf_mem_cache() -> &'static Mutex<PdfPageMemCache> {
+    static CACHE: std::sync::OnceLock<Mutex<PdfPageMemCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PdfPageMemCache::default()))
+}
+
+fn pdf_render_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(2))
+}
+
 async fn api_transfer_pdf_info(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -2401,7 +2452,7 @@ async fn api_transfer_pdf_info(
     let mut resp = Json(meta).into_response();
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
-        "private, max-age=86400, immutable".parse().unwrap(),
+        "private, no-store".parse().unwrap(),
     );
     Ok(resp)
 }
@@ -2428,80 +2479,67 @@ async fn api_transfer_pdf_page(
         return Err(json_err(StatusCode::BAD_REQUEST, "该记录不是 PDF 文档"));
     }
 
-    let etag_val = format!("\"{}-pdf-p{}\"", item.sha256, page_idx);
-    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
-        if inm.trim() == etag_val {
-            let mut not_mod = StatusCode::NOT_MODIFIED.into_response();
-            let h = not_mod.headers_mut();
-            h.insert(header::ETAG, etag_val.parse().unwrap());
-            h.insert(
-                header::CACHE_CONTROL,
-                "private, max-age=86400, immutable".parse().unwrap(),
-            );
-            return Ok(not_mod);
-        }
-    }
-
-    let previews_dir = state.engine.previews_dir();
-    let _ = tokio::fs::create_dir_all(&previews_dir).await;
-    let cached_png = previews_dir.join(format!("{}_pdf_p{}.png", item.sha256, page_idx));
-
-    if !cached_png.exists() {
-        let stored = PathBuf::from(&item.stored_path);
-        let bytes = tokio::task::spawn_blocking(move || {
-            crate::win_shell::render_pdf_page_png(&stored, page_idx, 2200)
-        })
-        .await
-        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
-        .map_err(|e| json_err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
-
-        let tmp_png = previews_dir.join(format!(
-            ".tmp-pdf-{}-p{}-{}.png",
-            item.sha256,
-            page_idx,
-            uuid::Uuid::new_v4()
-        ));
-        if tokio::fs::write(&tmp_png, &bytes).await.is_ok() {
-            if tokio::fs::rename(&tmp_png, &cached_png).await.is_err() {
-                let _ = tokio::fs::remove_file(&tmp_png).await;
-            }
-        }
-        if !cached_png.exists() {
+    let cache_key = format!("{}:v2:p{}", item.sha256, page_idx);
+    if let Ok(mut guard) = pdf_mem_cache().lock() {
+        if let Some(hit) = guard.get(&cache_key) {
             let mut resp = (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "image/png")],
-                bytes,
+                hit,
             )
                 .into_response();
-            let h = resp.headers_mut();
-            if let Ok(ev) = etag_val.parse() {
-                h.insert(header::ETAG, ev);
-            }
-            h.insert(
+            resp.headers_mut().insert(
                 header::CACHE_CONTROL,
-                "private, max-age=86400, immutable".parse().unwrap(),
+                "private, no-store".parse().unwrap(),
             );
             return Ok(resp);
         }
     }
 
-    let mut resp = stream_file_response(
-        &cached_png,
-        &format!("page-{}.png", page_idx + 1),
-        "image/png",
-        &headers,
-        false,
-    )
-    .await
-    .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))?;
+    let _permit = pdf_render_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| json_err(StatusCode::SERVICE_UNAVAILABLE, "渲染队列繁忙"))?;
 
-    let h = resp.headers_mut();
-    if let Ok(ev) = etag_val.parse() {
-        h.insert(header::ETAG, ev);
+    // Re-check cache after acquiring semaphore (deduplicates concurrent requests for same page)
+    if let Ok(mut guard) = pdf_mem_cache().lock() {
+        if let Some(hit) = guard.get(&cache_key) {
+            let mut resp = (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "image/png")],
+                hit,
+            )
+                .into_response();
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                "private, no-store".parse().unwrap(),
+            );
+            return Ok(resp);
+        }
     }
-    h.insert(
+
+    let stored = PathBuf::from(&item.stored_path);
+    let raw_vec = tokio::task::spawn_blocking(move || {
+        crate::win_shell::render_pdf_page_png(&stored, page_idx)
+    })
+    .await
+    .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+    .map_err(|e| json_err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+
+    let png_bytes = axum::body::Bytes::from(raw_vec);
+    if let Ok(mut guard) = pdf_mem_cache().lock() {
+        guard.insert(cache_key, png_bytes.clone());
+    }
+
+    let mut resp = (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "image/png")],
+        png_bytes,
+    )
+        .into_response();
+    resp.headers_mut().insert(
         header::CACHE_CONTROL,
-        "private, max-age=86400, immutable".parse().unwrap(),
+        "private, no-store".parse().unwrap(),
     );
     Ok(resp)
 }

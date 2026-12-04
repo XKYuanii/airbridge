@@ -971,18 +971,62 @@ pub struct PdfPageSize {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PdfDocMeta {
     pub page_count: u32,
+    pub target_phys_long_edge: u32,
     pub pages: Vec<PdfPageSize>,
 }
+
+struct ComInitGuard(bool);
+
+impl ComInitGuard {
+    fn new_mta() -> Self {
+        use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let should_uninit = hr == S_OK || hr == S_FALSE;
+        let _ = RPC_E_CHANGED_MODE;
+        Self(should_uninit)
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+fn pdf_budget_for_page_count(page_count: u32) -> (u32, u64) {
+    if page_count <= 2 {
+        // 1-2 page invoices/forms: crisp 2880px physical long edge (~21 MiB single RGBA surface)
+        (2880, 5_600_000)
+    } else {
+        // 3+ page documents: 2048px physical long edge (~11 MiB per visible page)
+        (2048, 3_000_000)
+    }
+}
+
+fn parse_png_ihdr_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+static WINRT_PDF_PX_PER_DIP_MILLI: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 
 fn open_winrt_pdf_document(pdf_path: &Path) -> Result<windows::Data::Pdf::PdfDocument, String> {
     use windows::core::HSTRING;
     use windows::Data::Pdf::PdfDocument;
     use windows::Storage::StorageFile;
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
 
     let canon = pdf_path
         .canonicalize()
@@ -1007,12 +1051,14 @@ fn open_winrt_pdf_document(pdf_path: &Path) -> Result<windows::Data::Pdf::PdfDoc
 }
 
 pub fn inspect_pdf_document(pdf_path: &Path) -> Result<PdfDocMeta, String> {
+    let _com = ComInitGuard::new_mta();
     let doc = open_winrt_pdf_document(pdf_path)?;
     let count = doc.PageCount().map_err(|e| format!("读取页数失败：{e}"))?;
     if count == 0 {
         return Err("PDF 文档不包含有效页面".into());
     }
     let inspect_limit = count.min(200);
+    let (target_phys_long_edge, _) = pdf_budget_for_page_count(inspect_limit);
     let mut pages = Vec::with_capacity(inspect_limit as usize);
     for idx in 0..inspect_limit {
         let page = doc.GetPage(idx).map_err(|e| format!("读取第 {} 页失败：{e}", idx + 1))?;
@@ -1025,34 +1071,25 @@ pub fn inspect_pdf_document(pdf_path: &Path) -> Result<PdfDocMeta, String> {
     }
     Ok(PdfDocMeta {
         page_count: inspect_limit,
+        target_phys_long_edge,
         pages,
     })
 }
 
-pub fn render_pdf_page_png(pdf_path: &Path, page_index: u32, max_edge_px: u32) -> Result<Vec<u8>, String> {
+fn render_winrt_page_to_vec(
+    page: &windows::Data::Pdf::PdfPage,
+    dst_dip_w: u32,
+    dst_dip_h: u32,
+) -> Result<Vec<u8>, String> {
     use windows::Data::Pdf::PdfPageRenderOptions;
     use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
     use windows::UI::Color;
 
-    let doc = open_winrt_pdf_document(pdf_path)?;
-    let count = doc.PageCount().map_err(|e| e.to_string())?;
-    if page_index >= count {
-        return Err("请求的 PDF 页码超出范围".into());
-    }
-    let page = doc
-        .GetPage(page_index)
-        .map_err(|e| format!("读取 PDF 页面失败：{e}"))?;
-    let sz = page.Size().map_err(|e| e.to_string())?;
-    let w = sz.Width.max(1.0);
-    let h = sz.Height.max(1.0);
-    let longest = w.max(h);
-    let scale = (max_edge_px.clamp(800, 3200) as f32 / longest).clamp(1.5, 3.6);
-    let dst_w = (w * scale).round().max(1.0) as u32;
-    let dst_h = (h * scale).round().max(1.0) as u32;
-
     let opts = PdfPageRenderOptions::new().map_err(|e| e.to_string())?;
-    opts.SetDestinationWidth(dst_w).map_err(|e| e.to_string())?;
-    opts.SetDestinationHeight(dst_h).map_err(|e| e.to_string())?;
+    opts.SetDestinationWidth(dst_dip_w.max(1))
+        .map_err(|e| e.to_string())?;
+    opts.SetDestinationHeight(dst_dip_h.max(1))
+        .map_err(|e| e.to_string())?;
     opts.SetBackgroundColor(Color {
         A: 255,
         R: 255,
@@ -1067,7 +1104,6 @@ pub fn render_pdf_page_png(pdf_path: &Path, page_index: u32, max_edge_px: u32) -
         .map_err(|e| format!("启动 PDF 页面渲染失败：{e}"))?
         .get()
         .map_err(|e| format!("渲染 PDF 页面位图失败：{e}"))?;
-    let _ = page.Close();
 
     mem_stream.Seek(0).map_err(|e| e.to_string())?;
     let total_bytes = mem_stream.Size().map_err(|e| e.to_string())? as usize;
@@ -1084,5 +1120,66 @@ pub fn render_pdf_page_png(pdf_path: &Path, page_index: u32, max_edge_px: u32) -
     reader.ReadBytes(&mut out).map_err(|e| e.to_string())?;
     let _ = reader.Close();
     let _ = mem_stream.Close();
+    Ok(out)
+}
+
+pub fn render_pdf_page_png(pdf_path: &Path, page_index: u32) -> Result<Vec<u8>, String> {
+    use std::sync::atomic::Ordering;
+
+    let _com = ComInitGuard::new_mta();
+    let doc = open_winrt_pdf_document(pdf_path)?;
+    let count = doc.PageCount().map_err(|e| e.to_string())?;
+    if page_index >= count {
+        return Err("请求的 PDF 页码超出范围".into());
+    }
+    let inspect_limit = count.min(200);
+    let (max_phys_edge, max_phys_area) = pdf_budget_for_page_count(inspect_limit);
+
+    let page = doc
+        .GetPage(page_index)
+        .map_err(|e| format!("读取 PDF 页面失败：{e}"))?;
+    let sz = page.Size().map_err(|e| e.to_string())?;
+    let w = sz.Width.max(1.0) as f64;
+    let h = sz.Height.max(1.0) as f64;
+
+    // One-time (<2ms) empirical calibration of WinRT's DIP -> physical PNG pixel multiplier
+    let mut milli = WINRT_PDF_PX_PER_DIP_MILLI.load(Ordering::Relaxed);
+    if milli == 0 {
+        let probe_h = ((120.0 * h / w).round() as u32).max(1);
+        if let Ok(probe_png) = render_winrt_page_to_vec(&page, 120, probe_h) {
+            if let Some((actual_w, _)) = parse_png_ihdr_dimensions(&probe_png) {
+                let measured = ((actual_w as f64 / 120.0) * 1000.0).round() as u32;
+                milli = measured.clamp(500, 4000);
+                WINRT_PDF_PX_PER_DIP_MILLI.store(milli, Ordering::Relaxed);
+            }
+        }
+        if milli == 0 {
+            milli = 1000;
+        }
+    }
+    let px_per_dip = (milli as f64 / 1000.0).clamp(0.5, 4.0);
+
+    // Enforce both physical long-edge cap and total pixel-area cap before WinRT allocates surface
+    let longest = w.max(h);
+    let edge_scale = max_phys_edge as f64 / longest;
+    let area_scale = (max_phys_area as f64 / (w * h)).sqrt();
+    let phys_scale = edge_scale.min(area_scale).clamp(0.05, 6.0);
+    let target_phys_w = (w * phys_scale).round().max(1.0);
+    let target_phys_h = (h * phys_scale).round().max(1.0);
+
+    let dst_dip_w = (target_phys_w / px_per_dip).round().max(1.0) as u32;
+    let dst_dip_h = (target_phys_h / px_per_dip).round().max(1.0) as u32;
+
+    let out = render_winrt_page_to_vec(&page, dst_dip_w, dst_dip_h)?;
+    let _ = page.Close();
+
+    // Self-correct calibration if display DPI changed mid-session
+    if let Some((actual_w, _)) = parse_png_ihdr_dimensions(&out) {
+        let observed_milli = ((actual_w as f64 / dst_dip_w.max(1) as f64) * 1000.0).round() as u32;
+        if observed_milli >= 500 && observed_milli <= 4000 && observed_milli.abs_diff(milli) > 40 {
+            WINRT_PDF_PX_PER_DIP_MILLI.store(observed_milli, Ordering::Relaxed);
+        }
+    }
+
     Ok(out)
 }

@@ -22,9 +22,13 @@ import {
 import { Icon, kindIconName } from '../icons'
 import type { PresenceStage } from '../motion'
 
+const PAGE_GAP_1X = 14
+const IDLE_BAKE_MS = 180
+
 interface PanZoomStageProps {
   mode: 'image' | 'pdf'
   imageSrc?: string
+  fallbackImageSrc?: string
   imageAlt?: string
   naturalWidth?: number | null
   naturalHeight?: number | null
@@ -39,13 +43,35 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v))
 }
 
+function isBrowserNativeImage(name: string, mime: string, sizeBytes: number): boolean {
+  if (sizeBytes > 25 * 1024 * 1024) return false
+  const m = (mime || '').toLowerCase()
+  if (
+    m === 'image/jpeg' ||
+    m === 'image/jpg' ||
+    m === 'image/png' ||
+    m === 'image/webp' ||
+    m === 'image/gif' ||
+    m === 'image/bmp' ||
+    m === 'image/svg+xml'
+  ) {
+    return true
+  }
+  return /\.(jpe?g|png|webp|gif|bmp|svg)$/i.test(name)
+}
+
 /**
- * High-refresh-rate (240Hz / 360Hz) zero-React-render grab-to-pan & cursor-centered wheel-zoom canvas
- * shared by both Images and native-rendered PDF documents (e.g. electronic invoices).
+ * High-refresh-rate (165Hz / 240Hz / 360Hz) zero-React-render grab-to-pan & cursor-centered wheel-zoom canvas.
+ * - During active drag / wheel: coalesces to <= 1 GPU `translate3d + scale(z/b)` write per VSync frame,
+ *   updates zoom badge via direct DOM textContent, and promotes `data-interacting` compositor layer.
+ * - 180ms after gesture settles: folds zoom multiplier `b` into exact floating-point layout dimensions
+ *   while adjusting outer residual scale to `z/b` in the same layout commit (zero pixel shift), releasing
+ *   compositor raster-scale lock so Blink resamples crisp glyphs directly from the calibrated high-res source.
  */
 function PanZoomStage({
   mode,
   imageSrc,
+  fallbackImageSrc,
   imageAlt = '',
   naturalWidth,
   naturalHeight,
@@ -57,10 +83,26 @@ function PanZoomStage({
 }: PanZoomStageProps) {
   const viewportRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLDivElement>(null)
+  const zoomBtnRef = useRef<HTMLButtonElement>(null)
+
   const [boxSize, setBoxSize] = useState({ w: 820, h: 460 })
   const [loadedImgDim, setLoadedImgDim] = useState<{ w: number; h: number } | null>(null)
+  const [activeImgSrc, setActiveImgSrc] = useState<string | undefined>(imageSrc)
+  const [bakedScale, setBakedScale] = useState(1)
   const [zoomPct, setZoomPct] = useState(100)
   const [smoothStep, setSmoothStep] = useState(false)
+  const [visWindow, setVisWindow] = useState<{ start: number; end: number }>({ start: 0, end: 2 })
+
+  useEffect(() => {
+    setActiveImgSrc(imageSrc)
+    setLoadedImgDim(null)
+  }, [imageSrc, transferId])
+
+  const bakedScaleRef = useRef(1)
+  bakedScaleRef.current = bakedScale
+
+  const vpRectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null)
+  const lastWheelRectTsRef = useRef(0)
 
   const tfRef = useRef({ tx: 0, ty: 0, scale: 1, initialTy: 0 })
   const dragSessionRef = useRef<{
@@ -69,34 +111,28 @@ function PanZoomStage({
     lastY: number
     moved: number
   } | null>(null)
-  const pctRafRef = useRef<number | null>(null)
+  const rafTransformRef = useRef<number | null>(null)
+  const idleTimerRef = useRef<number | null>(null)
   const smoothTimerRef = useRef<number | null>(null)
 
-  const syncDomTransform = useCallback((withSmoothTransition = false) => {
-    const el = canvasRef.current
-    if (!el) return
-    if (withSmoothTransition) {
-      setSmoothStep(true)
-      if (smoothTimerRef.current !== null) window.clearTimeout(smoothTimerRef.current)
-      smoothTimerRef.current = window.setTimeout(() => setSmoothStep(false), 145)
-    }
-    const { tx, ty, scale } = tfRef.current
-    el.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale})`
-    if (pctRafRef.current === null) {
-      pctRafRef.current = window.requestAnimationFrame(() => {
-        pctRafRef.current = null
-        setZoomPct(Math.round(tfRef.current.scale * 100))
-      })
-    }
+  const refreshViewportRect = useCallback(() => {
+    const vp = viewportRef.current
+    if (!vp) return null
+    const r = vp.getBoundingClientRect()
+    const cached = { left: r.left, top: r.top, width: r.width || 820, height: r.height || 460 }
+    vpRectRef.current = cached
+    return cached
   }, [])
 
-  // Measure viewport dimensions
+  // Measure viewport dimensions without per-event forced layout
   useLayoutEffect(() => {
     const vp = viewportRef.current
     if (!vp) return
     const update = () => {
       const w = vp.clientWidth || 820
       const h = vp.clientHeight || 460
+      const r = vp.getBoundingClientRect()
+      vpRectRef.current = { left: r.left, top: r.top, width: w, height: h }
       setBoxSize(prev => (prev.w === w && prev.h === h ? prev : { w, h }))
     }
     update()
@@ -106,7 +142,7 @@ function PanZoomStage({
     return () => ro.disconnect()
   }, [])
 
-  // Compute fitted 1.0x page/image dimensions
+  // Compute fitted 1.0x unrounded floating-point page/image geometry (eliminates bake rounding drift)
   const availW = Math.max(160, boxSize.w - 40)
   const availH = Math.max(140, boxSize.h - 44)
   const quarterTurn = Math.abs(rotationDeg % 180) === 90
@@ -115,7 +151,9 @@ function PanZoomStage({
   let contentTotalH = availH
   let fittedImgW = 0
   let fittedImgH = 0
-  let fittedPdfPages: Array<{ w: number; h: number }> = []
+  let fittedImgSlotW = 0
+  let fittedImgSlotH = 0
+  let fittedPdfPages: Array<{ w: number; h: number; slotW: number; slotH: number; top1x: number }> = []
 
   if (mode === 'image') {
     const rawW = loadedImgDim?.w || naturalWidth || 960
@@ -123,30 +161,176 @@ function PanZoomStage({
     const effW = quarterTurn ? rawH : rawW
     const effH = quarterTurn ? rawW : rawH
     const fit = Math.min(availW / Math.max(1, effW), availH / Math.max(1, effH))
-    fittedImgW = Math.max(1, Math.round(rawW * fit))
-    fittedImgH = Math.max(1, Math.round(rawH * fit))
-    contentTotalW = quarterTurn ? fittedImgH : fittedImgW
-    contentTotalH = quarterTurn ? fittedImgW : fittedImgH
+    fittedImgW = Math.max(1, rawW * fit)
+    fittedImgH = Math.max(1, rawH * fit)
+    fittedImgSlotW = quarterTurn ? fittedImgH : fittedImgW
+    fittedImgSlotH = quarterTurn ? fittedImgW : fittedImgH
+    contentTotalW = fittedImgSlotW
+    contentTotalH = fittedImgSlotH
   } else if (pdfInfo && pdfInfo.pages.length > 0) {
     const p0 = pdfInfo.pages[0]
     const p0EffW = quarterTurn ? p0.height : p0.width
     const p0EffH = quarterTurn ? p0.width : p0.height
     const fit0 = Math.min(availW / Math.max(1, p0EffW), availH / Math.max(1, p0EffH))
-    fittedPdfPages = pdfInfo.pages.map(p => ({
-      w: Math.max(1, Math.round(p.width * fit0)),
-      h: Math.max(1, Math.round(p.height * fit0)),
-    }))
-    contentTotalW = Math.max(...fittedPdfPages.map(p => (quarterTurn ? p.h : p.w)))
-    contentTotalH =
-      fittedPdfPages.reduce((sum, p) => sum + (quarterTurn ? p.w : p.h), 0) +
-      Math.max(0, fittedPdfPages.length - 1) * 14
+    let runningTop = 0
+    let maxSlotW = 1
+    fittedPdfPages = pdfInfo.pages.map((p, idx) => {
+      const w = Math.max(1, p.width * fit0)
+      const h = Math.max(1, p.height * fit0)
+      const slotW = quarterTurn ? h : w
+      const slotH = quarterTurn ? w : h
+      const top1x = runningTop
+      runningTop += slotH + (idx < pdfInfo.pages.length - 1 ? PAGE_GAP_1X : 0)
+      if (slotW > maxSlotW) maxSlotW = slotW
+      return { w, h, slotW, slotH, top1x }
+    })
+    contentTotalW = maxSlotW
+    contentTotalH = Math.max(1, runningTop)
   }
+
+  // Native pixel density cap for bakedScale (stops increasing layout size once source pixels are 1:1 exhausted)
+  const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1
+  let maxBakeScale = 3.2
+  if (mode === 'image') {
+    const srcLong = Math.max(loadedImgDim?.w || naturalWidth || 1920, loadedImgDim?.h || naturalHeight || 1080)
+    const fitLong = Math.max(1, fittedImgW, fittedImgH)
+    maxBakeScale = clamp((srcLong / (fitLong * dpr)) * 1.15, 1.4, 4.0)
+  } else if (pdfInfo && fittedPdfPages.length > 0) {
+    const srcPhysLong = pdfInfo.target_phys_long_edge || (pdfInfo.page_count <= 2 ? 2880 : 2048)
+    const fitLong = Math.max(1, fittedPdfPages[0].w, fittedPdfPages[0].h)
+    const cap = pdfInfo.page_count <= 2 ? 3.8 : 2.6
+    maxBakeScale = clamp((srcPhysLong / (fitLong * dpr)) * 1.15, 1.4, cap)
+  }
+
+  const computeVisibleRange = useCallback(
+    (ty: number, scale: number): { start: number; end: number } => {
+      const count = fittedPdfPages.length
+      if (count <= 3) {
+        return { start: 0, end: Math.max(0, count - 1) }
+      }
+      const halfCanvas = contentTotalH / 2
+      const halfVp = boxSize.h * 0.65
+      let first = -1
+      let last = -1
+      for (let i = 0; i < count; i++) {
+        const pg = fittedPdfPages[i]
+        const uTop = pg.top1x - halfCanvas
+        const uBot = uTop + pg.slotH
+        const scrTop = ty + scale * uTop
+        const scrBot = ty + scale * uBot
+        if (scrBot >= -halfVp && scrTop <= halfVp) {
+          if (first === -1) first = i
+          last = i
+        }
+      }
+      if (first === -1) {
+        // Fallback: find page closest to viewport center
+        let bestIdx = 0
+        let bestDist = Infinity
+        for (let i = 0; i < count; i++) {
+          const pg = fittedPdfPages[i]
+          const uMid = pg.top1x + pg.slotH / 2 - halfCanvas
+          const dist = Math.abs(ty + scale * uMid)
+          if (dist < bestDist) {
+            bestDist = dist
+            bestIdx = i
+          }
+        }
+        first = bestIdx
+        last = bestIdx
+      }
+      // Retain visible page(s) plus at most 1 neighbor page within memory budget
+      return {
+        start: Math.max(0, first - 1),
+        end: Math.min(count - 1, Math.min(first + 2, last + 1)),
+      }
+    },
+    [boxSize.h, contentTotalH, fittedPdfPages],
+  )
+
+  const latestBakeMetaRef = useRef({ maxBakeScale, computeVisibleRange })
+  latestBakeMetaRef.current = { maxBakeScale, computeVisibleRange }
+
+  const applyCanvasTransformImmediate = useCallback(() => {
+    const el = canvasRef.current
+    const { tx, ty, scale } = tfRef.current
+    const b = bakedScaleRef.current
+    if (el) {
+      el.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale / b})`
+    }
+    if (zoomBtnRef.current) {
+      zoomBtnRef.current.textContent = `${Math.round(scale * 100)}%`
+    }
+  }, [])
+
+  const scheduleFrameTransform = useCallback(() => {
+    if (canvasRef.current && canvasRef.current.dataset.interacting !== 'true') {
+      canvasRef.current.dataset.interacting = 'true'
+    }
+    if (rafTransformRef.current === null) {
+      rafTransformRef.current = window.requestAnimationFrame(() => {
+        rafTransformRef.current = null
+        applyCanvasTransformImmediate()
+      })
+    }
+  }, [applyCanvasTransformImmediate])
+
+  const scheduleIdleCommit = useCallback(
+    (delayMs = IDLE_BAKE_MS) => {
+      if (idleTimerRef.current !== null) {
+        window.clearTimeout(idleTimerRef.current)
+      }
+      idleTimerRef.current = window.setTimeout(() => {
+        idleTimerRef.current = null
+        // Never commit layout changes while pointer is still held down
+        if (dragSessionRef.current !== null) {
+          scheduleIdleCommit(IDLE_BAKE_MS)
+          return
+        }
+        if (rafTransformRef.current !== null) {
+          window.cancelAnimationFrame(rafTransformRef.current)
+          rafTransformRef.current = null
+          applyCanvasTransformImmediate()
+        }
+        if (canvasRef.current) {
+          delete canvasRef.current.dataset.interacting
+        }
+
+        const { ty, scale } = tfRef.current
+        const { maxBakeScale: maxB, computeVisibleRange: calcVis } = latestBakeMetaRef.current
+        const targetB = clamp(scale, 1, maxB)
+        const curB = bakedScaleRef.current
+        const nextPct = Math.round(scale * 100)
+
+        setSmoothStep(false)
+        setZoomPct(prev => (prev === nextPct ? prev : nextPct))
+
+        if (mode === 'pdf') {
+          const nextVis = calcVis(ty, scale)
+          setVisWindow(prev =>
+            prev.start === nextVis.start && prev.end === nextVis.end ? prev : nextVis,
+          )
+        }
+
+        // Skip layout re-bake on pure pan or negligible zoom delta (<4%)
+        if (Math.abs(targetB - curB) / curB > 0.04) {
+          bakedScaleRef.current = targetB
+          setBakedScale(targetB)
+        }
+      }, delayMs)
+    },
+    [applyCanvasTransformImmediate, mode],
+  )
+
+  // Keep DOM transform strictly synchronized whenever bakedScale commits
+  useLayoutEffect(() => {
+    applyCanvasTransformImmediate()
+  }, [bakedScale, applyCanvasTransformImmediate])
 
   const clampPan = useCallback(
     (tx: number, ty: number, scale: number) => {
       const scaledW = contentTotalW * scale
       const scaledH = contentTotalH * scale
-      // Allow generous drag freedom (dragging any edge up to 65% across the viewport even at 1x!)
       const maxX = Math.max(boxSize.w * 0.36, (scaledW + boxSize.w * 0.5) / 2 - 40)
       const maxY = Math.max(boxSize.h * 0.36, (scaledH + boxSize.h * 0.5) / 2 - 40)
       return {
@@ -159,29 +343,64 @@ function PanZoomStage({
 
   const resetToFit = useCallback(
     (animate = false) => {
+      if (idleTimerRef.current !== null) {
+        window.clearTimeout(idleTimerRef.current)
+        idleTimerRef.current = null
+      }
+      if (rafTransformRef.current !== null) {
+        window.cancelAnimationFrame(rafTransformRef.current)
+        rafTransformRef.current = null
+      }
       const initTy =
         contentTotalH > availH + 4 ? Math.round((contentTotalH - availH) / 2) : 0
       tfRef.current = { tx: 0, ty: initTy, scale: 1, initialTy: initTy }
-      syncDomTransform(animate)
+
+      if (animate) {
+        if (canvasRef.current) canvasRef.current.dataset.interacting = 'true'
+        setSmoothStep(true)
+        if (smoothTimerRef.current !== null) window.clearTimeout(smoothTimerRef.current)
+        smoothTimerRef.current = window.setTimeout(() => {
+          setSmoothStep(false)
+          if (canvasRef.current) delete canvasRef.current.dataset.interacting
+        }, 145)
+        applyCanvasTransformImmediate()
+        scheduleIdleCommit(195)
+      } else {
+        if (canvasRef.current) delete canvasRef.current.dataset.interacting
+        setSmoothStep(false)
+        bakedScaleRef.current = 1
+        setBakedScale(1)
+        setZoomPct(100)
+        if (mode === 'pdf') {
+          const initVis = latestBakeMetaRef.current.computeVisibleRange(initTy, 1)
+          setVisWindow(prev =>
+            prev.start === initVis.start && prev.end === initVis.end ? prev : initVis,
+          )
+        }
+        applyCanvasTransformImmediate()
+      }
     },
-    [availH, contentTotalH, syncDomTransform],
+    [applyCanvasTransformImmediate, availH, contentTotalH, mode, scheduleIdleCommit],
   )
 
-  // Reset position when switching item or when multi-page PDF height settles
+  // Reset position ONLY when item/document/viewport/rotation changes (NEVER on bakedScale commit!)
+  const fitResetKey = `${transferId}|${mode}|${pdfInfo?.page_count ?? 0}|${rotationDeg}|${boxSize.w}x${boxSize.h}`
+  const prevFitKeyRef = useRef('')
   useLayoutEffect(() => {
+    if (prevFitKeyRef.current === fitResetKey) return
+    prevFitKeyRef.current = fitResetKey
     resetToFit(false)
-  }, [transferId, mode, pdfInfo?.page_count, resetToFit])
+  }, [fitResetKey, resetToFit])
 
   const zoomAtPoint = useCallback(
     (nextScaleRaw: number, clientX: number, clientY: number, animate = false) => {
-      const vp = viewportRef.current
-      if (!vp) return
-      const rect = vp.getBoundingClientRect()
+      const rect = vpRectRef.current || refreshViewportRect()
+      if (!rect) return
       const px = clientX - (rect.left + rect.width / 2)
       const py = clientY - (rect.top + rect.height / 2)
       const oldScale = tfRef.current.scale
       const nextScale = clamp(nextScaleRaw, 0.5, 5.5)
-      if (Math.abs(nextScale - oldScale) < 0.001) return
+      if (Math.abs(nextScale - oldScale) < 0.0008) return
       const ratio = nextScale / oldScale
       const rawTx = px - (px - tfRef.current.tx) * ratio
       const rawTy = py - (py - tfRef.current.ty) * ratio
@@ -192,16 +411,26 @@ function PanZoomStage({
         ty: clamped.ty,
         scale: nextScale,
       }
-      syncDomTransform(animate)
+
+      if (animate) {
+        if (canvasRef.current) canvasRef.current.dataset.interacting = 'true'
+        setSmoothStep(true)
+        if (smoothTimerRef.current !== null) window.clearTimeout(smoothTimerRef.current)
+        smoothTimerRef.current = window.setTimeout(() => setSmoothStep(false), 145)
+        applyCanvasTransformImmediate()
+        scheduleIdleCommit(195)
+      } else {
+        scheduleFrameTransform()
+        scheduleIdleCommit(IDLE_BAKE_MS)
+      }
     },
-    [clampPan, syncDomTransform],
+    [applyCanvasTransformImmediate, clampPan, refreshViewportRect, scheduleFrameTransform, scheduleIdleCommit],
   )
 
   const zoomFromCenter = useCallback(
     (factor: number) => {
-      const vp = viewportRef.current
-      if (!vp) return
-      const rect = vp.getBoundingClientRect()
+      const rect = refreshViewportRect()
+      if (!rect) return
       zoomAtPoint(
         tfRef.current.scale * factor,
         rect.left + rect.width / 2,
@@ -209,28 +438,33 @@ function PanZoomStage({
         true,
       )
     },
-    [zoomAtPoint],
+    [refreshViewportRect, zoomAtPoint],
   )
 
-  // Non-passive wheel listener for smooth cursor-centered zoom
+  // Non-passive wheel listener with cached viewport rect & rAF coalescing
   useEffect(() => {
     const vp = viewportRef.current
     if (!vp) return
     const onWheel = (e: WheelEvent) => {
       e.preventDefault()
       e.stopPropagation()
-      setSmoothStep(false)
+      const now = performance.now()
+      if (now - lastWheelRectTsRef.current > 250 || !vpRectRef.current) {
+        refreshViewportRect()
+        lastWheelRectTsRef.current = now
+      }
       const delta = e.deltaMode === 1 ? e.deltaY * 24 : e.deltaY
       const factor = Math.exp(-delta * 0.0018)
       zoomAtPoint(tfRef.current.scale * factor, e.clientX, e.clientY, false)
     }
     vp.addEventListener('wheel', onWheel, { passive: false })
     return () => vp.removeEventListener('wheel', onWheel)
-  }, [zoomAtPoint])
+  }, [refreshViewportRect, zoomAtPoint])
 
   useEffect(() => {
     return () => {
-      if (pctRafRef.current !== null) window.cancelAnimationFrame(pctRafRef.current)
+      if (rafTransformRef.current !== null) window.cancelAnimationFrame(rafTransformRef.current)
+      if (idleTimerRef.current !== null) window.clearTimeout(idleTimerRef.current)
       if (smoothTimerRef.current !== null) window.clearTimeout(smoothTimerRef.current)
     }
   }, [])
@@ -240,6 +474,10 @@ function PanZoomStage({
     if ((e.target as HTMLElement).closest('.ql-zoom-pill')) return
     e.preventDefault()
     setSmoothStep(false)
+    refreshViewportRect()
+    if (canvasRef.current) {
+      canvasRef.current.dataset.interacting = 'true'
+    }
     dragSessionRef.current = {
       pointerId: e.pointerId,
       lastX: e.clientX,
@@ -265,10 +503,7 @@ function PanZoomStage({
     const next = clampPan(tfRef.current.tx + dx, tfRef.current.ty + dy, tfRef.current.scale)
     tfRef.current.tx = next.tx
     tfRef.current.ty = next.ty
-    const el = canvasRef.current
-    if (el) {
-      el.style.transform = `translate3d(${next.tx}px, ${next.ty}px, 0) scale(${tfRef.current.scale})`
-    }
+    scheduleFrameTransform()
   }
 
   function endDrag(e: React.PointerEvent<HTMLDivElement>) {
@@ -283,16 +518,21 @@ function PanZoomStage({
     } catch {
       // ignore
     }
+    scheduleIdleCommit(IDLE_BAKE_MS)
   }
 
   function handleDoubleClick(e: React.MouseEvent<HTMLDivElement>) {
     if ((e.target as HTMLElement).closest('.ql-zoom-pill')) return
+    refreshViewportRect()
     if (tfRef.current.scale > 1.06 || Math.hypot(tfRef.current.tx, tfRef.current.ty - tfRef.current.initialTy) > 24) {
       resetToFit(true)
     } else {
       zoomAtPoint(2.2, e.clientX, e.clientY, true)
     }
   }
+
+  const curResidualScale = tfRef.current.scale / bakedScale
+  const curTransform = `translate3d(${tfRef.current.tx}px, ${tfRef.current.ty}px, 0) scale(${curResidualScale})`
 
   return (
     <div
@@ -307,46 +547,77 @@ function PanZoomStage({
       <div
         ref={canvasRef}
         className={`ql-pan-canvas${smoothStep ? ' smooth-step' : ''}`}
+        style={{
+          gap: `${PAGE_GAP_1X * bakedScale}px`,
+          transform: curTransform,
+        }}
       >
-        {mode === 'image' && imageSrc ? (
-          <img
-            className="ql-img"
-            src={imageSrc}
-            alt={imageAlt}
-            draggable={false}
-            onLoad={e => {
-              const img = e.currentTarget
-              if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                setLoadedImgDim({ w: img.naturalWidth, h: img.naturalHeight })
-              }
-            }}
-            onError={onImageError}
+        {mode === 'image' && activeImgSrc ? (
+          <div
+            className="ql-img-slot"
             style={{
-              width: fittedImgW,
-              height: fittedImgH,
-              transform: rotationDeg ? `rotate(${rotationDeg}deg)` : undefined,
+              width: `${fittedImgSlotW * bakedScale}px`,
+              height: `${fittedImgSlotH * bakedScale}px`,
             }}
-          />
-        ) : (
-          fittedPdfPages.map((pg, idx) => (
-            <div
-              key={idx}
-              className="ql-pdf-page-sheet"
+          >
+            <img
+              className="ql-img"
+              src={activeImgSrc}
+              alt={imageAlt}
+              draggable={false}
+              decoding="async"
+              onLoad={e => {
+                const img = e.currentTarget
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                  setLoadedImgDim({ w: img.naturalWidth, h: img.naturalHeight })
+                }
+              }}
+              onError={() => {
+                if (fallbackImageSrc && activeImgSrc !== fallbackImageSrc) {
+                  setActiveImgSrc(fallbackImageSrc)
+                } else {
+                  onImageError?.()
+                }
+              }}
               style={{
-                width: pg.w,
-                height: pg.h,
+                width: `${fittedImgW * bakedScale}px`,
+                height: `${fittedImgH * bakedScale}px`,
                 transform: rotationDeg ? `rotate(${rotationDeg}deg)` : undefined,
               }}
-            >
-              <img
-                src={pdfPageUrl(baseUrl, transferId, idx)}
-                alt={`第 ${idx + 1} 页`}
-                draggable={false}
-                loading={idx < 2 ? 'eager' : 'lazy'}
-                decoding="async"
-              />
-            </div>
-          ))
+            />
+          </div>
+        ) : (
+          fittedPdfPages.map((pg, idx) => {
+            const shouldMountImg = idx >= visWindow.start && idx <= visWindow.end
+            return (
+              <div
+                key={idx}
+                className="ql-pdf-page-slot"
+                style={{
+                  width: `${pg.slotW * bakedScale}px`,
+                  height: `${pg.slotH * bakedScale}px`,
+                }}
+              >
+                <div
+                  className="ql-pdf-page-sheet"
+                  style={{
+                    width: `${pg.w * bakedScale}px`,
+                    height: `${pg.h * bakedScale}px`,
+                    transform: rotationDeg ? `rotate(${rotationDeg}deg)` : undefined,
+                  }}
+                >
+                  {shouldMountImg ? (
+                    <img
+                      src={pdfPageUrl(baseUrl, transferId, idx)}
+                      alt={`第 ${idx + 1} 页`}
+                      draggable={false}
+                      decoding="async"
+                    />
+                  ) : null}
+                </div>
+              </div>
+            )
+          })
         )}
       </div>
 
@@ -370,6 +641,7 @@ function PanZoomStage({
           −
         </button>
         <button
+          ref={zoomBtnRef}
           type="button"
           title="复位自适应大小"
           aria-label="复位缩放比例"
@@ -702,7 +974,12 @@ export function QuickLook({
             {item.kind === 'image' && !imgFailed ? (
               <PanZoomStage
                 mode="image"
-                imageSrc={previewSrc}
+                imageSrc={
+                  isBrowserNativeImage(item.name, item.mime_type, item.size_bytes)
+                    ? rawSrc
+                    : previewSrc
+                }
+                fallbackImageSrc={previewSrc}
                 imageAlt={item.name}
                 naturalWidth={item.image_width}
                 naturalHeight={item.image_height}

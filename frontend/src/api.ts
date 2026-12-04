@@ -335,6 +335,7 @@ export interface PdfPageSize {
 
 export interface PdfDocInfo {
   page_count: number
+  target_phys_long_edge?: number
   pages: PdfPageSize[]
 }
 
@@ -342,7 +343,7 @@ export const fetchPdfInfo = (id: string) =>
   apiFetch<PdfDocInfo>(`/api/transfers/${encodeURIComponent(id)}/pdf-info`)
 
 export function pdfPageUrl(base: string, id: string, pageIndex: number): string {
-  return `${base}/api/transfers/${encodeURIComponent(id)}/pdf-page/${pageIndex}`
+  return `${base}/api/transfers/${encodeURIComponent(id)}/pdf-page/${pageIndex}?v=2`
 }
 
 export async function uploadFilesWithProgress(

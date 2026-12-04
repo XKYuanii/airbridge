@@ -1506,13 +1506,12 @@ button:disabled {
   outline: none;
   opacity: 1;
   transform: scale(0.985);
-  will-change: transform;
   transition: transform 0.1s var(--ease-snappy);
 }
 
 .quicklook-window.entered {
   opacity: 1;
-  transform: scale(1);
+  transform: none;
 }
 
 .quicklook-window.exit {
@@ -1595,11 +1594,22 @@ button:disabled {
   align-items: center;
   gap: 14px;
   transform-origin: center center;
+}
+
+.ql-pan-canvas[data-interacting="true"] {
   will-change: transform;
 }
 
 .ql-pan-canvas.smooth-step {
   transition: transform 0.13s var(--ease-snappy);
+}
+
+.ql-img-slot,
+.ql-pdf-page-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
 }
 
 .ql-pan-viewport img.ql-img {
@@ -1611,13 +1621,13 @@ button:disabled {
   user-select: none;
   -webkit-user-drag: none;
   border-radius: 3px;
+  flex: none;
 }
 
 .ql-pdf-page-sheet {
   background: #FFFFFF;
-  border: 1px solid rgba(0, 0, 0, 0.1);
   border-radius: 4px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.09);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.1), 0 2px 12px rgba(0, 0, 0, 0.09);
   overflow: hidden;
   flex: none;
 }
