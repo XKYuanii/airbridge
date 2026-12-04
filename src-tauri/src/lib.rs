@@ -541,6 +541,12 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
 }
 
 pub fn run() {
+    if env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        env::set_var(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--enable-gpu-rasterization --enable-zero-copy --ignore-gpu-blocklist --disable-renderer-backgrounding",
+        );
+    }
     let start_minimized = env::args().any(|a| a == "--minimized" || a == "--silent");
     let (data_dir, default_save_dir, frontend_dist) = resolve_paths();
     let workspace_id = sha256_hex(data_dir.to_string_lossy().as_bytes())[..16].to_string();

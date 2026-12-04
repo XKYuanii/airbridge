@@ -1,7 +1,18 @@
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+static LAN_IP_CACHE: OnceLock<Mutex<Option<(Instant, Vec<String>)>>> = OnceLock::new();
+
+pub fn invalidate_lan_ip_cache() {
+    if let Some(m) = LAN_IP_CACHE.get() {
+        if let Ok(mut g) = m.lock() {
+            *g = None;
+        }
+    }
+}
 
 pub struct MdnsHandle {
     daemon: ServiceDaemon,
@@ -79,6 +90,15 @@ pub fn default_mdns_hostname() -> String {
 }
 
 pub fn detect_lan_ipv4s() -> Vec<String> {
+    let cache = LAN_IP_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, ref ips)) = *guard {
+            if at.elapsed() < Duration::from_secs(3) {
+                return ips.clone();
+            }
+        }
+    }
+
     let mut candidates: Vec<Ipv4Addr> = Vec::new();
 
     // 1. Preferred outbound route IP via non-transmitting UDP connect
@@ -119,7 +139,11 @@ pub fn detect_lan_ipv4s() -> Vec<String> {
         }
     });
 
-    candidates.into_iter().map(|ip| ip.to_string()).collect()
+    let result: Vec<String> = candidates.into_iter().map(|ip| ip.to_string()).collect();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), result.clone()));
+    }
+    result
 }
 
 fn is_usable_lan_v4(ip: Ipv4Addr) -> bool {

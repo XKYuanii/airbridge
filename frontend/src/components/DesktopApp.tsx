@@ -44,6 +44,8 @@ type NavTab = 'all' | 'inbound' | 'outbound' | 'archived' | 'settings'
 type KindFilter = 'all' | 'image' | 'video' | 'pdf' | 'text' | 'other'
 
 const PAGE_SIZE = 350
+const EMPTY_ITEMS: TransferItem[] = []
+const EMPTY_ID_SET: Set<string> = new Set()
 
 const KIND_OPTIONS: ReadonlyArray<readonly [KindFilter, string]> = [
   ['all', '全部类型'],
@@ -555,16 +557,23 @@ export function DesktopApp() {
   // Tauri native events
   useEffect(() => {
     if (!isTauriDesktop()) return
+    let maxRaf: number | null = null
     const syncMax = () => {
-      void isMaximized().then(setMaximized).catch(() => {})
+      if (maxRaf !== null) return
+      maxRaf = window.requestAnimationFrame(() => {
+        maxRaf = null
+        void isMaximized()
+          .then(v => setMaximized(prev => (prev === v ? prev : v)))
+          .catch(() => {})
+      })
     }
     syncMax()
-    window.addEventListener('resize', syncMax)
+    window.addEventListener('resize', syncMax, { passive: true })
 
     const unsubs: Array<() => void> = []
-    void onTauriEvent<boolean>('native-drag-hover', hovering => setDragHover(hovering)).then(u =>
-      unsubs.push(u),
-    )
+    void onTauriEvent<boolean>('native-drag-hover', hovering =>
+      setDragHover(prev => (prev === hovering ? prev : hovering)),
+    ).then(u => unsubs.push(u))
     void onTauriEvent<string[]>('native-files-dropped', paths => {
       if (!paths.length) return
       void importDroppedPaths<TransferItem>(paths)
@@ -596,19 +605,22 @@ export function DesktopApp() {
 
     return () => {
       window.removeEventListener('resize', syncMax)
+      if (maxRaf !== null) window.cancelAnimationFrame(maxRaf)
       unsubs.forEach(u => u())
     }
   }, [navigateTo, notify, refreshStatusOnly])
 
-  // Scope-verified client filter: NEVER leaks previous-tab items while a new query is in flight or fails!
+  // Scope-verified client filter: O(1) zero-allocation pass-through when server scope is settled & search box is empty,
+  // while still filtering immediately during tab transitions or live typing!
   const expectedScopeKey = makeScopeKey(nav, kindFilter, debouncedQuery)
+  const trimmedSearch = searchInput.trim()
   const isScopeSettled =
-    committedScopeKey === expectedScopeKey && searchInput.trim() === debouncedQuery
+    committedScopeKey === expectedScopeKey && trimmedSearch === debouncedQuery
 
-  const filteredItems = useMemo(
-    () => items.filter(item => matchesActiveFilter(item, nav, kindFilter, searchInput)),
-    [items, kindFilter, nav, searchInput],
-  )
+  const filteredItems = useMemo(() => {
+    if (isScopeSettled && !trimmedSearch) return items
+    return items.filter(item => matchesActiveFilter(item, nav, kindFilter, trimmedSearch))
+  }, [isScopeSettled, items, kindFilter, nav, trimmedSearch])
 
   // Restore exact reading anchor after viewMode / selectionMode toggle or top-inserted inbound item!
   useLayoutEffect(() => {
@@ -667,12 +679,15 @@ export function DesktopApp() {
   )
 
   const visibleSelectedItems = useMemo(
-    () => filteredItems.filter(i => selectedIds.has(i.id)),
+    () => (selectedIds.size === 0 ? EMPTY_ITEMS : filteredItems.filter(i => selectedIds.has(i.id))),
     [filteredItems, selectedIds],
   )
 
   const visibleSelectedSet = useMemo(
-    () => new Set(visibleSelectedItems.map(i => i.id)),
+    () =>
+      visibleSelectedItems.length === 0
+        ? EMPTY_ID_SET
+        : new Set(visibleSelectedItems.map(i => i.id)),
     [visibleSelectedItems],
   )
 

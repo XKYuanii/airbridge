@@ -4,6 +4,7 @@ import {
   apiFetch,
   copyTextCrossContext,
   formatError,
+  invalidateApiBaseCache,
   issueShortcutToken,
   patchSettingsQueued,
   TRADITIONAL_PALETTES,
@@ -18,6 +19,7 @@ import {
   isTauriDesktop,
   openSaveDir,
   pickSaveDir,
+  refreshRuntimeInfo,
   setAutostart,
 } from '../desktop'
 import { Icon } from '../icons'
@@ -268,6 +270,10 @@ export function SettingsPane({
         patch.listen_lan !== undefined ||
         patch.port !== undefined ||
         patch.tailscale_domain !== undefined
+      if (patch.port !== undefined) {
+        invalidateApiBaseCache()
+        await refreshRuntimeInfo().catch(() => {})
+      }
       if (networkTouched) {
         await onStatusReload()
         await loadDeviceAndGuide()

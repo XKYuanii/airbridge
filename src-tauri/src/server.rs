@@ -136,6 +136,7 @@ impl ServerController {
                 .map_err(|e| format!("无法绑定本地传输端口：{e}"))?,
         };
         let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        crate::mdns::invalidate_lan_ip_cache();
         let lan_ips = crate::mdns::detect_lan_ipv4s();
 
         // Manage mDNS advertisement
@@ -165,6 +166,7 @@ impl ServerController {
                 listener,
                 router.into_make_service_with_connect_info::<SocketAddr>(),
             )
+            .tcp_nodelay(true)
             .with_graceful_shutdown(async {
                 let _ = rx.await;
             })
@@ -2293,35 +2295,83 @@ async fn api_transfer_preview(
     let _ = authenticate_or_local(&state, Some(peer), &headers)?;
     let item = state
         .db
-        .get_transfer(&id)
+        .get_transfer_row_only(&id)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
         .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "文件不存在"))?;
 
-    if q.get("size").map(String::as_str) == Some("thumb") {
-        let thumb_png = state.engine.thumb_path_for(&item.sha256);
-        if thumb_png.exists() {
-            return stream_file_response(&thumb_png, "thumb.png", "image/png", &headers, false)
-                .await
-                .map_err(|e| json_err(StatusCode::NOT_FOUND, &e));
+    let is_thumb = q.get("size").map(String::as_str) == Some("thumb");
+    let etag_val = if is_thumb {
+        format!("\"{}-sm\"", item.sha256)
+    } else {
+        format!("\"{}-pv\"", item.sha256)
+    };
+
+    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        if inm.trim() == etag_val {
+            let mut not_mod = StatusCode::NOT_MODIFIED.into_response();
+            let h = not_mod.headers_mut();
+            h.insert(header::ETAG, etag_val.parse().unwrap());
+            h.insert(
+                header::CACHE_CONTROL,
+                "private, max-age=86400, immutable".parse().unwrap(),
+            );
+            return Ok(not_mod);
         }
     }
 
-    let preview_png = state.engine.preview_path_for(&item.sha256);
-    if preview_png.exists() {
-        return stream_file_response(&preview_png, "preview.png", "image/png", &headers, false)
+    let mut resp = if is_thumb {
+        let thumb_png = state.engine.thumb_path_for(&item.sha256);
+        if thumb_png.exists() {
+            stream_file_response(&thumb_png, "thumb.png", "image/png", &headers, false)
+                .await
+                .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))?
+        } else {
+            let preview_png = state.engine.preview_path_for(&item.sha256);
+            if preview_png.exists() {
+                stream_file_response(&preview_png, "preview.png", "image/png", &headers, false)
+                    .await
+                    .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))?
+            } else {
+                stream_file_response(
+                    Path::new(&item.stored_path),
+                    &item.name,
+                    &item.mime_type,
+                    &headers,
+                    false,
+                )
+                .await
+                .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))?
+            }
+        }
+    } else {
+        let preview_png = state.engine.preview_path_for(&item.sha256);
+        if preview_png.exists() {
+            stream_file_response(&preview_png, "preview.png", "image/png", &headers, false)
+                .await
+                .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))?
+        } else {
+            stream_file_response(
+                Path::new(&item.stored_path),
+                &item.name,
+                &item.mime_type,
+                &headers,
+                false,
+            )
             .await
-            .map_err(|e| json_err(StatusCode::NOT_FOUND, &e));
-    }
+            .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))?
+        }
+    };
 
-    stream_file_response(
-        Path::new(&item.stored_path),
-        &item.name,
-        &item.mime_type,
-        &headers,
-        false,
-    )
-    .await
-    .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))
+    // Previews & thumbnails are content-addressed by SHA-256 — allow Blink in-memory decoded bitmap cache!
+    let h = resp.headers_mut();
+    if let Ok(ev) = etag_val.parse() {
+        h.insert(header::ETAG, ev);
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        "private, max-age=86400, immutable".parse().unwrap(),
+    );
+    Ok(resp)
 }
 
 pub async fn stream_file_response(
@@ -2374,7 +2424,7 @@ pub async fn stream_file_response(
             f.seek(std::io::SeekFrom::Start(start))
                 .await
                 .map_err(|e| e.to_string())?;
-            let stream = ReaderStream::with_capacity(f.take(chunk_len), 64 * 1024);
+            let stream = ReaderStream::with_capacity(f.take(chunk_len), 256 * 1024);
             return Ok((
                 StatusCode::PARTIAL_CONTENT,
                 [
@@ -2396,7 +2446,7 @@ pub async fn stream_file_response(
     let f = tokio::fs::File::open(file_path)
         .await
         .map_err(|e| e.to_string())?;
-    let stream = ReaderStream::with_capacity(f, 64 * 1024);
+    let stream = ReaderStream::with_capacity(f, 256 * 1024);
     Ok((
         StatusCode::OK,
         [
@@ -2456,9 +2506,18 @@ async fn serve_frontend(
         rel
     };
 
+    let immutable_asset = asset_key.starts_with("assets/");
+
     if let Some(lookup) = &state.asset_lookup {
         if let Some((bytes, mime)) = lookup(asset_key).or_else(|| lookup("index.html")) {
-            return ([(header::CONTENT_TYPE, mime)], bytes).into_response();
+            let mut r = ([(header::CONTENT_TYPE, mime)], bytes).into_response();
+            if immutable_asset {
+                r.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    "public, max-age=31536000, immutable".parse().unwrap(),
+                );
+            }
+            return r;
         }
     }
 
@@ -2493,7 +2552,14 @@ async fn serve_frontend(
                 .first_or_octet_stream()
                 .essence_str()
                 .to_string();
-            ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+            let mut r = ([(header::CONTENT_TYPE, mime)], bytes).into_response();
+            if immutable_asset && candidate.file_name().and_then(|s| s.to_str()) != Some("index.html") {
+                r.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    "public, max-age=31536000, immutable".parse().unwrap(),
+                );
+            }
+            r
         }
         Err(_) => (StatusCode::NOT_FOUND, "页面资源未找到").into_response(),
     }

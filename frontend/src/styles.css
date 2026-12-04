@@ -270,7 +270,7 @@ html, body, #root {
 }
 
 body.desktop-mode {
-  background: transparent;
+  background: var(--bg-shell);
   overflow: hidden;
 }
 
@@ -356,6 +356,7 @@ button:disabled {
   flex-direction: column;
   padding: 11px 8px 9px;
   min-width: 0;
+  contain: layout style;
 }
 
 .sidebar-brand {
@@ -870,6 +871,7 @@ button:disabled {
   background: var(--bg-toolbar);
   border-bottom: 1px solid var(--hairline);
   flex: none;
+  contain: layout style;
 }
 
 .quick-send-input-wrap {
@@ -981,6 +983,7 @@ button:disabled {
   gap: 6px;
   cursor: default;
   position: relative;
+  contain: layout style;
   transition: border-color 0.1s ease, background-color 0.1s ease;
 }
 
@@ -1178,8 +1181,23 @@ button:disabled {
   overflow: hidden;
 }
 
-.finder-table tr:last-child td {
+.finder-row.last-row td {
   border-bottom: 0;
+}
+
+.virtual-list-stage {
+  position: relative;
+  overflow: hidden;
+  contain: layout paint;
+}
+
+.virtual-grid-stage {
+  position: relative;
+  contain: layout;
+}
+
+.finder-row {
+  contain: layout style;
 }
 
 .finder-row:hover {

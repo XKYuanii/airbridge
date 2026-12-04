@@ -633,7 +633,7 @@ impl TransferEngine {
         let mut hasher = Sha256::new();
         let mut total_bytes: u64 = 0;
         let mut head = Vec::with_capacity(512);
-        let mut buf = vec![0u8; 128 * 1024];
+        let mut buf = vec![0u8; 256 * 1024];
 
         let stream_res: Result<(), String> = async {
             loop {

@@ -45,6 +45,8 @@ export type IconName =
   | 'sidebarRight'
   | 'checkSquare'
 
+const iconElementCache = new Map<string, React.ReactElement>()
+
 export function Icon({
   name,
   size = 17,
@@ -53,7 +55,20 @@ export function Icon({
   name: IconName
   size?: number
   className?: string
-}) {
+}): React.ReactElement {
+  const cacheKey = `${name}|${size}|${className || ''}`
+  const hit = iconElementCache.get(cacheKey)
+  if (hit) return hit
+  const created = renderIconSvg(name, size, className)
+  iconElementCache.set(cacheKey, created)
+  return created
+}
+
+function renderIconSvg(
+  name: IconName,
+  size: number,
+  className?: string,
+): React.ReactElement {
   const p = {
     width: size,
     height: size,

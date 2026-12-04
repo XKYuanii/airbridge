@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 static NEXT_MIRROR_OP_SEQ: AtomicI64 = AtomicI64::new(1);
@@ -19,6 +19,7 @@ fn next_op_seq() -> i64 {
 
 pub struct Database {
     conn: Mutex<Connection>,
+    settings_cache: RwLock<Option<AppSettings>>,
     pub data_dir: PathBuf,
     default_save_dir: String,
 }
@@ -50,9 +51,14 @@ impl Database {
         std::fs::create_dir_all(data_dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
         let db_path = data_dir.join("airbridge.sqlite3");
         let conn = Connection::open(&db_path).map_err(|e| format!("无法打开数据库：{e}"))?;
+        conn.set_prepared_statement_cache_capacity(64);
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = 134217728;
+             PRAGMA cache_size = -16384;
+             PRAGMA wal_autocheckpoint = 1000;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
 
@@ -164,13 +170,20 @@ impl Database {
         if !has_pm_seq {
             let _ = conn.execute("ALTER TABLE pending_mirror_deletes ADD COLUMN op_seq INTEGER NOT NULL DEFAULT 0", []);
         }
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_transfers_archived ON transfers(archived_at, created_at DESC)", [])
-            .map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_transfers_archived ON transfers(archived_at, created_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_transfers_active_cursor ON transfers(pinned DESC, created_at DESC, id DESC) WHERE archived_at IS NULL;
+             CREATE INDEX IF NOT EXISTS idx_transfers_active_dir_cursor ON transfers(direction, pinned DESC, created_at DESC, id DESC) WHERE archived_at IS NULL;
+             CREATE INDEX IF NOT EXISTS idx_transfers_archived_cursor ON transfers(pinned DESC, created_at DESC, id DESC) WHERE archived_at IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_transfers_active_ack ON transfers(direction, acknowledged_at) WHERE archived_at IS NULL;",
+        )
+        .map_err(|e| e.to_string())?;
         // A previous process may have exited after committing a delete.
         let _ = Self::clean_pending_blobs(&conn);
 
         let db = Self {
             conn: Mutex::new(conn),
+            settings_cache: RwLock::new(None),
             data_dir: data_dir.to_path_buf(),
             default_save_dir: default_save_dir.to_string_lossy().into_owned(),
         };
@@ -180,6 +193,12 @@ impl Database {
     }
 
     pub fn get_settings(&self) -> Result<AppSettings, String> {
+        if let Ok(guard) = self.settings_cache.read() {
+            if let Some(ref cached) = *guard {
+                return Ok(cached.clone());
+            }
+        }
+
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
         let raw: Option<String> = conn
             .query_row(
@@ -192,6 +211,10 @@ impl Database {
 
         if let Some(json_str) = raw {
             if let Ok(parsed) = serde_json::from_str::<AppSettings>(&json_str) {
+                drop(conn);
+                if let Ok(mut w) = self.settings_cache.write() {
+                    *w = Some(parsed.clone());
+                }
                 return Ok(parsed);
             }
         }
@@ -216,6 +239,10 @@ impl Database {
             params![serialized],
         )
         .map_err(|e| e.to_string())?;
+        drop(conn);
+        if let Ok(mut w) = self.settings_cache.write() {
+            *w = Some(defaults.clone());
+        }
         Ok(defaults)
     }
 
@@ -227,6 +254,9 @@ impl Database {
             params![serialized],
         )
         .map_err(|e| e.to_string())?;
+        if let Ok(mut w) = self.settings_cache.write() {
+            *w = Some(settings.clone());
+        }
         Ok(())
     }
 
@@ -500,20 +530,23 @@ impl Database {
         Ok(())
     }
 
-    pub fn get_transfer(&self, id: &str) -> Result<Option<TransferItem>, String> {
-        let mut opt = {
-            let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-            conn.query_row(
+    pub fn get_transfer_row_only(&self, id: &str) -> Result<Option<TransferItem>, String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut stmt = conn
+            .prepare_cached(
                 "SELECT id, direction, kind, name, mime_type, size_bytes, sha256, stored_path,
                         exported_path, has_preview, text_preview, image_width, image_height,
                         device_id, device_name, channel, acknowledged_at, pinned, rotation_deg, created_at, archived_at
                  FROM transfers WHERE id = ?1",
-                params![id],
-                Self::map_transfer_row,
             )
+            .map_err(|e| e.to_string())?;
+        stmt.query_row(params![id], Self::map_transfer_row)
             .optional()
-            .map_err(|e| e.to_string())?
-        };
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_transfer(&self, id: &str) -> Result<Option<TransferItem>, String> {
+        let mut opt = self.get_transfer_row_only(id)?;
         if let Some(ref mut it) = opt {
             Self::hydrate_inline_text(it);
         }
@@ -695,7 +728,7 @@ impl Database {
         bind_vals.push((if cursor.is_some() { 0 } else { offset } as i64).into());
 
         let mut list = {
-            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(rusqlite::params_from_iter(bind_vals), Self::map_transfer_row)
                 .map_err(|e| e.to_string())?;
@@ -1111,13 +1144,17 @@ impl Database {
 
     pub fn counts(&self) -> Result<(usize, usize, usize, usize), String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-        conn.query_row("SELECT
-            COUNT(*) FILTER (WHERE archived_at IS NULL),
-            COUNT(*) FILTER (WHERE archived_at IS NULL AND direction = 'inbound'),
-            COUNT(*) FILTER (WHERE archived_at IS NULL AND direction = 'outbound' AND acknowledged_at IS NULL),
-            COUNT(archived_at) FROM transfers", [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        ).map_err(|e| e.to_string())
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT
+                    (SELECT COUNT(*) FROM transfers WHERE archived_at IS NULL),
+                    (SELECT COUNT(*) FROM transfers WHERE archived_at IS NULL AND direction = 'inbound'),
+                    (SELECT COUNT(*) FROM transfers WHERE archived_at IS NULL AND direction = 'outbound' AND acknowledged_at IS NULL),
+                    (SELECT COUNT(*) FROM transfers WHERE archived_at IS NOT NULL)",
+            )
+            .map_err(|e| e.to_string())?;
+        stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .map_err(|e| e.to_string())
     }
 
     fn hydrate_inline_text(item: &mut TransferItem) {

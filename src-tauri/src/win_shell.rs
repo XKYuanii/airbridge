@@ -24,8 +24,7 @@ use windows::Win32::Storage::FileSystem::{
     MOVEFILE_WRITE_THROUGH,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMSBT_MAINWINDOW, DWMWCP_ROUND,
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, BITMAPINFOHEADER, BI_RGB, MONITORINFO,
@@ -245,15 +244,9 @@ pub fn apply_apple_like_window_style(hwnd_raw: isize, is_capsule: bool) {
             &corner as *const _ as *const _,
             size_of::<u32>() as u32,
         );
-        if !is_capsule {
-            let backdrop = DWMSBT_MAINWINDOW.0 as u32;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                &backdrop as *const _ as *const _,
-                size_of::<u32>() as u32,
-            );
-        } else {
+        // Opaque DWM rounded window on both main & capsule: enables WebView2 DirectComposition hardware
+        // independent-flip path without per-pixel premultiplied alpha blending or hidden Mica backdrop blur!
+        if is_capsule {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let _ = SetWindowLongPtrW(
                 hwnd,
