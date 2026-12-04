@@ -4,6 +4,7 @@ use image::ImageReader;
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast;
@@ -18,6 +19,8 @@ pub const OUTBOX_MIRROR_SUBDIR: &str = "发往手机";
 pub struct TransferEngine {
     pub db: Arc<Database>,
     blob_commit: tokio::sync::Mutex<()>,
+    mirror_commit_gate: std::sync::Mutex<()>,
+    migration_gen: AtomicU64,
     pub events: broadcast::Sender<RealtimeEvent>,
     pub on_inbound_hooks: Option<Arc<dyn Fn(TransferItem) + Send + Sync>>,
 }
@@ -192,9 +195,21 @@ impl TransferEngine {
     ) -> Self {
         Self {
             db,
-            blob_commit: tokio::sync::Mutex::new(()),            events,
+            blob_commit: tokio::sync::Mutex::new(()),
+            mirror_commit_gate: std::sync::Mutex::new(()),
+            migration_gen: AtomicU64::new(0),
+            events,
             on_inbound_hooks,
         }
+    }
+
+    pub fn bump_migration_gen(&self) -> u64 {
+        let _gate = self.mirror_commit_gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.migration_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn current_migration_gen(&self) -> u64 {
+        self.migration_gen.load(Ordering::SeqCst)
     }
 
     // Uploads stage independently. Publishing a blob and its reference must exclude deletion.
@@ -249,9 +264,18 @@ impl TransferEngine {
     }
 
     pub async fn ensure_outbound_mirror_for_item(&self, item: &TransferItem) -> Option<String> {
+        self.ensure_outbound_mirror_for_item_with_gen(item, None).await
+    }
+
+    pub async fn ensure_outbound_mirror_for_item_with_gen(
+        &self,
+        item: &TransferItem,
+        pinned_gen: Option<u64>,
+    ) -> Option<String> {
         if item.direction != "outbound" || item.archived_at.is_some() {
             return item.exported_path.clone();
         }
+        let gen_at_start = pinned_gen.unwrap_or_else(|| self.current_migration_gen());
         let settings = self.db.get_settings().ok()?;
         if !settings.auto_save_files || settings.save_dir.trim().is_empty() {
             return None;
@@ -273,38 +297,154 @@ impl TransferEngine {
         } else {
             clean_base
         };
-        let created = self
+        let (created, staged_fid) = self
             .export_to_explicit_root(blob_path, &mirror_name, "outbound", Path::new(&target_save_root))
             .await?;
-        let created_fid = crate::win_shell::win32_file_identity(Path::new(&created)).map(|(fid, _)| fid);
 
-        // Re-verify settings haven't switched save_dir or turned off auto_save while copying, and CAS record!
-        let still_same_target = self
-            .db
-            .get_settings()
-            .map(|s| s.auto_save_files && s.save_dir.trim() == target_save_root)
-            .unwrap_or(false);
-        if !still_same_target {
-            let _ = tokio::fs::remove_file(&created).await;
+        self.commit_or_rollback_outbound_mirror(
+            item,
+            &target_save_root,
+            gen_at_start,
+            created,
+            staged_fid,
+        )
+        .await
+    }
+
+    /// Atomically verifies `migration_gen` + `save_dir` + active row state under `mirror_commit_gate`,
+    /// retiring any old mirror in the same SQLite transaction, or rolling back `created` strictly via
+    /// single-handle identity + size + SHA-256 verification (NEVER raw `remove_file`)!
+    pub async fn commit_or_rollback_outbound_mirror(
+        &self,
+        item: &TransferItem,
+        target_save_root: &str,
+        expected_gen: u64,
+        created: String,
+        staged_fid: Option<String>,
+    ) -> Option<String> {
+        let committed = {
+            let _gate = self.mirror_commit_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let gen_ok = self.migration_gen.load(Ordering::SeqCst) == expected_gen;
+            let still_same_target = gen_ok
+                && self
+                    .db
+                    .get_settings()
+                    .map(|s| s.auto_save_files && s.save_dir.trim() == target_save_root)
+                    .unwrap_or(false);
+            if still_same_target {
+                self.db
+                    .set_transfer_exported_path_cas_retiring_old(
+                        &item.id,
+                        item.exported_path.as_deref(),
+                        Some(&created),
+                        staged_fid.as_deref(),
+                        item.size_bytes,
+                        &item.sha256,
+                    )
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        };
+
+        if committed {
+            self.db.flush_pending_mirrors();
+            Some(created)
+        } else {
+            // Safe verified rollback: preserves `created` if user or SMB client already edited/replaced it,
+            // and persists retry in SQLite if temporarily locked!
+            self.db.queue_mirror_cleanup(
+                &created,
+                item.size_bytes,
+                Some(&item.sha256),
+                staged_fid.as_deref(),
+            );
+            None
+        }
+    }
+
+    pub async fn export_inbound_for_item(&self, item: &TransferItem) -> Option<String> {
+        if item.direction != "inbound" || item.archived_at.is_some() {
+            return item.exported_path.clone();
+        }
+        let gen_at_start = self.current_migration_gen();
+        let settings = self.db.get_settings().ok()?;
+        if !settings.auto_save_files || settings.save_dir.trim().is_empty() {
             return None;
         }
+        let target_save_root = settings.save_dir.trim().to_string();
+        let blob_path = Path::new(&item.stored_path);
+        if !blob_path.exists() {
+            return None;
+        }
+        let (created, staged_fid) = self
+            .export_to_explicit_root(blob_path, &item.name, "inbound", Path::new(&target_save_root))
+            .await?;
 
-        match self.db.set_transfer_exported_path_cas(
-            &item.id,
-            item.exported_path.as_deref(),
-            Some(&created),
-            created_fid.as_deref(),
-        ) {
-            Ok(true) => Some(created),
-            _ => {
-                // Record was archived, deleted, or concurrently updated while copying — clean up staged mirror!
-                let _ = tokio::fs::remove_file(&created).await;
-                None
+        self.commit_or_rollback_inbound_export(
+            item,
+            &target_save_root,
+            gen_at_start,
+            created,
+            staged_fid,
+        )
+        .await
+    }
+
+    pub async fn commit_or_rollback_inbound_export(
+        &self,
+        item: &TransferItem,
+        target_save_root: &str,
+        expected_gen: u64,
+        created: String,
+        staged_fid: Option<String>,
+    ) -> Option<String> {
+        let committed = {
+            let _gate = self.mirror_commit_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let gen_ok = self.migration_gen.load(Ordering::SeqCst) == expected_gen;
+            let still_same_target = gen_ok
+                && self
+                    .db
+                    .get_settings()
+                    .map(|s| s.auto_save_files && s.save_dir.trim() == target_save_root)
+                    .unwrap_or(false);
+            if still_same_target {
+                self.db
+                    .set_transfer_exported_path_cas(
+                        &item.id,
+                        item.exported_path.as_deref(),
+                        Some(&created),
+                        staged_fid.as_deref(),
+                    )
+                    .unwrap_or(false)
+            } else {
+                false
             }
+        };
+
+        if committed {
+            Some(created)
+        } else {
+            let root_buf = PathBuf::from(target_save_root);
+            let created_buf = PathBuf::from(&created);
+            let exp_size = item.size_bytes;
+            let exp_sha = item.sha256.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::win_shell::delete_verified_in_parent_single_handle(
+                    &created_buf,
+                    Some(&root_buf),
+                    Some(exp_size),
+                    Some(&exp_sha),
+                    staged_fid.as_deref(),
+                );
+            })
+            .await;
+            None
         }
     }
 
     pub async fn sync_outbound_mirrors(&self) {
+        let my_gen = self.bump_migration_gen();
         let Ok(settings) = self.db.get_settings() else {
             return;
         };
@@ -312,45 +452,47 @@ impl TransferEngine {
             return;
         };
         if !settings.auto_save_files || settings.save_dir.trim().is_empty() {
-            for (item, exp_fid) in active_outbound {
+            for (item, _exp_fid) in active_outbound {
+                if self.migration_gen.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
                 if let Some(old_exp) = item.exported_path.as_deref() {
-                    if self
-                        .db
-                        .set_transfer_exported_path_cas(&item.id, Some(old_exp), None, None)
-                        .unwrap_or(false)
-                    {
-                        self.db.queue_mirror_cleanup(
-                            old_exp,
-                            item.size_bytes,
-                            Some(&item.sha256),
-                            exp_fid.as_deref(),
-                        );
+                    let retired = {
+                        let _gate = self.mirror_commit_gate.lock().unwrap_or_else(|e| e.into_inner());
+                        if self.migration_gen.load(Ordering::SeqCst) != my_gen {
+                            return;
+                        }
+                        self.db
+                            .set_transfer_exported_path_cas_retiring_old(
+                                &item.id,
+                                Some(old_exp),
+                                None,
+                                None,
+                                item.size_bytes,
+                                &item.sha256,
+                            )
+                            .unwrap_or(false)
+                    };
+                    if retired {
+                        self.db.flush_pending_mirrors();
                     }
                 }
             }
             return;
         }
         let target_dir = PathBuf::from(settings.save_dir.trim()).join(OUTBOX_MIRROR_SUBDIR);
-        for (item, exp_fid) in active_outbound {
-            let old_exp = item.exported_path.clone();
-            let already_valid = old_exp.as_deref().is_some_and(|p| {
+        for (item, _exp_fid) in active_outbound {
+            if self.migration_gen.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+            let already_valid = item.exported_path.as_deref().is_some_and(|p| {
                 Self::is_valid_independent_mirror(Path::new(p), &target_dir, Path::new(&item.stored_path))
             });
             if already_valid {
                 continue;
             }
-            if let Some(new_exp) = self.ensure_outbound_mirror_for_item(&item).await {
-                if let Some(old) = old_exp {
-                    if old != new_exp {
-                        self.db.queue_mirror_cleanup(
-                            &old,
-                            item.size_bytes,
-                            Some(&item.sha256),
-                            exp_fid.as_deref(),
-                        );
-                    }
-                }
-            }
+            // `ensure_outbound_mirror_for_item_with_gen` atomically updates `exported_path` and retires any old mirror in one transaction!
+            let _ = self.ensure_outbound_mirror_for_item_with_gen(&item, Some(my_gen)).await;
         }
     }
 
@@ -615,22 +757,9 @@ impl TransferEngine {
             None
         };
 
-        let exported_path = self
-            .export_to_save_dir(&temp_path, &clean_name, &meta.direction)
-            .await;
-
         let guard = self.blob_commit.lock().await;
         if let Some(existing) = self.db.get_transfer(&transfer_id)? {
             let _ = tokio::fs::remove_file(&temp_path).await;
-            if let Some(ref exp) = exported_path {
-                let exp_fid = crate::win_shell::win32_file_identity(Path::new(exp)).map(|(fid, _)| fid);
-                self.db.queue_mirror_cleanup(
-                    exp,
-                    total_bytes as i64,
-                    Some(&actual_sha),
-                    exp_fid.as_deref(),
-                );
-            }
             if constant_time_eq(&existing.sha256, &actual_sha) {
                 return Ok((existing, true));
             } else {
@@ -654,7 +783,7 @@ impl TransferEngine {
         }
 
         let text_content = if matches!(kind.as_str(), "text" | "code") { small_text } else { None };
-        let item = TransferItem {
+        let mut item = TransferItem {
             text_content,
             id: transfer_id,
             direction: meta.direction.clone(),
@@ -664,7 +793,7 @@ impl TransferEngine {
             size_bytes: total_bytes as i64,
             sha256: actual_sha,
             stored_path: blob_path.to_string_lossy().into_owned(),
-            exported_path,
+            exported_path: None,
             has_preview,
             text_preview,
             image_width,
@@ -681,6 +810,17 @@ impl TransferEngine {
 
         self.db.insert_transfer(&item)?;
         drop(guard);
+
+        // Unified post-commit export/mirror with CAS writeback & save_dir verification!
+        let exported = if meta.direction == "outbound" {
+            self.ensure_outbound_mirror_for_item(&item).await
+        } else {
+            self.export_inbound_for_item(&item).await
+        };
+        if let Some(exp) = exported {
+            item.exported_path = Some(exp);
+        }
+
         let _ = self.events.send(RealtimeEvent::TransferAdded(item.clone()));
 
         if meta.direction == "inbound" {
@@ -727,23 +867,13 @@ impl TransferEngine {
         Ok(item)
     }
 
-    async fn export_to_save_dir(&self, blob_path: &Path, clean_name: &str, direction: &str) -> Option<String> {
-        let settings = self.db.get_settings().ok()?;
-        if !settings.auto_save_files || settings.save_dir.trim().is_empty() {
-            return None;
-        }
-        let root_dir = PathBuf::from(settings.save_dir.trim());
-        self.export_to_explicit_root(blob_path, clean_name, direction, &root_dir)
-            .await
-    }
-
-    async fn export_to_explicit_root(
+    pub async fn export_to_explicit_root(
         &self,
         blob_path: &Path,
         clean_name: &str,
         direction: &str,
         root_dir: &Path,
-    ) -> Option<String> {
+    ) -> Option<(String, Option<String>)> {
         let save_dir = if direction == "outbound" {
             root_dir.join(OUTBOX_MIRROR_SUBDIR)
         } else {
@@ -765,11 +895,12 @@ impl TransferEngine {
         let src_owned = blob_path.to_path_buf();
         let clean_owned = clean_name.to_string();
 
-        // Stage complete copy in target volume first, then publish atomically without overwriting existing files!
+        // Stage complete copy in target volume first, capture its exact Win32 file identity BEFORE publishing,
+        // then publish atomically without overwriting existing files!
         tokio::task::spawn_blocking(move || {
             let mut src_file = std::fs::File::open(&src_owned).ok()?;
             let stage_tmp = save_dir.join(format!(".airbridge-stage-{}.tmp", Uuid::new_v4()));
-            {
+            let staged_fid = {
                 let mut tmp_out = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -780,7 +911,8 @@ impl TransferEngine {
                     let _ = std::fs::remove_file(&stage_tmp);
                     return None;
                 }
-            }
+                crate::win_shell::win32_file_identity_from_file(&tmp_out).map(|(fid, _)| fid)
+            };
 
             let mut idx = 1u64;
             let published = loop {
@@ -793,44 +925,22 @@ impl TransferEngine {
                     }
                 };
                 let target = save_dir.join(candidate_name);
-                // `hard_link` from our own staged temp copy on the same volume is atomic and never overwrites `target`;
-                // once `stage_tmp` is removed below, `target` has link count = 1 (completely independent of `blobs/`!).
-                match std::fs::hard_link(&stage_tmp, &target) {
-                    Ok(()) => break Some(target.to_string_lossy().into_owned()),
+                // `atomic_move_no_overwrite` (`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`) atomically renames
+                // the fully-written `stage_tmp` to `target` on NTFS, SMB, exFAT, and FAT32 alike — zero partial files!
+                match crate::win_shell::atomic_move_no_overwrite(&stage_tmp, &target) {
+                    Ok(()) => {
+                        let final_fid = staged_fid.or_else(|| {
+                            crate::win_shell::win32_file_identity(&target).map(|(fid, _)| fid)
+                        });
+                        break Some((target.to_string_lossy().into_owned(), final_fid));
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                         idx = match idx.checked_add(1) {
                             Some(n) => n,
                             None => break None,
                         };
                     }
-                    Err(_) => {
-                        // Fallback for filesystems without hardlink support (e.g. exFAT / FAT32)
-                        match std::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&target)
-                        {
-                            Ok(mut dst_file) => {
-                                if let Ok(mut staged_in) = std::fs::File::open(&stage_tmp) {
-                                    if std::io::copy(&mut staged_in, &mut dst_file).is_ok()
-                                        && dst_file.sync_data().is_ok()
-                                    {
-                                        break Some(target.to_string_lossy().into_owned());
-                                    }
-                                }
-                                drop(dst_file);
-                                let _ = std::fs::remove_file(&target);
-                                break None;
-                            }
-                            Err(e2) if e2.kind() == std::io::ErrorKind::AlreadyExists => {
-                                idx = match idx.checked_add(1) {
-                                    Some(n) => n,
-                                    None => break None,
-                                };
-                            }
-                            Err(_) => break None,
-                        }
-                    }
+                    Err(_) => break None,
                 }
             };
             let _ = std::fs::remove_file(&stage_tmp);

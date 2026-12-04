@@ -128,27 +128,45 @@ fn acquire_single_instance(
         // `bInitialOwner = true`: the primary instance actually owns the mutex until process exit!
         let mutex = CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            let (old_pid, running_exe) = std::fs::read_to_string(&pid_marker_path)
+            let legacy_exe = std::fs::read_to_string(&marker_path)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let parsed_instance = std::fs::read_to_string(&pid_marker_path)
                 .ok()
                 .and_then(|raw| {
                     let mut lines = raw.lines();
-                    let pid = lines.next()?.trim().parse::<u32>().ok();
+                    let pid = lines.next()?.trim().parse::<u32>().ok()?;
                     let exe = lines.next().unwrap_or("").trim().to_string();
                     Some((pid, exe))
-                })
-                .unwrap_or_else(|| {
-                    let legacy_exe = std::fs::read_to_string(&marker_path)
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string();
-                    (None, legacy_exe)
                 });
 
-            if !my_exe.is_empty() && !running_exe.is_empty() && running_exe != my_exe {
+            // Verify `running.instance` against BOTH the live OS process image path AND `running.exe_path`!
+            // If an intermediate v1/v2 ran (`legacy_exe != inst_exe`) or the PID exited / was recycled by Windows,
+            // fall back cleanly to `legacy_exe` + mutex handover!
+            let (verified_pid, running_exe) = match parsed_instance {
+                Some((pid, inst_exe))
+                    if pid != 0
+                        && pid != my_pid
+                        && !inst_exe.is_empty()
+                        && (legacy_exe.is_empty() || legacy_exe == inst_exe)
+                        && win_shell::query_process_exe_canonical(pid)
+                            .as_deref()
+                            .is_some_and(|live| live == inst_exe) =>
+                {
+                    (Some(pid), inst_exe)
+                }
+                _ => (None, legacy_exe),
+            };
+
+            let should_handover = !my_exe.is_empty()
+                && (running_exe.is_empty() || running_exe != my_exe);
+
+            if should_handover {
                 // User launched a different version binary (e.g. comparing v1..v5): ask old instance to exit & wait for full OS termination!
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
                 let _ = SetEvent(quit);
-                if let Some(pid) = old_pid.filter(|&p| p != 0 && p != my_pid) {
+                if let Some(pid) = verified_pid {
                     if let Ok(proc_h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
                         let proc_wait = WaitForSingleObject(proc_h, 4500);
                         let _ = CloseHandle(proc_h);
@@ -159,13 +177,36 @@ fn acquire_single_instance(
                             return None;
                         }
                     }
-                }
-                let wait = WaitForSingleObject(mutex, 4500);
-                if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
-                    let _ = CloseHandle(wake);
-                    let _ = CloseHandle(quit);
+                    let wait = WaitForSingleObject(mutex, 4500);
+                    if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+                        let _ = CloseHandle(wake);
+                        let _ = CloseHandle(quit);
+                        let _ = CloseHandle(mutex);
+                        return None;
+                    }
+                } else {
+                    // Legacy v1/v2 did not own the mutex or write PID: close our handle so the kernel object
+                    // is destroyed as soon as v1/v2 exits, then re-create with `bInitialOwner = true`!
                     let _ = CloseHandle(mutex);
-                    return None;
+                    let mut acquired = None;
+                    for _ in 0..90 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        if let Ok(m2) = CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())) {
+                            if GetLastError() != ERROR_ALREADY_EXISTS {
+                                acquired = Some(m2);
+                                break;
+                            }
+                            let _ = CloseHandle(m2);
+                        }
+                    }
+                    let Some(m2) = acquired else {
+                        let _ = CloseHandle(wake);
+                        let _ = CloseHandle(quit);
+                        return None;
+                    };
+                    let _ = std::fs::write(&marker_path, &my_exe);
+                    let _ = std::fs::write(&pid_marker_path, format!("{my_pid}\n{my_exe}\n"));
+                    return Some((SendHandle(m2), SendHandle(wake), SendHandle(quit)));
                 }
             } else {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -585,6 +626,10 @@ pub fn run() {
                 events_tx.clone(),
                 Some(inbound_hook),
             ));
+            let engine_for_boot = engine.clone();
+            tokio_rt().spawn(async move {
+                engine_for_boot.sync_outbound_mirrors().await;
+            });
 
             // Wire Tauri embedded asset resolver so packaged .exe serves /drop PWA with zero external files!
             let resolver_handle = handle.clone();

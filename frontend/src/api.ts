@@ -90,6 +90,7 @@ export interface ServerStatus {
   quick_pull_url: string
   active_devices: number
   paired_devices: number
+  active_total_count: number
   archived_count: number
   inbound_count: number
   outbound_pending_count: number
@@ -239,6 +240,10 @@ export interface TransferQuery {
   q?: string
   limit?: number
   offset?: number
+  after_pinned?: 0 | 1
+  after_created?: string
+  after_id?: string
+  summary?: 0 | 1
   archived?: ArchiveFilter
 }
 
@@ -249,6 +254,9 @@ export function fetchTransfers(query: TransferQuery = {}) {
   }
   return apiFetch<TransferItem[]>(`/api/transfers?${params}`)
 }
+
+export const fetchTransferById = (id: string) =>
+  apiFetch<TransferItem>(`/api/transfers/${encodeURIComponent(id)}`)
 
 export type TransferPatch = Partial<Pick<TransferItem, 'pinned' | 'name'>> & { archived?: boolean }
 export const updateTransfer = (id: string, patch: TransferPatch) =>

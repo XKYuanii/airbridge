@@ -1,9 +1,13 @@
+use crate::db::constant_time_eq;
 use crate::models::TransferItem;
 use image::ImageReader;
+use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::ffi::OsStr;
+use std::io::Read;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{copy_nonoverlapping, null_mut};
@@ -11,10 +15,13 @@ use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 use windows::core::{HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    ERROR_CANCELLED, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_EXISTS, GENERIC_READ, HANDLE, HGLOBAL,
+    HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
-    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    FileDispositionInfo, GetFileInformationByHandle, MoveFileExW, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_INFO, FILE_SHARE_READ,
+    MOVEFILE_WRITE_THROUGH,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -39,7 +46,10 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::System::Ole::{
     IDropSource, CF_DIB, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_MOVE,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
     BHID_DataObject, DROPFILES, FileOpenDialog, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
@@ -385,8 +395,146 @@ pub fn decode_image_with_wic(path: &Path) -> Result<(Vec<u8>, u32, u32), String>
     }
 }
 
-pub fn win32_file_identity(path: &Path) -> Option<(String, u32)> {
-    let file = std::fs::File::open(path).ok()?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirrorCleanupResult {
+    Dequeue,
+    RetryLater,
+}
+
+/// Atomically renames `src` to `dst` without ever overwriting an existing `dst`!
+pub fn atomic_move_no_overwrite(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src_w = to_wide(&src.to_string_lossy());
+    let dst_w = to_wide(&dst.to_string_lossy());
+    unsafe {
+        match MoveFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVEFILE_WRITE_THROUGH,
+        ) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let code = e.code();
+                if code == ERROR_ALREADY_EXISTS.to_hresult() || code == ERROR_FILE_EXISTS.to_hresult() {
+                    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, e.to_string()))
+                } else {
+                    Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+                }
+            }
+        }
+    }
+}
+
+/// Opens `path` ONCE with `GENERIC_READ | DELETE` and `FILE_SHARE_READ` (blocking concurrent writers/renames),
+/// verifies size + Win32 file identity + SHA-256 on that exact handle, and marks `FileDispositionInfo` on the same handle!
+pub fn delete_verified_mirror_single_handle(
+    path: &Path,
+    expected_size: Option<i64>,
+    expected_sha256: Option<&str>,
+    expected_file_id: Option<&str>,
+) -> MirrorCleanupResult {
+    delete_verified_in_parent_single_handle(
+        path,
+        None,
+        expected_size,
+        expected_sha256,
+        expected_file_id,
+    )
+}
+
+pub fn delete_verified_in_parent_single_handle(
+    path: &Path,
+    expected_parent: Option<&Path>,
+    expected_size: Option<i64>,
+    expected_sha256: Option<&str>,
+    expected_file_id: Option<&str>,
+) -> MirrorCleanupResult {
+    // Never delete legacy v2 queue entries that lack content/identity proof!
+    if expected_sha256.is_none() && expected_file_id.is_none() {
+        return MirrorCleanupResult::Dequeue;
+    }
+    if let Some(parent) = expected_parent {
+        if path.parent() != Some(parent) {
+            return MirrorCleanupResult::Dequeue;
+        }
+    }
+
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .access_mode(GENERIC_READ.0 | DELETE.0)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return MirrorCleanupResult::Dequeue,
+        Err(_) => {
+            // File is currently open for write/delete over SMB or local editor -> retry later!
+            return MirrorCleanupResult::RetryLater;
+        }
+    };
+
+    let raw_handle = HANDLE(file.as_raw_handle() as *mut _);
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let info_ok = unsafe { GetFileInformationByHandle(raw_handle, &mut info).is_ok() };
+    if !info_ok {
+        return MirrorCleanupResult::RetryLater;
+    }
+
+    let actual_size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+    if let Some(exp_sz) = expected_size {
+        if actual_size != exp_sz.max(0) as u64 {
+            // User modified size -> preserve user's edited copy!
+            return MirrorCleanupResult::Dequeue;
+        }
+    }
+
+    if let Some(exp_fid) = expected_file_id {
+        let actual_fid = format!(
+            "{:08x}:{:08x}:{:08x}",
+            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+        );
+        if actual_fid != exp_fid {
+            // Replaced by another file -> preserve user's file!
+            return MirrorCleanupResult::Dequeue;
+        }
+    }
+
+    if let Some(exp_sha) = expected_sha256 {
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(_) => return MirrorCleanupResult::RetryLater,
+            }
+        }
+        let actual_sha = hex::encode(hasher.finalize());
+        if !constant_time_eq(&actual_sha, exp_sha) {
+            // User modified content in-place (even same byte size!) -> preserve user's file!
+            return MirrorCleanupResult::Dequeue;
+        }
+    }
+
+    let disp = FILE_DISPOSITION_INFO {
+        DeleteFile: true.into(),
+    };
+    let deleted = unsafe {
+        SetFileInformationByHandle(
+            raw_handle,
+            FileDispositionInfo,
+            &disp as *const _ as *const _,
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+        .is_ok()
+    };
+    if deleted {
+        MirrorCleanupResult::Dequeue
+    } else {
+        MirrorCleanupResult::RetryLater
+    }
+}
+
+pub fn win32_file_identity_from_file(file: &std::fs::File) -> Option<(String, u32)> {
     let handle = HANDLE(file.as_raw_handle() as *mut _);
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe {
@@ -399,6 +547,38 @@ pub fn win32_file_identity(path: &Path) -> Option<(String, u32)> {
         }
     }
     None
+}
+
+pub fn win32_file_identity(path: &Path) -> Option<(String, u32)> {
+    let file = std::fs::File::open(path).ok()?;
+    win32_file_identity_from_file(&file)
+}
+
+/// Queries the canonical lowercase executable path of a live Win32 process `pid`.
+pub fn query_process_exe_canonical(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 2048];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_h,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(proc_h);
+        if !ok || size == 0 {
+            return None;
+        }
+        let raw_str = String::from_utf16_lossy(&buf[..size as usize]);
+        let p = PathBuf::from(raw_str);
+        let canon = p.canonicalize().unwrap_or(p);
+        Some(canon.to_string_lossy().to_ascii_lowercase())
+    }
 }
 
 pub fn ensure_clean_named_file(item: &TransferItem, staging_dir: &Path) -> Result<PathBuf, String> {

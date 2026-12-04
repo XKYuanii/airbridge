@@ -72,7 +72,9 @@ export function SettingsPane({
   const [barkDraft, setBarkDraft] = useState(settings.bark_url)
   const [tailscaleDraft, setTailscaleDraft] = useState(settings.tailscale_domain)
   const [busy, setBusy] = useState(false)
+  const [highlightLanRow, setHighlightLanRow] = useState(false)
   const pairingRef = React.useRef<HTMLDivElement>(null)
+  const lanRowRef = React.useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     if (!pairingPanel) return
@@ -81,6 +83,37 @@ export function SettingsPane({
     })
     return () => window.cancelAnimationFrame(raf)
   }, [pairingPanel])
+
+  useEffect(() => {
+    if (!highlightLanRow) return
+    const t = window.setTimeout(() => setHighlightLanRow(false), 900)
+    return () => window.clearTimeout(t)
+  }, [highlightLanRow])
+
+  // Refresh open pairing QR automatically whenever LAN / Tailscale reachability or endpoint changes!
+  useEffect(() => {
+    if (!pairingPanel) return
+    const canReach = Boolean(status?.listening_lan || settings.tailscale_domain.trim())
+    if (!canReach) return
+    let cancelled = false
+    void fetchQrSvg(pairingPanel.deviceId, pairingPanel.code)
+      .then(svg => {
+        if (!cancelled && svg && svg !== pairingPanel.qrSvg) {
+          setPairingPanel(prev => (prev ? { ...prev, qrSvg: svg } : null))
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [
+    pairingPanel?.code,
+    pairingPanel?.deviceId,
+    pairingPanel?.qrSvg,
+    settings.tailscale_domain,
+    status?.drop_url,
+    status?.listening_lan,
+  ])
 
   useEffect(() => {
     setBarkDraft(settings.bark_url)
@@ -278,7 +311,7 @@ export function SettingsPane({
                 <div className="apple-row">
                   <div className="apple-row-label">
                     <strong className="device-row-title">
-                      <span className={`status-dot ${recentlyActive ? 'ready' : 'waiting'}`} />
+                      {recentlyActive && <span className="status-dot ready" />}
                       {dev.name}
                     </strong>
                     <small>
@@ -297,6 +330,7 @@ export function SettingsPane({
                     <button
                       type="button"
                       className={`btn btn-secondary${isShortcutOpen ? ' active-btn' : ''}`}
+                      aria-expanded={isShortcutOpen}
                       disabled={busy}
                       onClick={() => void handleIssueShortcut(dev)}
                     >
@@ -306,6 +340,7 @@ export function SettingsPane({
                     <button
                       type="button"
                       className={`btn btn-secondary${isPairing ? ' active-btn' : ''}`}
+                      aria-expanded={isPairing}
                       disabled={busy}
                       onClick={() => void handleRefreshPairCode(dev)}
                     >
@@ -358,45 +393,74 @@ export function SettingsPane({
 
                 <SmoothCollapse open={isPairing}>
                   {pairingPanel && isPairing && (
-                    <div ref={pairingRef} className="inline-drawer pairing-drawer">
-                      {pairingPanel.qrSvg ? (
-                        <div className="qr-frame" dangerouslySetInnerHTML={{ __html: pairingPanel.qrSvg }} />
-                      ) : (
-                        <div className="qr-frame qr-fallback">
-                          <span>请在网页端输入配对码</span>
-                        </div>
-                      )}
-                      <div className="pairing-drawer-body">
-                        <div className="pairing-drawer-top">
-                          <div>
-                            <small className="pairing-caption">
-                              {networkReachable
-                                ? `用 iPhone 相机扫码连接「${pairingPanel.title}」，或在网页端输入 6 位码：`
-                                : '当前处于「仅本机模式」，请先开启下方「局域网直连」供手机扫码访问：'}
-                            </small>
-                            <span className="otp-badge">{pairingPanel.code}</span>
+                    <div
+                      ref={pairingRef}
+                      className={`inline-drawer pairing-drawer${!networkReachable ? ' local-only-drawer' : ''}`}
+                    >
+                      {networkReachable ? (
+                        <>
+                          {pairingPanel.qrSvg ? (
+                            <div
+                              className="qr-frame"
+                              dangerouslySetInnerHTML={{ __html: pairingPanel.qrSvg }}
+                            />
+                          ) : (
+                            <div className="qr-frame qr-fallback">
+                              <span>请在网页端输入配对码</span>
+                            </div>
+                          )}
+                          <div className="pairing-drawer-body">
+                            <div className="pairing-drawer-top">
+                              <div>
+                                <small className="pairing-caption">
+                                  用 iPhone 相机扫码连接「{pairingPanel.title}」，或在网页端输入 6 位码：
+                                </small>
+                                <span className="otp-badge">{pairingPanel.code}</span>
+                              </div>
+                            </div>
+                            {pairingPanel.primaryToken && (
+                              <div className="pairing-token-row">
+                                <span>设备凭据已签发（兼容第三方 WebDAV 挂载）</span>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary"
+                                  onClick={() => void copyText(pairingPanel.primaryToken!, '设备凭据')}
+                                >
+                                  复制凭据
+                                </button>
+                              </div>
+                            )}
                           </div>
-                          <button
-                            type="button"
-                            className="subtle-action-btn"
-                            onClick={() => setPairingPanel(null)}
-                          >
-                            完成
-                          </button>
-                        </div>
-                        {pairingPanel.primaryToken && (
-                          <div className="pairing-token-row">
-                            <span>设备凭据已签发（兼容第三方 WebDAV 挂载）</span>
+                        </>
+                      ) : (
+                        <div className="pairing-local-only-bar">
+                          <div>
+                            <strong>当前处于「仅本机模式」，手机暂无法扫码访问</strong>
+                            <small className="pairing-caption">
+                              开启局域网直连后，此处将自动显示「{pairingPanel.title}」的可用配对二维码（配对码 {pairingPanel.code} 已就绪）。
+                            </small>
+                          </div>
+                          <div className="row-btn-cluster">
                             <button
                               type="button"
-                              className="btn btn-secondary"
-                              onClick={() => void copyText(pairingPanel.primaryToken!, '设备凭据')}
+                              className="btn btn-primary"
+                              onClick={() => {
+                                setHighlightLanRow(true)
+                                lanRowRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                              }}
                             >
-                              复制凭据
+                              前往局域网设置
+                            </button>
+                            <button
+                              type="button"
+                              className="subtle-action-btn"
+                              onClick={() => setPairingPanel(null)}
+                            >
+                              收起
                             </button>
                           </div>
-                        )}
-                      </div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </SmoothCollapse>
@@ -554,11 +618,7 @@ export function SettingsPane({
             <SlidingSegmented
               ariaLabel="明暗外观模式"
               value={settings.theme_mode}
-              onChange={mode => {
-                const nextPalette =
-                  settings.palette === 'apple-space' && mode === 'light' ? 'apple-blue' : settings.palette
-                void applyPatch({ theme_mode: mode, palette: nextPalette })
-              }}
+              onChange={mode => void applyPatch({ theme_mode: mode })}
               options={[
                 { value: 'system', label: '自动' },
                 { value: 'light', label: '浅色' },
@@ -582,15 +642,7 @@ export function SettingsPane({
                     aria-label={p.label}
                     aria-pressed={active}
                     className={`swatch-dot-btn${active ? ' active' : ''}`}
-                    onClick={() => {
-                      const nextMode =
-                        p.id === 'apple-space'
-                          ? 'dark'
-                          : settings.palette === 'apple-space' && settings.theme_mode === 'dark'
-                            ? 'light'
-                            : settings.theme_mode
-                      void applyPatch({ palette: p.id, theme_mode: nextMode })
-                    }}
+                    onClick={() => void applyPatch({ palette: p.id })}
                   >
                     <span className="swatch-dot-circle" style={{ background: p.swatch }} />
                     <span>{p.label}</span>
@@ -600,7 +652,10 @@ export function SettingsPane({
             </div>
           </div>
 
-          <div className="apple-row">
+          <div
+            ref={lanRowRef}
+            className={`apple-row${highlightLanRow ? ' row-highlight-flash' : ''}`}
+          >
             <div className="apple-row-label">
               <strong>局域网直连</strong>
               <small>

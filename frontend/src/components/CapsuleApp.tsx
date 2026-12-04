@@ -15,13 +15,11 @@ function applyThemeImmediate(mode?: string, palette?: TraditionalPalette) {
   const mq = window.matchMedia('(prefers-color-scheme: dark)')
   const pal = palette || 'apple-blue'
   const resolved =
-    pal === 'apple-space'
-      ? 'dark'
-      : !mode || mode === 'system'
-        ? mq.matches
-          ? 'dark'
-          : 'light'
-        : mode
+    !mode || mode === 'system'
+      ? mq.matches
+        ? 'dark'
+        : 'light'
+      : mode
   document.documentElement.setAttribute('data-palette', pal)
   document.documentElement.setAttribute('data-theme', resolved)
 }
@@ -113,10 +111,10 @@ export function CapsuleApp() {
   const subHint = copied
     ? payload.kind === 'text'
       ? '可直接 Ctrl+V 粘贴'
-      : '可粘贴或按住图标拖出'
+      : '可粘贴或拖出'
     : payload.kind === 'text'
-      ? '点击查看并复制全文'
-      : '按住图标可拖入桌面或聊天窗口'
+      ? '点击查看全文'
+      : '按住图标可拖出'
 
   return (
     <div

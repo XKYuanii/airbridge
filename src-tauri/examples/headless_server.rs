@@ -35,7 +35,7 @@ async fn main() {
 
     let logger = Arc::new(airbridge::reqlog::RequestLogger::new(&data_dir));
     let state = AppState {
-        db,
+        db: db.clone(),
         engine,
         events: events_tx,
         instance_token,
@@ -46,7 +46,12 @@ async fn main() {
         logger,
     };
 
+    let db_for_port = db.clone();
     let bound_port = controller.start_or_reload(state, false, port).await.unwrap();
+    if let Ok(mut saved) = db_for_port.get_settings() {
+        saved.port = bound_port;
+        let _ = db_for_port.save_settings(&saved);
+    }
     println!("AIRBRIDGE_READY http://127.0.0.1:{bound_port}");
     std::future::pending::<()>().await;
 }

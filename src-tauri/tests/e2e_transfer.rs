@@ -14,6 +14,8 @@ struct TestHarness {
     instance_token: String,
     temp_root: PathBuf,
     save_dir: PathBuf,
+    db: Arc<Database>,
+    engine: Arc<TransferEngine>,
     client: reqwest::Client,
 }
 
@@ -40,8 +42,8 @@ impl TestHarness {
 
         let logger = Arc::new(airbridge::reqlog::RequestLogger::new(&data_dir));
         let state = AppState {
-            db,
-            engine,
+            db: db.clone(),
+            engine: engine.clone(),
             events: events_tx,
             instance_token: instance_token.clone(),
             mdns_host: "test-pc.local".into(),
@@ -57,6 +59,8 @@ impl TestHarness {
             instance_token,
             temp_root,
             save_dir,
+            db,
+            engine,
             client: reqwest::Client::new(),
         }
     }
@@ -911,4 +915,367 @@ async fn e2e_mirror_same_size_edit_protection_and_505_item_migration() {
         .await
         .unwrap();
     assert_eq!(page2.len(), 105);
+}
+
+#[tokio::test]
+async fn e2e_v4_legacy_queue_preservation_and_server_cursor_search() {
+    let h = TestHarness::start().await;
+
+    // 1. Legacy v2 pending_mirror_deletes row (NULL expected_sha256 & NULL expected_file_id) MUST NOT delete user file on startup!
+    let outbox_dir = h.save_dir.join("发往手机");
+    std::fs::create_dir_all(&outbox_dir).unwrap();
+    let legacy_file = outbox_dir.join("legacy-v2-edited.txt");
+    std::fs::write(&legacy_file, "USER_EDITED_16B!").unwrap();
+    {
+        let conn = rusqlite::Connection::open(h.temp_root.join("data").join("airbridge.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT INTO pending_mirror_deletes (mirror_path, expected_size, expected_sha256, expected_file_id)
+             VALUES (?1, 16, NULL, NULL)",
+            [legacy_file.to_string_lossy().to_string()],
+        )
+        .unwrap();
+    }
+    // Re-opening Database runs startup flush_pending_mirrors
+    let reopened = Database::open(&h.temp_root.join("data"), &h.save_dir).unwrap();
+    drop(reopened);
+    assert!(
+        legacy_file.exists(),
+        "legacy v2 queue row without sha256/file_id proof must preserve user file!"
+    );
+
+    // 2. Server-side search/filter & composite cursor pagination across > 350 items (finding unique PDF at item #355)
+    let blob_dir = h.temp_root.join("data").join("blobs").join("bb");
+    std::fs::create_dir_all(&blob_dir).unwrap();
+    let sample_blob = blob_dir.join("doc.bin");
+    std::fs::write(&sample_blob, b"%PDF-1.7 deep").unwrap();
+    let sample_sha = sha256_hex(b"%PDF-1.7 deep");
+
+    {
+        let db = Database::open(&h.temp_root.join("data"), &h.save_dir).unwrap();
+        for idx in 0..355 {
+            let is_target_pdf = idx == 0; // oldest created_at -> item #355 in DESC order!
+            let item = airbridge::models::TransferItem {
+                id: format!("srv-{idx:04}"),
+                direction: if idx % 2 == 0 { "inbound".into() } else { "outbound".into() },
+                kind: if is_target_pdf {
+                    "pdf".into()
+                } else if idx == 1 {
+                    "code".into()
+                } else {
+                    "text".into()
+                },
+                name: if is_target_pdf {
+                    "deep_needle_355.pdf".into()
+                } else {
+                    format!("note_{idx:04}.txt")
+                },
+                mime_type: "application/octet-stream".into(),
+                size_bytes: 13,
+                sha256: sample_sha.clone(),
+                stored_path: sample_blob.to_string_lossy().into_owned(),
+                exported_path: None,
+                has_preview: false,
+                text_preview: Some("needle-preview".into()),
+                text_content: None,
+                image_width: None,
+                image_height: None,
+                device_id: None,
+                device_name: None,
+                channel: "pwa".into(),
+                acknowledged_at: None,
+                archived_at: None,
+                pinned: false,
+                rotation_deg: 0,
+                created_at: format!("2026-12-04T01:{:02}:{:02}.000Z", idx / 60, idx % 60),
+            };
+            db.insert_transfer(&item).unwrap();
+        }
+    }
+
+    let st: serde_json::Value = h
+        .client
+        .get(format!("{}/api/status", h.base_url))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["active_total_count"], 355);
+
+    // Querying kind=pdf finds the needle even though it's #355 globally!
+    let pdfs: Vec<serde_json::Value> = h
+        .client
+        .get(format!("{}/api/transfers?kind=pdf&limit=350", h.base_url))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pdfs.len(), 1);
+    assert_eq!(pdfs[0]["name"], "deep_needle_355.pdf");
+
+    // Composite cursor pagination fetches tail cleanly even if a new item is inserted mid-browse!
+    let p1: Vec<serde_json::Value> = h
+        .client
+        .get(format!("{}/api/transfers?limit=350", h.base_url))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p1.len(), 350);
+    let last = p1.last().unwrap();
+
+    // Insert a brand-new item at top while user is on page 1
+    let _ = h
+        .client
+        .post(format!("{}/api/transfers/text", h.base_url))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .json(&serde_json::json!({ "text": "mid-pagination insert", "direction": "inbound" }))
+        .send()
+        .await
+        .unwrap();
+
+    let p2: Vec<serde_json::Value> = h
+        .client
+        .get(format!(
+            "{}/api/transfers?limit=350&after_pinned={}&after_created={}&after_id={}",
+            h.base_url,
+            if last["pinned"].as_bool().unwrap() { 1 } else { 0 },
+            last["created_at"].as_str().unwrap(),
+            last["id"].as_str().unwrap()
+        ))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p2.len(), 5, "cursor pagination must return exact remaining 5 items without shifting!");
+    assert_eq!(p2.last().unwrap()["name"], "deep_needle_355.pdf");
+}
+
+#[tokio::test]
+async fn e2e_v5_post_publish_rollback_preserves_user_edits_and_honest_ack() {
+    let h = TestHarness::start().await;
+
+    // 1. Direct GET /api/transfers/:id + lightweight summary=1 mode
+    let created: serde_json::Value = h
+        .client
+        .post(format!("{}/api/transfers/text", h.base_url))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .json(&serde_json::json!({
+            "text": "0123456789ABCDEF", // 16 bytes
+            "direction": "outbound",
+            "title": "v5_target_doc.txt"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tid = created["id"].as_str().unwrap().to_string();
+
+    let summary_list: Vec<serde_json::Value> = h
+        .client
+        .get(format!("{}/api/transfers?summary=1&limit=10", h.base_url))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(summary_list.len(), 1);
+    assert!(
+        summary_list[0]["text_content"].is_null(),
+        "summary=1 must omit full text_content disk hydration!"
+    );
+    assert_eq!(summary_list[0]["text_preview"], "0123456789ABCDEF");
+
+    let by_id: serde_json::Value = h
+        .client
+        .get(format!("{}/api/transfers/{tid}", h.base_url))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_id["id"], tid);
+    assert_eq!(by_id["text_content"], "0123456789ABCDEF");
+
+    // 2. Post-publish, pre-commit rollback race:
+    //    Case A: Untouched staged outbound mirror is rolled back when save_dir generation bumps -> cleanly deleted!
+    let mut base_item = h.db.get_transfer(&tid).unwrap().unwrap();
+    base_item.exported_path = None;
+    let alt_root_a = h.temp_root.join("rollback_root_a");
+    std::fs::create_dir_all(&alt_root_a).unwrap();
+    let gen_before = h.engine.current_migration_gen();
+    let (pub_untouched, fid_untouched) = h
+        .engine
+        .export_to_explicit_root(
+            std::path::Path::new(&base_item.stored_path),
+            "untouched_race.txt",
+            "outbound",
+            &alt_root_a,
+        )
+        .await
+        .unwrap();
+    assert!(std::path::Path::new(&pub_untouched).exists());
+
+    // Simulate directory switch happening AFTER atomic publish, BEFORE DB commit!
+    h.engine.bump_migration_gen();
+    let rb_res_a = h
+        .engine
+        .commit_or_rollback_outbound_mirror(
+            &base_item,
+            &alt_root_a.to_string_lossy(),
+            gen_before,
+            pub_untouched.clone(),
+            fid_untouched,
+        )
+        .await;
+    assert!(rb_res_a.is_none());
+    assert!(
+        !std::path::Path::new(&pub_untouched).exists(),
+        "Untouched rolled-back mirror must be cleaned up!"
+    );
+
+    //    Case B: User edits outbound mirror IN-PLACE with SAME BYTE SIZE (16 bytes) between publish and rollback!
+    let alt_root_b = h.temp_root.join("rollback_root_b");
+    std::fs::create_dir_all(&alt_root_b).unwrap();
+    let gen_b = h.engine.current_migration_gen();
+    let (pub_edited_out, fid_edited_out) = h
+        .engine
+        .export_to_explicit_root(
+            std::path::Path::new(&base_item.stored_path),
+            "user_edited_race.txt",
+            "outbound",
+            &alt_root_b,
+        )
+        .await
+        .unwrap();
+    // Same exact 16-byte length, modified content!
+    std::fs::write(&pub_edited_out, b"USER_EDITED_16B!").unwrap();
+    h.engine.bump_migration_gen();
+    let rb_res_b = h
+        .engine
+        .commit_or_rollback_outbound_mirror(
+            &base_item,
+            &alt_root_b.to_string_lossy(),
+            gen_b,
+            pub_edited_out.clone(),
+            fid_edited_out,
+        )
+        .await;
+    assert!(rb_res_b.is_none());
+    assert_eq!(
+        std::fs::read(&pub_edited_out).unwrap(),
+        b"USER_EDITED_16B!",
+        "Post-publish outbound rollback MUST preserve same-size user edits!"
+    );
+
+    //    Case C: Inbound export post-publish same-size edit before rollback -> ALSO preserved!
+    let mut in_item = base_item.clone();
+    in_item.direction = "inbound".into();
+    let alt_root_c = h.temp_root.join("rollback_root_c");
+    std::fs::create_dir_all(&alt_root_c).unwrap();
+    let gen_c = h.engine.current_migration_gen();
+    let (pub_edited_in, fid_edited_in) = h
+        .engine
+        .export_to_explicit_root(
+            std::path::Path::new(&in_item.stored_path),
+            "inbound_edited_race.txt",
+            "inbound",
+            &alt_root_c,
+        )
+        .await
+        .unwrap();
+    std::fs::write(&pub_edited_in, b"INBOUND_EDIT_16B").unwrap();
+    h.engine.bump_migration_gen();
+    let rb_res_c = h
+        .engine
+        .commit_or_rollback_inbound_export(
+            &in_item,
+            &alt_root_c.to_string_lossy(),
+            gen_c,
+            pub_edited_in.clone(),
+            fid_edited_in,
+        )
+        .await;
+    assert!(rb_res_c.is_none());
+    assert_eq!(
+        std::fs::read(&pub_edited_in).unwrap(),
+        b"INBOUND_EDIT_16B",
+        "Post-publish inbound rollback MUST preserve same-size user edits!"
+    );
+
+    // 3. Honest acknowledgement: if underlying blob is unreadable/missing, download & quick-pull return 404 and NEVER set acknowledged_at!
+    let dev: serde_json::Value = h
+        .client
+        .post(format!("{}/api/devices", h.base_url))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .json(&serde_json::json!({ "name": "TestPhone" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dev_token = dev["token"].as_str().unwrap().to_string();
+
+    let broken: serde_json::Value = h
+        .client
+        .post(format!("{}/api/transfers/text", h.base_url))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .json(&serde_json::json!({
+            "text": "missing-blob-payload-check",
+            "direction": "outbound",
+            "title": "missing_blob.txt"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let broken_id = broken["id"].as_str().unwrap();
+    let broken_row = h.db.get_transfer(broken_id).unwrap().unwrap();
+    std::fs::remove_file(&broken_row.stored_path).unwrap();
+
+    let raw_404 = h
+        .client
+        .get(format!("{}/api/transfers/{broken_id}/raw?download=1", h.base_url))
+        .header("X-Device-Token", &dev_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw_404.status(), reqwest::StatusCode::NOT_FOUND);
+    assert!(
+        h.db.get_transfer(broken_id).unwrap().unwrap().acknowledged_at.is_none(),
+        "Failed raw download must NOT mark item as acknowledged!"
+    );
+
+    let pull_404 = h
+        .client
+        .get(format!("{}/api/quick-pull", h.base_url))
+        .header("X-Device-Token", &dev_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pull_404.status(), reqwest::StatusCode::NOT_FOUND);
+    assert!(
+        h.db.get_transfer(broken_id).unwrap().unwrap().acknowledged_at.is_none(),
+        "Failed quick-pull must NOT mark item as acknowledged!"
+    );
 }

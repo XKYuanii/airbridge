@@ -106,6 +106,7 @@ pub struct ServerStatus {
     pub quick_pull_url: String,
     pub active_devices: usize,
     pub paired_devices: usize,
+    pub active_total_count: usize,
     pub archived_count: usize,
     pub inbound_count: usize,
     pub outbound_pending_count: usize,

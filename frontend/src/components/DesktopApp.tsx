@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
+  ApiError,
   apiBase,
   apiFetch,
   batchTransfers,
   copyTextCrossContext,
+  fetchTransferById,
   fetchTransferFullText,
   fetchTransfers,
   formatBytes,
@@ -36,7 +38,7 @@ import { SlidingSegmented, useAnimatedPresence } from '../motion'
 import { QuickLook } from './QuickLook'
 import { QuickSendBar } from './QuickSendBar'
 import { SettingsPane } from './SettingsPane'
-import { GRID_ROW_ESTIMATE, LIST_ROW_ESTIMATE, TransferViews } from './TransferViews'
+import { DEFAULT_GRID_PITCH, DEFAULT_LIST_PITCH, TransferViews } from './TransferViews'
 
 type NavTab = 'all' | 'inbound' | 'outbound' | 'archived' | 'settings'
 type KindFilter = 'all' | 'image' | 'video' | 'pdf' | 'text' | 'other'
@@ -52,28 +54,81 @@ const KIND_OPTIONS: ReadonlyArray<readonly [KindFilter, string]> = [
   ['other', '其他'],
 ]
 
+function matchesActiveFilter(
+  item: TransferItem,
+  nav: NavTab,
+  kindFilter: KindFilter,
+  query: string,
+): boolean {
+  if (nav === 'settings') return false
+  if (nav === 'archived') {
+    if (!item.archived_at) return false
+  } else {
+    if (item.archived_at) return false
+    if (nav === 'inbound' && item.direction !== 'inbound') return false
+    if (nav === 'outbound' && item.direction !== 'outbound') return false
+  }
+
+  if (kindFilter !== 'all') {
+    if (kindFilter === 'text') {
+      if (item.kind !== 'text' && item.kind !== 'code') return false
+    } else if (kindFilter === 'other') {
+      if (['image', 'video', 'pdf', 'text', 'code'].includes(item.kind)) return false
+    } else if (item.kind !== kindFilter) {
+      return false
+    }
+  }
+
+  const q = query.trim().toLowerCase()
+  if (q) {
+    const hitName = item.name.toLowerCase().includes(q)
+    const hitText = Boolean((item.text_content ?? item.text_preview)?.toLowerCase().includes(q))
+    if (!hitName && !hitText) return false
+  }
+  return true
+}
+
+function makeScopeKey(nav: NavTab, kindFilter: KindFilter, query: string): string {
+  return `${nav}|${kindFilter}|${query.trim()}`
+}
+
+function compareTransferOrder(
+  a: Pick<TransferItem, 'pinned' | 'created_at' | 'id'>,
+  b: Pick<TransferItem, 'pinned' | 'created_at' | 'id'>,
+): number {
+  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+  if (a.created_at !== b.created_at) return b.created_at.localeCompare(a.created_at)
+  return b.id.localeCompare(a.id)
+}
+
+interface PageCursor {
+  scopeKey: string
+  pinned: boolean
+  created_at: string
+  id: string
+}
+
 export function DesktopApp() {
   const [nav, setNav] = useState<NavTab>('all')
   const [highlightPairing, setHighlightPairing] = useState(false)
   const [kindFilter, setKindFilter] = useState<KindFilter>('all')
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('list')
   const [selectionMode, setSelectionMode] = useState(false)
-  const [searchQuery, setSearchQuery] = useState('')
+  const [searchInput, setSearchInput] = useState('')
+  const [debouncedQuery, setDebouncedQuery] = useState('')
   const [initialLoading, setInitialLoading] = useState(true)
 
-  const [activeItems, setActiveItems] = useState<TransferItem[]>([])
-  const [archivedItems, setArchivedItems] = useState<TransferItem[]>([])
-  const [archivedLoaded, setArchivedLoaded] = useState(false)
-  const [archivedTotalCount, setArchivedTotalCount] = useState(0)
-  const [hasMoreActive, setHasMoreActive] = useState(false)
-  const [hasMoreArchived, setHasMoreArchived] = useState(false)
+  const [items, setItems] = useState<TransferItem[]>([])
+  const [committedScopeKey, setCommittedScopeKey] = useState('')
+  const [hasMore, setHasMore] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [anchorId, setAnchorId] = useState<string | null>(null)
 
   const [quickLookId, setQuickLookId] = useState<string | null>(null)
-  const [cachedQlItem, setCachedQlItem] = useState<TransferItem | null>(null)
+  const [fetchedQlItem, setFetchedQlItem] = useState<TransferItem | null>(null)
+  const [closingQlItem, setClosingQlItem] = useState<TransferItem | null>(null)
   const [settings, setSettings] = useState<AppSettings | null>(null)
   const [status, setStatus] = useState<ServerStatus | null>(null)
   const [baseUrl, setBaseUrl] = useState('')
@@ -91,15 +146,30 @@ export function DesktopApp() {
   const scrollPaneRef = useRef<HTMLDivElement>(null)
   const gridContainerRef = useRef<HTMLDivElement>(null)
   const gridColsRef = useRef(4)
+  const pitchRef = useRef({ list: DEFAULT_LIST_PITCH, grid: DEFAULT_GRID_PITCH })
+  const contextMenuOpenRef = useRef(false)
+  const queryGenRef = useRef(0)
+  const itemsRef = useRef<TransferItem[]>([])
+  itemsRef.current = items
+  const hasMoreRef = useRef(false)
+  hasMoreRef.current = hasMore
+  const pageCursorRef = useRef<PageCursor | null>(null)
+  const quickLookIdRef = useRef<string | null>(null)
+  quickLookIdRef.current = quickLookId
+  const statusInFlightRef = useRef<Promise<void> | null>(null)
+  const statusQueuedRef = useRef(false)
+
+  const activeCriteriaRef = useRef({ nav, kindFilter, debouncedQuery })
+  activeCriteriaRef.current = { nav, kindFilter, debouncedQuery }
+
+  const pendingScrollAnchorRef = useRef<{
+    id: string
+    prevViewportOffset: number
+    estimated?: boolean
+  } | null>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
   const webFileInputRef = useRef<HTMLInputElement>(null)
   const headerDragStart = useRef<{ x: number; y: number } | null>(null)
-  const archivedLoadedRef = useRef(false)
-  const countedArchivedIdsRef = useRef<Set<string>>(new Set())
-
-  useEffect(() => {
-    archivedLoadedRef.current = archivedLoaded
-  }, [archivedLoaded])
 
   const [navPill, setNavPill] = useState<{ top: number; height: number; ready: boolean }>({
     top: 0,
@@ -118,6 +188,34 @@ export function DesktopApp() {
     return () => window.clearTimeout(timer)
   }, [toast])
 
+  // Debounce server search query by 80ms so typing stays 240Hz-instant while searching full SQLite history!
+  useEffect(() => {
+    const trimmed = searchInput.trim()
+    if (!trimmed) {
+      setDebouncedQuery('')
+      return
+    }
+    const timer = window.setTimeout(() => setDebouncedQuery(trimmed), 80)
+    return () => window.clearTimeout(timer)
+  }, [searchInput])
+
+  const captureFirstVisibleAnchor = useCallback(() => {
+    const scroller = scrollPaneRef.current
+    if (!scroller) return null
+    const scrollerTop = scroller.getBoundingClientRect().top
+    const nodes = scroller.querySelectorAll<HTMLElement>('[data-transfer-id]')
+    for (const node of nodes) {
+      const rect = node.getBoundingClientRect()
+      if (rect.bottom > scrollerTop + 4) {
+        const id = node.getAttribute('data-transfer-id')
+        if (id) {
+          return { id, prevViewportOffset: rect.top - scrollerTop }
+        }
+      }
+    }
+    return null
+  }, [])
+
   const navigateTo = useCallback((target: NavTab, pulsePairing = false) => {
     setNav(prev => {
       if (prev !== target) {
@@ -130,6 +228,27 @@ export function DesktopApp() {
     setHighlightPairing(pulsePairing)
     scrollPaneRef.current?.scrollTo({ top: 0 })
   }, [])
+
+  const handleKindFilterChange = useCallback((next: KindFilter) => {
+    setKindFilter(next)
+    scrollPaneRef.current?.scrollTo({ top: 0 })
+  }, [])
+
+  const handleViewModeChange = useCallback(
+    (next: 'grid' | 'list') => {
+      pendingScrollAnchorRef.current = captureFirstVisibleAnchor()
+      setViewMode(next)
+    },
+    [captureFirstVisibleAnchor],
+  )
+
+  const handleToggleSelectionMode = useCallback(() => {
+    pendingScrollAnchorRef.current = captureFirstVisibleAnchor()
+    setSelectionMode(prev => {
+      if (prev) setSelectedIds(new Set())
+      return !prev
+    })
+  }, [captureFirstVisibleAnchor])
 
   useEffect(() => {
     if (!highlightPairing) return
@@ -154,21 +273,14 @@ export function DesktopApp() {
     measureSidebarPill()
   }, [nav, measureSidebarPill])
 
-  // Theme & palette application
+  // Decoupled Theme & Palette: theme_mode strictly governs light/dark, palette strictly governs accent/surface!
   useEffect(() => {
     document.body.className = 'desktop-mode'
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
     const applyTheme = () => {
       const palette = settings?.palette || 'apple-blue'
       const mode = settings?.theme_mode || 'system'
-      const resolved =
-        palette === 'apple-space'
-          ? 'dark'
-          : mode === 'system'
-            ? mq.matches
-              ? 'dark'
-              : 'light'
-            : mode
+      const resolved = mode === 'system' ? (mq.matches ? 'dark' : 'light') : mode
       document.documentElement.setAttribute('data-theme', resolved)
       document.documentElement.setAttribute('data-palette', palette)
     }
@@ -176,6 +288,27 @@ export function DesktopApp() {
     mq.addEventListener('change', applyTheme)
     return () => mq.removeEventListener('change', applyTheme)
   }, [settings?.theme_mode, settings?.palette])
+
+  // Coalesce `/api/status` refreshes to at most 1 in-flight + 1 trailing call under rapid SSE bursts!
+  const refreshStatusOnly = useCallback(async () => {
+    if (statusInFlightRef.current) {
+      statusQueuedRef.current = true
+      return statusInFlightRef.current
+    }
+    const run = (async () => {
+      try {
+        do {
+          statusQueuedRef.current = false
+          const st = await apiFetch<ServerStatus>('/api/status')
+          setStatus(st)
+        } while (statusQueuedRef.current)
+      } finally {
+        statusInFlightRef.current = null
+      }
+    })()
+    statusInFlightRef.current = run
+    return run
+  }, [])
 
   const loadStatusAndSettings = useCallback(async () => {
     const info = await getRuntimeInfo()
@@ -185,109 +318,161 @@ export function DesktopApp() {
       apiFetch<AppSettings>('/api/settings'),
     ])
     setStatus(st)
-    setArchivedTotalCount(st.archived_count)
     setSettings(cfg)
   }, [])
 
-  const loadActiveTransfers = useCallback(async () => {
-    const act = await fetchTransfers({ archived: 0, limit: PAGE_SIZE, offset: 0 })
-    setActiveItems(act)
-    setHasMoreActive(act.length >= PAGE_SIZE)
-  }, [])
+  const fetchServerQuery = useCallback(
+    async (
+      targetNav: NavTab,
+      targetKind: KindFilter,
+      targetQ: string,
+      desiredMinCount = PAGE_SIZE,
+    ) => {
+      if (targetNav === 'settings') return
+      const myGen = ++queryGenRef.current
+      const scopeKey = makeScopeKey(targetNav, targetKind, targetQ)
+      const archived = targetNav === 'archived' ? 1 : 0
+      const direction =
+        targetNav === 'inbound' || targetNav === 'outbound' ? targetNav : 'all'
+      try {
+        const accumulated: TransferItem[] = []
+        const seen = new Set<string>()
+        let cursor: { pinned: 0 | 1; created_at: string; id: string } | null = null
+        let moreAvailable = false
+        const maxPages = Math.max(1, Math.ceil(desiredMinCount / PAGE_SIZE))
 
-  const loadArchivedTransfers = useCallback(async () => {
-    const [arch, st] = await Promise.all([
-      fetchTransfers({ archived: 1, limit: PAGE_SIZE, offset: 0 }),
-      apiFetch<ServerStatus>('/api/status').catch(() => null),
-    ])
-    countedArchivedIdsRef.current = new Set(arch.map(x => x.id))
-    setArchivedItems(arch)
-    setArchivedLoaded(true)
-    setHasMoreArchived(arch.length >= PAGE_SIZE)
-    if (st) {
-      setStatus(st)
-      setArchivedTotalCount(st.archived_count)
-    } else {
-      setArchivedTotalCount(prev => Math.max(prev, arch.length))
-    }
-  }, [])
+        for (let p = 0; p < maxPages; p++) {
+          const page = await fetchTransfers({
+            archived,
+            direction,
+            kind: targetKind,
+            q: targetQ || undefined,
+            limit: PAGE_SIZE,
+            summary: 1,
+            ...(cursor
+              ? {
+                  after_pinned: cursor.pinned,
+                  after_created: cursor.created_at,
+                  after_id: cursor.id,
+                }
+              : {}),
+          })
+          if (myGen !== queryGenRef.current) return
+          for (const row of page) {
+            if (!seen.has(row.id)) {
+              seen.add(row.id)
+              accumulated.push(row)
+            }
+          }
+          if (page.length > 0) {
+            const tail = page[page.length - 1]
+            cursor = {
+              pinned: tail.pinned ? 1 : 0,
+              created_at: tail.created_at,
+              id: tail.id,
+            }
+          }
+          moreAvailable = page.length >= PAGE_SIZE
+          if (!moreAvailable || accumulated.length >= desiredMinCount) break
+        }
 
+        if (myGen !== queryGenRef.current) return
+        pageCursorRef.current = cursor
+          ? {
+              scopeKey,
+              pinned: cursor.pinned === 1,
+              created_at: cursor.created_at,
+              id: cursor.id,
+            }
+          : null
+        setItems(accumulated)
+        setCommittedScopeKey(scopeKey)
+        setHasMore(moreAvailable)
+      } catch (e) {
+        if (myGen === queryGenRef.current) {
+          notify(formatError(e))
+        }
+      } finally {
+        if (myGen === queryGenRef.current) {
+          setInitialLoading(false)
+        }
+      }
+    },
+    [notify],
+  )
+
+  useEffect(() => {
+    void loadStatusAndSettings().catch(e => notify(formatError(e)))
+  }, [loadStatusAndSettings, notify])
+
+  // Re-query authoritative SQLite backend whenever tab, kindFilter, or debouncedQuery changes!
+  useEffect(() => {
+    if (nav === 'settings') return
+    scrollPaneRef.current?.scrollTo({ top: 0 })
+    void fetchServerQuery(nav, kindFilter, debouncedQuery, PAGE_SIZE)
+  }, [debouncedQuery, fetchServerQuery, kindFilter, nav])
+
+  // Composite cursor pagination strictly anchored to the last SERVER PAGE cursor (immune to SSE updates on #700!)
   const handleLoadMore = useCallback(async () => {
-    if (loadingMore) return
+    if (loadingMore || !hasMore || nav === 'settings') return
+    const expectedScope = makeScopeKey(nav, kindFilter, debouncedQuery)
+    const srvCursor =
+      pageCursorRef.current?.scopeKey === expectedScope ? pageCursorRef.current : null
+    const fallbackTail = items[items.length - 1]
+    const cursorSource = srvCursor ?? fallbackTail
+    if (!cursorSource) return
+
+    const genAtStart = queryGenRef.current
     setLoadingMore(true)
     try {
-      if (nav === 'archived') {
-        const more = await fetchTransfers({
-          archived: 1,
-          limit: PAGE_SIZE,
-          offset: archivedItems.length,
-        })
-        more.forEach(m => countedArchivedIdsRef.current.add(m.id))
-        setArchivedItems(prev => {
-          const seen = new Set(prev.map(x => x.id))
-          return [...prev, ...more.filter(x => !seen.has(x.id))]
-        })
-        setHasMoreArchived(more.length >= PAGE_SIZE)
-      } else {
-        const more = await fetchTransfers({
-          archived: 0,
-          limit: PAGE_SIZE,
-          offset: activeItems.length,
-        })
-        setActiveItems(prev => {
-          const seen = new Set(prev.map(x => x.id))
-          return [...prev, ...more.filter(x => !seen.has(x.id))]
-        })
-        setHasMoreActive(more.length >= PAGE_SIZE)
+      const archived = nav === 'archived' ? 1 : 0
+      const direction = nav === 'inbound' || nav === 'outbound' ? nav : 'all'
+      const more = await fetchTransfers({
+        archived,
+        direction,
+        kind: kindFilter,
+        q: debouncedQuery || undefined,
+        limit: PAGE_SIZE,
+        summary: 1,
+        after_pinned: cursorSource.pinned ? 1 : 0,
+        after_created: cursorSource.created_at,
+        after_id: cursorSource.id,
+      })
+      if (genAtStart !== queryGenRef.current) return
+      if (more.length > 0) {
+        const last = more[more.length - 1]
+        pageCursorRef.current = {
+          scopeKey: expectedScope,
+          pinned: last.pinned,
+          created_at: last.created_at,
+          id: last.id,
+        }
       }
+      setItems(prev => {
+        const seen = new Set(prev.map(x => x.id))
+        return [...prev, ...more.filter(x => !seen.has(x.id))]
+      })
+      setHasMore(more.length >= PAGE_SIZE)
     } catch (e) {
       notify(formatError(e))
     } finally {
       setLoadingMore(false)
     }
-  }, [activeItems.length, archivedItems.length, loadingMore, nav, notify])
+  }, [debouncedQuery, hasMore, items, kindFilter, loadingMore, nav, notify])
 
-  const refreshAuthoritativeLists = useCallback(async () => {
-    const tasks: Array<Promise<unknown>> = [loadActiveTransfers()]
-    if (archivedLoadedRef.current) {
-      tasks.push(loadArchivedTransfers())
-    } else {
-      tasks.push(
-        apiFetch<ServerStatus>('/api/status').then(st => {
-          setStatus(st)
-          setArchivedTotalCount(st.archived_count)
-        }),
-      )
+  const reconcileCurrentViewAndCounts = useCallback(async () => {
+    const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
+    const keepLen = Math.max(PAGE_SIZE, itemsRef.current.length)
+    if (cNav !== 'settings' && scrollPaneRef.current && scrollPaneRef.current.scrollTop > 16) {
+      pendingScrollAnchorRef.current = captureFirstVisibleAnchor()
     }
-    await Promise.all(tasks)
-  }, [loadActiveTransfers, loadArchivedTransfers])
+    await Promise.all([
+      refreshStatusOnly().catch(() => {}),
+      cNav !== 'settings' ? fetchServerQuery(cNav, cKind, cQ, keepLen) : Promise.resolve(),
+    ])
+  }, [captureFirstVisibleAnchor, fetchServerQuery, refreshStatusOnly])
 
-  const recordArchiveTransition = useCallback((id: string, isNowArchived: boolean) => {
-    const set = countedArchivedIdsRef.current
-    if (isNowArchived) {
-      if (!set.has(id)) {
-        set.add(id)
-        setArchivedTotalCount(c => c + 1)
-      }
-    } else if (set.delete(id)) {
-      setArchivedTotalCount(c => Math.max(0, c - 1))
-    }
-  }, [])
-
-  useEffect(() => {
-    void Promise.all([loadStatusAndSettings(), loadActiveTransfers()])
-      .catch(e => notify(formatError(e)))
-      .finally(() => setInitialLoading(false))
-  }, [loadActiveTransfers, loadStatusAndSettings, notify])
-
-  // Lazy-load archived items only when user opens the Archived view
-  useEffect(() => {
-    if (nav === 'archived' && !archivedLoaded) {
-      void loadArchivedTransfers().catch(e => notify(formatError(e)))
-    }
-  }, [archivedLoaded, loadArchivedTransfers, nav, notify])
-
-  // Subscribe to SSE real-time stream (authoritative reconcile on reconnect, zero duplicate refetches or double counts!)
+  // Subscribe to SSE real-time stream
   useEffect(() => {
     let es: EventSource | null = null
     let cancelled = false
@@ -299,7 +484,7 @@ export function DesktopApp() {
       es = new EventSource(`${base}/api/events`)
       es.onopen = () => {
         if (connectedOnce) {
-          void refreshAuthoritativeLists().catch(() => {})
+          void reconcileCurrentViewAndCounts()
         }
         connectedOnce = true
       }
@@ -307,55 +492,43 @@ export function DesktopApp() {
         try {
           const msg = JSON.parse(ev.data) as RealtimeMessage
           if (msg.event === 'transfer_added') {
-            if (msg.data.archived_at) {
-              recordArchiveTransition(msg.data.id, true)
-              if (archivedLoadedRef.current) {
-                setArchivedItems(prev => [msg.data, ...prev.filter(x => x.id !== msg.data.id)])
-              }
-            } else {
+            void refreshStatusOnly().catch(() => {})
+            const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
+            if (matchesActiveFilter(msg.data, cNav, cKind, cQ)) {
               const scroller = scrollPaneRef.current
-              const preserveReadingOffset = Boolean(scroller && scroller.scrollTop > 48)
-              setActiveItems(prev => {
-                const existed = prev.some(x => x.id === msg.data.id)
-                if (!existed && preserveReadingOffset && scroller) {
-                  window.requestAnimationFrame(() => {
-                    scroller.scrollTop += LIST_ROW_ESTIMATE
-                  })
-                }
-                return [msg.data, ...prev.filter(x => x.id !== msg.data.id)]
-              })
+              if (scroller && scroller.scrollTop > 24 && !itemsRef.current.some(x => x.id === msg.data.id)) {
+                pendingScrollAnchorRef.current = captureFirstVisibleAnchor()
+              }
+              setItems(prev => [msg.data, ...prev.filter(x => x.id !== msg.data.id)])
             }
           } else if (msg.event === 'transfer_updated') {
+            void refreshStatusOnly().catch(() => {})
             const item = msg.data
-            if (item.archived_at) {
-              setActiveItems(prev => {
-                if (prev.some(x => x.id === item.id)) {
-                  recordArchiveTransition(item.id, true)
-                }
-                return prev.filter(x => x.id !== item.id)
-              })
-              if (archivedLoadedRef.current) {
-                setArchivedItems(prev => {
-                  const exists = prev.some(x => x.id === item.id)
-                  return exists ? prev.map(x => (x.id === item.id ? item : x)) : [item, ...prev]
-                })
+            setFetchedQlItem(prev => (prev?.id === item.id ? item : prev))
+            const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
+            const activeScope = makeScopeKey(cNav, cKind, cQ)
+            const fits = matchesActiveFilter(item, cNav, cKind, cQ)
+            setItems(prev => {
+              const exists = prev.some(x => x.id === item.id)
+              if (!fits) return exists ? prev.filter(x => x.id !== item.id) : prev
+              const cur =
+                hasMoreRef.current && pageCursorRef.current?.scopeKey === activeScope
+                  ? pageCursorRef.current
+                  : null
+              // Never insert or retain an item older than the loaded pagination cursor while `hasMore` is true!
+              if (cur && compareTransferOrder(item, cur) > 0) {
+                return exists ? prev.filter(x => x.id !== item.id) : prev
               }
-            } else {
-              recordArchiveTransition(item.id, false)
-              if (archivedLoadedRef.current) {
-                setArchivedItems(prev => prev.filter(x => x.id !== item.id))
-              }
-              setActiveItems(prev => {
-                const exists = prev.some(x => x.id === item.id)
-                return exists ? prev.map(x => (x.id === item.id ? item : x)) : [item, ...prev]
-              })
-            }
+              const next = exists ? prev.map(x => (x.id === item.id ? item : x)) : [item, ...prev]
+              return next.sort(compareTransferOrder)
+            })
           } else if (msg.event === 'transfer_deleted') {
-            recordArchiveTransition(msg.data.id, false)
-            setActiveItems(prev => prev.filter(x => x.id !== msg.data.id))
-            if (archivedLoadedRef.current) {
-              setArchivedItems(prev => prev.filter(x => x.id !== msg.data.id))
+            void refreshStatusOnly().catch(() => {})
+            if (quickLookIdRef.current === msg.data.id) {
+              setQuickLookId(null)
             }
+            setFetchedQlItem(prev => (prev?.id === msg.data.id ? null : prev))
+            setItems(prev => prev.filter(x => x.id !== msg.data.id))
             setSelectedIds(prev => {
               if (!prev.has(msg.data.id)) return prev
               const next = new Set(prev)
@@ -363,7 +536,7 @@ export function DesktopApp() {
               return next
             })
           } else if (msg.event === 'transfers_batch_changed') {
-            void refreshAuthoritativeLists()
+            void reconcileCurrentViewAndCounts()
           } else if (msg.event === 'device_changed' || msg.event === 'settings_changed') {
             void loadStatusAndSettings()
           }
@@ -377,7 +550,7 @@ export function DesktopApp() {
       cancelled = true
       es?.close()
     }
-  }, [loadStatusAndSettings, recordArchiveTransition, refreshAuthoritativeLists])
+  }, [captureFirstVisibleAnchor, loadStatusAndSettings, reconcileCurrentViewAndCounts, refreshStatusOnly])
 
   // Tauri native events
   useEffect(() => {
@@ -397,10 +570,15 @@ export function DesktopApp() {
       void importDroppedPaths<TransferItem>(paths)
         .then(created => {
           if (created.length) {
-            setActiveItems(prev => {
-              const ids = new Set(created.map(c => c.id))
-              return [...created, ...prev.filter(x => !ids.has(x.id))]
-            })
+            void refreshStatusOnly().catch(() => {})
+            const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
+            const matching = created.filter(c => matchesActiveFilter(c, cNav, cKind, cQ))
+            if (matching.length) {
+              setItems(prev => {
+                const ids = new Set(matching.map(c => c.id))
+                return [...matching, ...prev.filter(x => !ids.has(x.id))]
+              })
+            }
             setSelectedIds(new Set([created[0].id]))
             setAnchorId(created[0].id)
             notify(`已加入发往手机队列（${created.length} 项）`)
@@ -420,55 +598,72 @@ export function DesktopApp() {
       window.removeEventListener('resize', syncMax)
       unsubs.forEach(u => u())
     }
-  }, [navigateTo, notify])
+  }, [navigateTo, notify, refreshStatusOnly])
 
-  const inboundCount = useMemo(
-    () => activeItems.filter(i => i.direction === 'inbound').length,
-    [activeItems],
+  // Scope-verified client filter: NEVER leaks previous-tab items while a new query is in flight or fails!
+  const expectedScopeKey = makeScopeKey(nav, kindFilter, debouncedQuery)
+  const isScopeSettled =
+    committedScopeKey === expectedScopeKey && searchInput.trim() === debouncedQuery
+
+  const filteredItems = useMemo(
+    () => items.filter(item => matchesActiveFilter(item, nav, kindFilter, searchInput)),
+    [items, kindFilter, nav, searchInput],
   )
-  const outboundPendingCount = useMemo(
-    () => activeItems.filter(i => i.direction === 'outbound' && !i.acknowledged_at).length,
-    [activeItems],
-  )
-  const displayArchivedCount = Math.max(archivedTotalCount, archivedItems.length)
 
-  const sourcePool = useMemo(() => {
-    const base = nav === 'archived' ? archivedItems : activeItems
-    if (nav === 'inbound') return base.filter(i => i.direction === 'inbound')
-    if (nav === 'outbound') return base.filter(i => i.direction === 'outbound')
-    return base
-  }, [activeItems, archivedItems, nav])
-
-  const filteredItems = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase()
-    return sourcePool.filter(item => {
-      if (kindFilter !== 'all') {
-        if (kindFilter === 'text') {
-          if (item.kind !== 'text' && item.kind !== 'code') return false
-        } else if (kindFilter === 'other') {
-          if (['image', 'video', 'pdf', 'text', 'code'].includes(item.kind)) return false
-        } else if (item.kind !== kindFilter) {
-          return false
-        }
+  // Restore exact reading anchor after viewMode / selectionMode toggle or top-inserted inbound item!
+  useLayoutEffect(() => {
+    const anchor = pendingScrollAnchorRef.current
+    if (!anchor) return
+    const scroller = scrollPaneRef.current
+    if (!scroller) {
+      pendingScrollAnchorRef.current = null
+      return
+    }
+    const el = scroller.querySelector<HTMLElement>(`[data-transfer-id="${CSS.escape(anchor.id)}"]`)
+    if (el) {
+      pendingScrollAnchorRef.current = null
+      const scrollerTop = scroller.getBoundingClientRect().top
+      const currOffset = el.getBoundingClientRect().top - scrollerTop
+      const delta = currOffset - anchor.prevViewportOffset
+      if (Math.abs(delta) > 1) {
+        scroller.scrollTop += delta
       }
-      if (q) {
-        const hitName = item.name.toLowerCase().includes(q)
-        const hitText = Boolean((item.text_content ?? item.text_preview)?.toLowerCase().includes(q))
-        if (!hitName && !hitText) return false
+      return
+    }
+    // If switching list <-> grid at deep scroll placed the anchor outside the mounted window,
+    // jump to its estimated row offset first, then refine to the exact pixel on the next layout pass!
+    if (!anchor.estimated) {
+      const idx = filteredItems.findIndex(i => i.id === anchor.id)
+      if (idx >= 0) {
+        anchor.estimated = true
+        const pitch = viewMode === 'grid' ? pitchRef.current.grid : pitchRef.current.list
+        const estItemTop =
+          viewMode === 'grid'
+            ? Math.floor(idx / Math.max(1, gridColsRef.current)) * pitch
+            : idx * pitch
+        scroller.scrollTop = Math.max(0, estItemTop - anchor.prevViewportOffset)
+        return
       }
-      return true
-    })
-  }, [sourcePool, kindFilter, searchQuery])
+    }
+    pendingScrollAnchorRef.current = null
+  }, [filteredItems, items, selectionMode, viewMode])
 
-  // Visible-scoped archivable items: strictly respects current tab, kind filter, and search query!
+  // Authoritative sidebar counts from SQLite `/api/status`
+  const totalActiveCount =
+    status?.active_total_count ??
+    (nav === 'all' && kindFilter === 'all' && !searchInput ? filteredItems.length : 0)
+  const inboundCount = status?.inbound_count ?? 0
+  const outboundPendingCount = status?.outbound_pending_count ?? 0
+  const displayArchivedCount = status?.archived_count ?? 0
+
   const archivableVisibleIds = useMemo(
     () =>
-      nav === 'archived' || nav === 'settings'
+      !isScopeSettled || nav === 'archived' || nav === 'settings'
         ? []
         : filteredItems
             .filter(i => !i.pinned && (i.direction === 'inbound' || Boolean(i.acknowledged_at)))
             .map(i => i.id),
-    [filteredItems, nav],
+    [filteredItems, isScopeSettled, nav],
   )
 
   const visibleSelectedItems = useMemo(
@@ -492,25 +687,51 @@ export function DesktopApp() {
     return visibleSelectedItems[0]?.id ?? null
   }, [anchorId, visibleSelectedItems, visibleSelectedSet])
 
-  const showBatchDock = nav !== 'settings' && (selectionMode || visibleSelectedItems.length > 1)
+  const multiActive = selectionMode || visibleSelectedItems.length > 1
+  const showBatchDock = nav !== 'settings' && multiActive
   const batchDockPresence = useAnimatedPresence(showBatchDock, 115)
-  const qlPresence = useAnimatedPresence(Boolean(quickLookId), 115)
   const toastPresence = useAnimatedPresence(Boolean(toast), 115)
 
-  const allCombined = useMemo(() => [...activeItems, ...archivedItems], [activeItems, archivedItems])
-
   const liveQuickLookItem = useMemo(
-    () => (quickLookId ? allCombined.find(i => i.id === quickLookId) || null : null),
-    [allCombined, quickLookId],
+    () => (quickLookId ? items.find(i => i.id === quickLookId) || null : null),
+    [items, quickLookId],
   )
 
-  useEffect(() => {
-    if (liveQuickLookItem) {
-      setCachedQlItem(liveQuickLookItem)
-    }
-  }, [liveQuickLookItem])
+  // Strictly match `id === quickLookId` so opening notification B can NEVER display or archive cached item A!
+  const resolvedQlItem = useMemo(() => {
+    if (!quickLookId) return null
+    if (liveQuickLookItem?.id === quickLookId) return liveQuickLookItem
+    if (fetchedQlItem?.id === quickLookId) return fetchedQlItem
+    return null
+  }, [fetchedQlItem, liveQuickLookItem, quickLookId])
 
-  const activeQlItem = liveQuickLookItem || cachedQlItem
+  useEffect(() => {
+    if (resolvedQlItem) {
+      setClosingQlItem(resolvedQlItem)
+    }
+  }, [resolvedQlItem])
+
+  useEffect(() => {
+    if (!quickLookId || liveQuickLookItem?.id === quickLookId || fetchedQlItem?.id === quickLookId) {
+      return
+    }
+    const targetId = quickLookId
+    void fetchTransferById(targetId)
+      .then(res => {
+        if (quickLookIdRef.current === targetId && res.id === targetId) {
+          setFetchedQlItem(res)
+        }
+      })
+      .catch(err => {
+        if (quickLookIdRef.current === targetId) {
+          setQuickLookId(null)
+          notify(err instanceof ApiError && err.status === 404 ? '该文件记录已被删除' : formatError(err))
+        }
+      })
+  }, [fetchedQlItem?.id, liveQuickLookItem?.id, notify, quickLookId])
+
+  const qlPresence = useAnimatedPresence(Boolean(quickLookId && resolvedQlItem), 95)
+  const activeQlItem = quickLookId ? resolvedQlItem : closingQlItem
 
   const scrollItemIntoView = useCallback(
     (id: string, indexHint?: number) => {
@@ -523,20 +744,27 @@ export function DesktopApp() {
         el.focus({ preventScroll: true })
         return
       }
-      // Target is currently outside virtualized window: scroll to estimated row first, then focus once mounted!
       if (indexHint !== undefined && indexHint >= 0) {
+        const pitch = viewMode === 'grid' ? pitchRef.current.grid : pitchRef.current.list
         const estTop =
           viewMode === 'grid'
-            ? Math.floor(indexHint / Math.max(1, gridColsRef.current)) * GRID_ROW_ESTIMATE
-            : indexHint * LIST_ROW_ESTIMATE
+            ? Math.floor(indexHint / Math.max(1, gridColsRef.current)) * pitch
+            : indexHint * pitch
         container.scrollTo({
           top: Math.max(0, estTop - container.clientHeight * 0.35),
         })
-        window.requestAnimationFrame(() => {
+        let attempts = 0
+        const tryFocusMounted = () => {
           const mounted = container.querySelector<HTMLElement>(selector)
-          mounted?.scrollIntoView({ block: 'nearest' })
-          mounted?.focus({ preventScroll: true })
-        })
+          if (mounted) {
+            mounted.scrollIntoView({ block: 'nearest' })
+            mounted.focus({ preventScroll: true })
+          } else if (attempts < 4) {
+            attempts += 1
+            window.requestAnimationFrame(tryFocusMounted)
+          }
+        }
+        window.requestAnimationFrame(tryFocusMounted)
       }
     },
     [viewMode],
@@ -544,6 +772,14 @@ export function DesktopApp() {
 
   const handleGridColumnsChange = useCallback((cols: number) => {
     gridColsRef.current = Math.max(1, cols)
+  }, [])
+
+  const handlePitchMeasured = useCallback((listPitch: number, gridPitch: number) => {
+    pitchRef.current = { list: listPitch, grid: gridPitch }
+  }, [])
+
+  const handleContextOpenChange = useCallback((open: boolean) => {
+    contextMenuOpenRef.current = open
   }, [])
 
   const handleSelectClick = useCallback(
@@ -614,28 +850,34 @@ export function DesktopApp() {
       try {
         await apiFetch(`/api/transfers/${encodeURIComponent(item.id)}`, { method: 'DELETE' })
         if (quickLookId === item.id) setQuickLookId(null)
-        recordArchiveTransition(item.id, false)
-        setActiveItems(prev => prev.filter(x => x.id !== item.id))
-        setArchivedItems(prev => prev.filter(x => x.id !== item.id))
+        setItems(prev => prev.filter(x => x.id !== item.id))
         setSelectedIds(prev => {
           const next = new Set(prev)
           next.delete(item.id)
           return next
         })
+        void refreshStatusOnly().catch(() => {})
         notify(`已删除「${item.name}」`)
       } catch (e) {
         notify(formatError(e))
       }
     },
-    [notify, quickLookId, recordArchiveTransition],
+    [notify, quickLookId, refreshStatusOnly],
   )
 
   const handleTogglePin = useCallback(
     async (item: TransferItem) => {
       try {
         const updated = await updateTransfer(item.id, { pinned: !item.pinned })
-        setActiveItems(prev => prev.map(x => (x.id === updated.id ? updated : x)))
-        setArchivedItems(prev => prev.map(x => (x.id === updated.id ? updated : x)))
+        setItems(prev =>
+          prev
+            .map(x => (x.id === updated.id ? updated : x))
+            .sort((a, b) => {
+              if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+              if (a.created_at !== b.created_at) return b.created_at.localeCompare(a.created_at)
+              return b.id.localeCompare(a.id)
+            }),
+        )
         notify(!item.pinned ? '已置顶' : '已取消置顶')
       } catch (e) {
         notify(formatError(e))
@@ -649,24 +891,18 @@ export function DesktopApp() {
       const nextArchived = !item.archived_at
       try {
         const updated = await updateTransfer(item.id, { archived: nextArchived })
-        if (updated.archived_at) {
-          recordArchiveTransition(updated.id, true)
-          setActiveItems(prev => prev.filter(x => x.id !== updated.id))
-          if (archivedLoadedRef.current) {
-            setArchivedItems(prev => [updated, ...prev.filter(x => x.id !== updated.id)])
-          }
+        const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
+        if (!matchesActiveFilter(updated, cNav, cKind, cQ)) {
+          setItems(prev => prev.filter(x => x.id !== updated.id))
         } else {
-          recordArchiveTransition(updated.id, false)
-          if (archivedLoadedRef.current) {
-            setArchivedItems(prev => prev.filter(x => x.id !== updated.id))
-          }
-          setActiveItems(prev => [updated, ...prev.filter(x => x.id !== updated.id)])
+          setItems(prev => [updated, ...prev.filter(x => x.id !== updated.id)])
         }
         setSelectedIds(prev => {
           const next = new Set(prev)
           next.delete(item.id)
           return next
         })
+        void refreshStatusOnly().catch(() => {})
         notify(nextArchived ? '已归档' : '已移出归档')
         return true
       } catch (e) {
@@ -674,7 +910,7 @@ export function DesktopApp() {
         return false
       }
     },
-    [notify, recordArchiveTransition],
+    [notify, refreshStatusOnly],
   )
 
   const handleBatchArchive = useCallback(
@@ -707,7 +943,6 @@ export function DesktopApp() {
     }
   }, [notify, quickLookId, visibleSelectedItems])
 
-  // Scoped strictly to visible `archivableVisibleIds` so filtered-out items are never unexpectedly archived!
   const handleArchiveVisibleProcessed = useCallback(async () => {
     if (!archivableVisibleIds.length) {
       notify('当前视图暂无可归档的已处理项')
@@ -721,14 +956,21 @@ export function DesktopApp() {
     }
   }, [archivableVisibleIds, notify])
 
-  const handleInlineTextSent = useCallback((created: TransferItem) => {
-    setActiveItems(prev => [created, ...prev.filter(x => x.id !== created.id)])
-    setSelectedIds(new Set([created.id]))
-    setAnchorId(created.id)
-  }, [])
+  const handleInlineTextSent = useCallback(
+    (created: TransferItem) => {
+      void refreshStatusOnly().catch(() => {})
+      const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
+      if (matchesActiveFilter(created, cNav, cKind, cQ)) {
+        setItems(prev => [created, ...prev.filter(x => x.id !== created.id)])
+        setSelectedIds(new Set([created.id]))
+        setAnchorId(created.id)
+      }
+    },
+    [refreshStatusOnly],
+  )
 
   const handleQuickLookOpen = useCallback((item: TransferItem) => {
-    setSelectedIds(new Set([item.id]))
+    setSelectedIds(prev => (prev.size > 1 && prev.has(item.id) ? prev : new Set([item.id])))
     setAnchorId(item.id)
     setQuickLookId(item.id)
   }, [])
@@ -752,11 +994,19 @@ export function DesktopApp() {
       if (isTauriDesktop()) {
         const created = await pickOutboxFiles<TransferItem>()
         if (created.length) {
-          setActiveItems(prev => {
-            const ids = new Set(created.map(c => c.id))
-            return [...created, ...prev.filter(x => !ids.has(x.id))]
-          })
-          if (nav === 'settings' || nav === 'archived') navigateTo('outbound')
+          void refreshStatusOnly().catch(() => {})
+          const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
+          if (cNav === 'settings' || cNav === 'archived') {
+            navigateTo('outbound')
+          } else {
+            const matching = created.filter(c => matchesActiveFilter(c, cNav, cKind, cQ))
+            if (matching.length) {
+              setItems(prev => {
+                const ids = new Set(matching.map(c => c.id))
+                return [...matching, ...prev.filter(x => !ids.has(x.id))]
+              })
+            }
+          }
           setSelectedIds(new Set([created[0].id]))
           setAnchorId(created[0].id)
           notify(`已加入发往手机队列（${created.length} 项）`)
@@ -767,11 +1017,13 @@ export function DesktopApp() {
     } catch (e) {
       notify(formatError(e))
     }
-  }, [nav, navigateTo, notify])
+  }, [debouncedQuery, kindFilter, nav, navigateTo, notify, refreshStatusOnly])
 
   // Global keyboard shortcuts
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
+      if (contextMenuOpenRef.current) return
+
       if (quickLookId) {
         if (e.code === 'Space') {
           const t = e.target as HTMLElement | null
@@ -821,13 +1073,23 @@ export function DesktopApp() {
       }
 
       if (e.code === 'Space' && nav !== 'settings') {
-        // Never hijack Space when a real button, link, or disclosure summary has focus
-        if (target?.closest('button, a, summary, [role="tab"]')) return
+        if (target?.closest('button, a, summary, [role="tab"], .batch-dock')) return
         e.preventDefault()
+        const focusedAttr = target?.closest('[data-transfer-id]')?.getAttribute('data-transfer-id')
         const current =
-          filteredItems.find(i => i.id === primarySelectedId) || filteredItems[0] || null
-        if (current) {
-          setSelectedIds(new Set([current.id]))
+          (focusedAttr ? filteredItems.find(i => i.id === focusedAttr) : null) ||
+          filteredItems.find(i => i.id === primarySelectedId) ||
+          filteredItems[0] ||
+          null
+        if (!current) return
+
+        // In multi-select state (explicit button OR Ctrl/Shift multi-selection), Space toggles the focused item's selection (Shift+Space previews without losing multi-selection!)
+        if (multiActive && !e.shiftKey) {
+          handleSelectClick(current.id, { toggle: true, range: false })
+        } else {
+          if (!multiActive) {
+            setSelectedIds(new Set([current.id]))
+          }
           setAnchorId(current.id)
           setQuickLookId(current.id)
         }
@@ -839,10 +1101,15 @@ export function DesktopApp() {
         nav !== 'settings' &&
         filteredItems.length > 0
       ) {
-        // Scope arrow navigation to the workspace area (never hijack toolbar/sidebar focus)
-        if (target?.closest('.toolbar, .sidebar, .quick-send-bar')) return
+        // Respond only when focus is on document body or inside `.transfer-views-root` (never toolbar/sidebar/batch-dock)
+        const inRecordsOrBody =
+          !target || target === document.body || Boolean(target.closest('.transfer-views-root'))
+        if (!inRecordsOrBody) return
+
         e.preventDefault()
-        const idx = filteredItems.findIndex(i => i.id === primarySelectedId)
+        const focusedAttr = target?.closest('[data-transfer-id]')?.getAttribute('data-transfer-id')
+        const baseId = focusedAttr || primarySelectedId
+        const idx = filteredItems.findIndex(i => i.id === baseId)
         let step = 1
         if (viewMode === 'grid' && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
           step = Math.max(1, gridColsRef.current)
@@ -851,7 +1118,9 @@ export function DesktopApp() {
         const nextIdx = idx < 0 ? 0 : Math.max(0, Math.min(filteredItems.length - 1, idx + delta))
         const nextItem = filteredItems[nextIdx]
         if (nextItem) {
-          setSelectedIds(new Set([nextItem.id]))
+          if (!multiActive) {
+            setSelectedIds(new Set([nextItem.id]))
+          }
           setAnchorId(nextItem.id)
           scrollItemIntoView(nextItem.id, nextIdx)
         }
@@ -903,10 +1172,15 @@ export function DesktopApp() {
         void uploadFilesWithProgress(files, 'outbound')
           .then(created => {
             if (created.length) {
-              setActiveItems(prev => {
-                const ids = new Set(created.map(c => c.id))
-                return [...created, ...prev.filter(x => !ids.has(x.id))]
-              })
+              void refreshStatusOnly().catch(() => {})
+              const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
+              const matching = created.filter(c => matchesActiveFilter(c, cNav, cKind, cQ))
+              if (matching.length) {
+                setItems(prev => {
+                  const ids = new Set(matching.map(c => c.id))
+                  return [...matching, ...prev.filter(x => !ids.has(x.id))]
+                })
+              }
               setSelectedIds(new Set([created[0].id]))
               setAnchorId(created[0].id)
               notify(`已将剪贴板文件加入发往手机（${created.length} 项）`)
@@ -924,7 +1198,11 @@ export function DesktopApp() {
           body: JSON.stringify({ text, direction: 'outbound', channel: 'desktop' }),
         })
           .then(created => {
-            setActiveItems(prev => [created, ...prev.filter(x => x.id !== created.id)])
+            void refreshStatusOnly().catch(() => {})
+            const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
+            if (matchesActiveFilter(created, cNav, cKind, cQ)) {
+              setItems(prev => [created, ...prev.filter(x => x.id !== created.id)])
+            }
             setSelectedIds(new Set([created.id]))
             setAnchorId(created.id)
             notify('已将剪贴板文本发往手机')
@@ -945,12 +1223,15 @@ export function DesktopApp() {
     handleBatchDelete,
     handleCopyItem,
     handleDeleteItem,
+    handleSelectClick,
     handleToggleArchive,
+    multiActive,
     nav,
     navigateTo,
     notify,
     primarySelectedId,
     quickLookId,
+    refreshStatusOnly,
     scrollItemIntoView,
     selectionMode,
     viewMode,
@@ -964,11 +1245,19 @@ export function DesktopApp() {
     try {
       const created = await uploadFilesWithProgress(files, 'outbound')
       if (created.length) {
-        setActiveItems(prev => {
-          const ids = new Set(created.map(c => c.id))
-          return [...created, ...prev.filter(x => !ids.has(x.id))]
-        })
-        if (nav === 'settings' || nav === 'archived') navigateTo('outbound')
+        void refreshStatusOnly().catch(() => {})
+        const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
+        if (cNav === 'settings' || cNav === 'archived') {
+          navigateTo('outbound')
+        } else {
+          const matching = created.filter(c => matchesActiveFilter(c, cNav, cKind, cQ))
+          if (matching.length) {
+            setItems(prev => {
+              const ids = new Set(matching.map(c => c.id))
+              return [...matching, ...prev.filter(x => !ids.has(x.id))]
+            })
+          }
+        }
         setSelectedIds(new Set([created[0].id]))
         setAnchorId(created[0].id)
         notify(`已加入发往手机队列（${created.length} 项）`)
@@ -1004,7 +1293,8 @@ export function DesktopApp() {
   }
 
   const qlIndex = activeQlItem ? filteredItems.findIndex(i => i.id === activeQlItem.id) : -1
-  const pairedReady = Boolean(status && status.listening_lan && status.paired_devices > 0)
+  const networkReachable = Boolean(status?.listening_lan || settings?.tailscale_domain.trim())
+  const pairedReady = Boolean(status && networkReachable && status.paired_devices > 0)
   const selectedTotalBytes = useMemo(
     () => visibleSelectedItems.reduce((sum, it) => sum + it.size_bytes, 0),
     [visibleSelectedItems],
@@ -1022,12 +1312,6 @@ export function DesktopApp() {
             : '设置'
 
   const showQuickSendBar = nav === 'all' || nav === 'inbound' || nav === 'outbound'
-  const canLoadMore =
-    !searchQuery.trim() &&
-    kindFilter === 'all' &&
-    nav !== 'inbound' &&
-    nav !== 'outbound' &&
-    (nav === 'archived' ? hasMoreArchived : hasMoreActive)
 
   return (
     <div
@@ -1049,10 +1333,15 @@ export function DesktopApp() {
           if (files.length) {
             void uploadFilesWithProgress(files, 'outbound').then(created => {
               if (created.length) {
-                setActiveItems(prev => {
-                  const ids = new Set(created.map(c => c.id))
-                  return [...created, ...prev.filter(x => !ids.has(x.id))]
-                })
+                void refreshStatusOnly().catch(() => {})
+                const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
+                const matching = created.filter(c => matchesActiveFilter(c, cNav, cKind, cQ))
+                if (matching.length) {
+                  setItems(prev => {
+                    const ids = new Set(matching.map(c => c.id))
+                    return [...matching, ...prev.filter(x => !ids.has(x.id))]
+                  })
+                }
                 setSelectedIds(new Set([created[0].id]))
                 setAnchorId(created[0].id)
                 notify(`已加入发往手机队列（${created.length} 项）`)
@@ -1095,7 +1384,7 @@ export function DesktopApp() {
           >
             <Icon name="clock" size={15} />
             全部
-            {activeItems.length > 0 && <span className="nav-badge">{activeItems.length}</span>}
+            {totalActiveCount > 0 && <span className="nav-badge">{totalActiveCount}</span>}
           </button>
 
           <button
@@ -1144,7 +1433,6 @@ export function DesktopApp() {
           </button>
         </nav>
 
-        {/* Minimal Single-Line Connection Footer (Sibling Controls, Zero Redundant Loopback Noise) */}
         <div className="sidebar-footer">
           <button
             type="button"
@@ -1153,12 +1441,14 @@ export function DesktopApp() {
             title={
               status?.listening_lan
                 ? `局域网直连：${status.lan_ips[0] || status.mdns_host}`
-                : '当前仅本机模式，点击前往设置开启局域网直连'
+                : settings?.tailscale_domain.trim()
+                  ? `远程安全隧道：${settings.tailscale_domain.trim()}`
+                  : '当前仅本机模式，点击前往设置开启局域网直连'
             }
           >
             <span className={`status-dot ${pairedReady ? 'ready' : 'waiting'}`} />
             <span className="sidebar-status-text">
-              {pairedReady ? '已连接 iPhone' : status?.listening_lan ? '等待手机配对' : '仅本机模式'}
+              {pairedReady ? '手机已配对' : networkReachable ? '等待手机配对' : '仅本机模式'}
             </span>
           </button>
 
@@ -1180,7 +1470,6 @@ export function DesktopApp() {
       <main className="workspace-pane">
         <input ref={webFileInputRef} type="file" multiple hidden onChange={handleWebFilesChosen} />
 
-        {/* Unified Header Plane (No middle double-hairline when QuickSendBar is open!) */}
         <header
           className={`toolbar${showQuickSendBar ? ' has-send-bar' : ''}`}
           {...bindDragRegion()}
@@ -1198,7 +1487,7 @@ export function DesktopApp() {
                       role="tab"
                       aria-selected={kindFilter === key}
                       className={`filter-pill${kindFilter === key ? ' active' : ''}`}
-                      onClick={() => setKindFilter(key === 'all' ? 'all' : key)}
+                      onClick={() => handleKindFilterChange(key === 'all' ? 'all' : key)}
                     >
                       {key === 'all' ? '全部' : label}
                     </button>
@@ -1209,7 +1498,7 @@ export function DesktopApp() {
                   className="filter-compact-select"
                   aria-label="文件类型筛选"
                   value={kindFilter}
-                  onChange={e => setKindFilter(e.target.value as KindFilter)}
+                  onChange={e => handleKindFilterChange(e.target.value as KindFilter)}
                 >
                   {KIND_OPTIONS.map(([key, label]) => (
                     <option key={key} value={key}>
@@ -1229,16 +1518,16 @@ export function DesktopApp() {
                   <input
                     ref={searchInputRef}
                     aria-label="搜索记录"
-                    value={searchQuery}
-                    onChange={e => setSearchQuery(e.target.value)}
+                    value={searchInput}
+                    onChange={e => setSearchInput(e.target.value)}
                     placeholder="搜索…"
                   />
-                  {searchQuery && (
+                  {searchInput && (
                     <button
                       type="button"
                       className="search-clear-btn"
                       aria-label="清空搜索"
-                      onClick={() => setSearchQuery('')}
+                      onClick={() => setSearchInput('')}
                     >
                       <Icon name="close" size={12} />
                     </button>
@@ -1248,7 +1537,7 @@ export function DesktopApp() {
                 <SlidingSegmented
                   ariaLabel="视图模式"
                   value={viewMode}
-                  onChange={setViewMode}
+                  onChange={handleViewModeChange}
                   options={[
                     { value: 'list', title: '列表视图', label: <Icon name="list" size={14} /> },
                     { value: 'grid', title: '网格视图', label: <Icon name="grid" size={14} /> },
@@ -1281,12 +1570,7 @@ export function DesktopApp() {
                   <button
                     type="button"
                     className={`subtle-action-btn${selectionMode ? ' active' : ''}`}
-                    onClick={() => {
-                      setSelectionMode(prev => {
-                        if (prev) setSelectedIds(new Set())
-                        return !prev
-                      })
-                    }}
+                    onClick={handleToggleSelectionMode}
                   >
                     {selectionMode ? '完成' : '多选'}
                   </button>
@@ -1328,7 +1612,6 @@ export function DesktopApp() {
           </div>
         </header>
 
-        {/* Isolated 240Hz Inline Quick-Send Bar */}
         {showQuickSendBar && (
           <QuickSendBar
             onSent={handleInlineTextSent}
@@ -1337,7 +1620,6 @@ export function DesktopApp() {
           />
         )}
 
-        {/* Scrollable Main View */}
         <div className="workspace-body">
           <div ref={scrollPaneRef} className="content-scroll">
             <div key={nav} className="view-stage">
@@ -1361,7 +1643,7 @@ export function DesktopApp() {
                   <div className="empty-icon-ring">
                     <Icon
                       name={
-                        searchQuery || kindFilter !== 'all'
+                        searchInput || kindFilter !== 'all'
                           ? 'search'
                           : nav === 'archived'
                             ? 'archive'
@@ -1373,44 +1655,44 @@ export function DesktopApp() {
                     />
                   </div>
                   <h3>
-                    {searchQuery
+                    {searchInput
                       ? '没有匹配的记录'
-                      : kindFilter !== 'all' && sourcePool.length > 0
-                        ? `当前列表暂无「${KIND_OPTIONS.find(k => k[0] === kindFilter)?.[1] || ''}」`
+                      : kindFilter !== 'all' && totalActiveCount > 0
+                        ? `当前视图暂无「${KIND_OPTIONS.find(k => k[0] === kindFilter)?.[1] || ''}」`
                         : nav === 'archived'
                           ? '暂无归档记录'
                           : nav === 'outbound'
                             ? '暂无待接收文件'
-                            : activeItems.length === 0 && !pairedReady
+                            : totalActiveCount === 0 && !pairedReady
                               ? '尚未连接手机'
                               : '暂无传输记录'}
                   </h3>
                   <p>
-                    {searchQuery
-                      ? `未找到包含「${searchQuery}」的文件或文本。`
-                      : kindFilter !== 'all' && sourcePool.length > 0
-                        ? `当前列表共有 ${sourcePool.length} 条其他类型的记录。`
+                    {searchInput
+                      ? `当前范围未找到包含「${searchInput}」的记录。`
+                      : kindFilter !== 'all' && totalActiveCount > 0
+                        ? '可切换回全部类型查看其他文件与文本。'
                         : nav === 'archived'
                           ? '归档后的文件与文本会整齐保存在此处。'
                           : pairedReady || nav === 'outbound'
                             ? '可在上方直接发文字、点击「发文件」或将文件拖入窗口。'
                             : '首次使用请前往设置扫码连接你的 iPhone。'}
                   </p>
-                  {searchQuery ? (
+                  {searchInput ? (
                     <button
                       type="button"
                       className="btn btn-secondary"
                       style={{ marginTop: 12 }}
-                      onClick={() => setSearchQuery('')}
+                      onClick={() => setSearchInput('')}
                     >
                       清空搜索词
                     </button>
-                  ) : kindFilter !== 'all' && sourcePool.length > 0 ? (
+                  ) : kindFilter !== 'all' && totalActiveCount > 0 ? (
                     <button
                       type="button"
                       className="btn btn-secondary"
                       style={{ marginTop: 12 }}
-                      onClick={() => setKindFilter('all')}
+                      onClick={() => handleKindFilterChange('all')}
                     >
                       查看全部类型
                     </button>
@@ -1442,7 +1724,9 @@ export function DesktopApp() {
                   scrollContainerRef={scrollPaneRef}
                   gridRef={gridContainerRef}
                   onGridColumnsChange={handleGridColumnsChange}
-                  hasMore={canLoadMore}
+                  onPitchMeasured={handlePitchMeasured}
+                  onContextOpenChange={handleContextOpenChange}
+                  hasMore={hasMore}
                   loadingMore={loadingMore}
                   onLoadMore={() => void handleLoadMore()}
                   onSelectClick={handleSelectClick}
@@ -1461,13 +1745,12 @@ export function DesktopApp() {
             </div>
           </div>
 
-          {/* Floating Multi-Select Action Bar (Visible-Scoped) */}
           {batchDockPresence.mounted && (
             <div className={`batch-dock ${batchDockPresence.stage}`} role="toolbar" aria-label="批量操作栏">
               <span className="batch-dock-count">
                 {visibleSelectedItems.length > 0
                   ? `已选 ${visibleSelectedItems.length} 项 (${formatBytes(selectedTotalBytes)})`
-                  : '点击勾选项目'}
+                  : '点击或按空格勾选项目'}
               </span>
 
               <button type="button" className="dock-btn" onClick={handleSelectAll}>
@@ -1523,7 +1806,6 @@ export function DesktopApp() {
         </div>
       </main>
 
-      {/* Spacebar Quick Look Modal */}
       {qlPresence.mounted && activeQlItem && (
         <QuickLook
           item={activeQlItem}
@@ -1549,8 +1831,8 @@ export function DesktopApp() {
           }}
           onClose={() => setQuickLookId(null)}
           onUpdated={updated => {
-            setActiveItems(prev => prev.map(x => (x.id === updated.id ? updated : x)))
-            setArchivedItems(prev => prev.map(x => (x.id === updated.id ? updated : x)))
+            setFetchedQlItem(prev => (prev?.id === updated.id ? updated : prev))
+            setItems(prev => prev.map(x => (x.id === updated.id ? updated : x)))
           }}
           onToggleArchive={handleToggleArchive}
           notify={notify}

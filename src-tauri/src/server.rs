@@ -12,7 +12,7 @@ use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, delete, get, patch, post};
+use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use futures_util::StreamExt;
@@ -215,7 +215,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/transfers", get(api_list_transfers))
         .route("/api/transfers/text", post(api_send_text))
         .route("/api/transfers/upload", post(api_upload_files))
-        .route("/api/transfers/:id", patch(api_update_transfer).delete(api_delete_transfer))
+        .route(
+            "/api/transfers/:id",
+            get(api_get_transfer)
+                .patch(api_update_transfer)
+                .delete(api_delete_transfer),
+        )
         .route("/api/transfers/:id/ack", post(api_ack_transfer))
         .route("/api/transfers/:id/rotate", post(api_rotate_transfer))
         .route("/api/transfers/:id/raw", get(api_transfer_raw))
@@ -542,7 +547,7 @@ async fn api_status(
         .iter()
         .filter(|d| d.revoked_at.is_none() && d.last_seen_at.is_some())
         .count();
-    let (inbound_count, outbound_pending_count, archived_count) = state.db.counts()
+    let (active_total_count, inbound_count, outbound_pending_count, archived_count) = state.db.counts()
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     let base = preferred_base_url(&state, port, &lan_ips, &settings);
     let externally_reachable = listening_lan || !settings.tailscale_domain.trim().is_empty();
@@ -560,6 +565,7 @@ async fn api_status(
         quick_pull_url: format!("{base}/api/quick-pull"),
         active_devices,
         paired_devices,
+        active_total_count,
         archived_count,
         inbound_count,
         outbound_pending_count,
@@ -660,10 +666,18 @@ where
         .db
         .save_settings(&next)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    if prev.save_dir != next.save_dir || prev.auto_save_files != next.auto_save_files {
+    let need_mirror_sync = prev.save_dir != next.save_dir || prev.auto_save_files != next.auto_save_files;
+    if need_mirror_sync {
+        // Immediately bump `migration_gen` under `mirror_commit_gate` BEFORE releasing `settings_lock`
+        // so any concurrent in-flight export targeting the previous `save_dir` rolls back cleanly!
+        state.engine.bump_migration_gen();
+    }
+    // Release `settings_lock` BEFORE running mirror migration so unrelated settings toggles never block!
+    drop(_guard);
+    let _ = state.events.send(RealtimeEvent::SettingsChanged);
+    if need_mirror_sync {
         state.engine.sync_outbound_mirrors().await;
     }
-    let _ = state.events.send(RealtimeEvent::SettingsChanged);
     Ok(next)
 }
 
@@ -1892,18 +1906,6 @@ async fn pull_shortcut(
         return StatusCode::NO_CONTENT.into_response();
     };
 
-    if auto_ack && item.acknowledged_at.is_none() {
-        if let Ok(Some(updated)) = state.db.acknowledge_transfer(&item.id) {
-            let _ = state.events.send(RealtimeEvent::TransferUpdated(updated.clone()));
-            item = updated;
-        }
-    }
-
-    state.logger.log_line(&format!(
-        "[QUICK-PULL 200] serving id={} name={:?} size={}",
-        item.id, item.name, item.size_bytes
-    ));
-
     let mut resp = match stream_file_response(
         Path::new(&item.stored_path),
         &item.name,
@@ -1922,6 +1924,18 @@ async fn pull_shortcut(
                 .into_response();
         }
     };
+
+    if auto_ack && item.acknowledged_at.is_none() {
+        if let Ok(Some(updated)) = state.db.acknowledge_transfer(&item.id) {
+            let _ = state.events.send(RealtimeEvent::TransferUpdated(updated.clone()));
+            item = updated;
+        }
+    }
+
+    state.logger.log_line(&format!(
+        "[QUICK-PULL 200] serving id={} name={:?} size={}",
+        item.id, item.name, item.size_bytes
+    ));
 
     let h = resp.headers_mut();
     if let Ok(v) = item.id.parse() {
@@ -1955,17 +1969,46 @@ async fn api_list_transfers(
         .get("offset")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
+    let cursor = match (
+        q.get("after_pinned"),
+        q.get("after_created"),
+        q.get("after_id"),
+    ) {
+        (Some(p), Some(c), Some(id)) if !c.is_empty() && !id.is_empty() => {
+            Some((p == "1" || p == "true", c.as_str(), id.as_str()))
+        }
+        _ => None,
+    };
     let archived = match q.get("archived").map(String::as_str) {
         None | Some("0" | "false") => Some(false),
         Some("1" | "true") => Some(true),
         Some("all") => None,
         _ => return Err(json_err(StatusCode::BAD_REQUEST, "archived 应为 0、1、false、true 或 all")),
     };
+    let hydrate_text = q
+        .get("summary")
+        .map(|v| v != "1" && v != "true")
+        .unwrap_or(true);
     let list = state
         .db
-        .list_transfers_paged(direction, kind, search, limit, offset, archived)
+        .list_transfers_cursor_opts(direction, kind, search, limit, offset, archived, cursor, hydrate_text)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     Ok(Json(list))
+}
+
+async fn api_get_transfer(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<TransferItem>, (StatusCode, Json<serde_json::Value>)> {
+    let _ = authenticate_or_local(&state, Some(peer), &headers)?;
+    let item = state
+        .db
+        .get_transfer(&id)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "文件记录不存在"))?;
+    Ok(Json(item))
 }
 
 #[derive(Deserialize)]
@@ -2221,13 +2264,7 @@ async fn api_transfer_raw(
         .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "文件不存在"))?;
 
     let attachment = q.get("download").map(|v| v == "1").unwrap_or(false);
-    if device.is_some() && item.direction == "outbound" && attachment && item.acknowledged_at.is_none() {
-        if let Ok(Some(updated)) = state.db.acknowledge_transfer(&item.id) {
-            let _ = state.events.send(RealtimeEvent::TransferUpdated(updated));
-        }
-    }
-
-    stream_file_response(
+    let resp = stream_file_response(
         Path::new(&item.stored_path),
         &item.name,
         &item.mime_type,
@@ -2235,7 +2272,15 @@ async fn api_transfer_raw(
         attachment,
     )
     .await
-    .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))
+    .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))?;
+
+    if device.is_some() && item.direction == "outbound" && attachment && item.acknowledged_at.is_none() {
+        if let Ok(Some(updated)) = state.db.acknowledge_transfer(&item.id) {
+            let _ = state.events.send(RealtimeEvent::TransferUpdated(updated));
+        }
+    }
+
+    Ok(resp)
 }
 
 async fn api_transfer_preview(

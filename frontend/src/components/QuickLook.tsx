@@ -63,7 +63,9 @@ export function QuickLook({
     windowRef.current?.focus({ preventScroll: true })
     return () => {
       const selector = `[data-transfer-id="${CSS.escape(currentItemIdRef.current)}"]`
-      const itemEl = document.querySelector<HTMLElement>(selector)
+      const itemEl =
+        document.querySelector<HTMLElement>(selector) ||
+        document.querySelector<HTMLElement>('.transfer-views-root [tabindex="0"]')
       if (itemEl) {
         itemEl.focus({ preventScroll: true })
       } else {
@@ -184,19 +186,24 @@ export function QuickLook({
 
   return (
     <div
-      className={`quicklook-backdrop ${stage}`}
+      className="quicklook-root"
       role="dialog"
       aria-modal="true"
       aria-label={`快速查看：${item.name}`}
-      onMouseDown={e => {
-        if (e.target === e.currentTarget) onClose()
-      }}
     >
+      <div
+        className={`quicklook-backdrop ${stage}`}
+        aria-hidden="true"
+        onMouseDown={onClose}
+      />
       <div
         ref={windowRef}
         tabIndex={-1}
         className={`quicklook-window ${stage}`}
-        onKeyDown={handleModalKeyDown}
+        onKeyDown={e => {
+          if (stage === 'exit') return
+          handleModalKeyDown(e)
+        }}
       >
         <header className="ql-header">
           <div className="ql-title-group">
@@ -232,7 +239,9 @@ export function QuickLook({
             <button
               type="button"
               className="btn btn-secondary"
+              disabled={stage === 'exit'}
               onClick={() => {
+                if (stage === 'exit') return
                 void onToggleArchive(item).then(ok => {
                   if (ok) onClose()
                 })
@@ -341,7 +350,7 @@ export function QuickLook({
                 <p>
                   {item.kind === 'image' && imgFailed
                     ? '原件已完整保留。当前系统未安装 HEIF 图像解码扩展，可在默认看图应用中打开。'
-                    : `文件大小 ${formatBytes(item.size_bytes)} · SHA-256 前缀 ${item.sha256.slice(0, 16)}…`}
+                    : `文件大小 ${formatBytes(item.size_bytes)}`}
                 </p>
                 {isTauriDesktop() && (
                   <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
@@ -352,14 +361,6 @@ export function QuickLook({
                     >
                       <Icon name="external" size={14} />
                       使用默认程序打开
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() => void revealTransferInExplorer(item.id).catch(e => notify(formatError(e)))}
-                    >
-                      <Icon name="folder" size={14} />
-                      在资源管理器中显示
                     </button>
                   </div>
                 )}

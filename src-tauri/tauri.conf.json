@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "隔空快传",
   "mainBinaryName": "AirBridge",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "identifier": "app.airbridge.desktop",
   "build": {
     "devUrl": "http://127.0.0.1:5175",

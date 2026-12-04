@@ -29,6 +29,7 @@ export function MobileDropApp() {
   const [outboundItems, setOutboundItems] = useState<TransferItem[]>([])
   const [recentSent, setRecentSent] = useState<TransferItem[]>([])
   const [shortcutUrls, setShortcutUrls] = useState<ShortcutUrls | null>(null)
+  const [shortcutFailed, setShortcutFailed] = useState(false)
   const [textDraft, setTextDraft] = useState('')
   const [sendingText, setSendingText] = useState(false)
   const [copyingId, setCopyingId] = useState<string | null>(null)
@@ -60,16 +61,25 @@ export function MobileDropApp() {
     return () => mq.removeEventListener('change', apply)
   }, [])
 
+  const loadShortcutUrls = useCallback(async () => {
+    setShortcutFailed(false)
+    try {
+      const urls = await fetchMyShortcutUrls()
+      setShortcutUrls(urls)
+    } catch {
+      setShortcutFailed(true)
+    }
+  }, [])
+
   const loadData = useCallback(async () => {
-    const [outList, inList, urls] = await Promise.all([
+    const [outList, inList] = await Promise.all([
       apiFetch<TransferItem[]>('/api/transfers?direction=outbound&limit=80'),
       apiFetch<TransferItem[]>('/api/transfers?direction=inbound&limit=20'),
-      fetchMyShortcutUrls().catch(() => null),
     ])
     setOutboundItems(outList)
     setRecentSent(inList)
-    if (urls) setShortcutUrls(urls)
-  }, [])
+    void loadShortcutUrls()
+  }, [loadShortcutUrls])
 
   useEffect(() => {
     async function bootstrap() {
@@ -89,7 +99,6 @@ export function MobileDropApp() {
           window.history.replaceState({}, '', window.location.pathname)
           setPaired(true)
           await loadData()
-          notify('已配对')
           return
         } catch (e) {
           notify(formatError(e))
@@ -119,7 +128,14 @@ export function MobileDropApp() {
 
   useEffect(() => {
     if (!paired) return
+    let connectedOnce = false
     const es = new EventSource('/api/events')
+    es.onopen = () => {
+      if (connectedOnce) {
+        void loadData()
+      }
+      connectedOnce = true
+    }
     es.onmessage = ev => {
       try {
         const msg = JSON.parse(ev.data) as RealtimeMessage
@@ -133,8 +149,28 @@ export function MobileDropApp() {
           if (msg.data.archived_at) {
             setOutboundItems(prev => prev.filter(x => x.id !== msg.data.id))
             setRecentSent(prev => prev.filter(x => x.id !== msg.data.id))
+          } else if (msg.data.direction === 'outbound') {
+            setOutboundItems(prev => {
+              const exists = prev.some(x => x.id === msg.data.id)
+              const next = exists
+                ? prev.map(x => (x.id === msg.data.id ? msg.data : x))
+                : [msg.data, ...prev]
+              return next.sort((a, b) => {
+                if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+                if (a.created_at !== b.created_at) return b.created_at.localeCompare(a.created_at)
+                return b.id.localeCompare(a.id)
+              })
+            })
           } else {
-            setOutboundItems(prev => prev.map(x => (x.id === msg.data.id ? msg.data : x)))
+            setRecentSent(prev => {
+              const exists = prev.some(x => x.id === msg.data.id)
+              const next = exists
+                ? prev.map(x => (x.id === msg.data.id ? msg.data : x))
+                : [msg.data, ...prev]
+              return next
+                .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+                .slice(0, 20)
+            })
           }
         } else if (msg.event === 'transfer_deleted') {
           setOutboundItems(prev => prev.filter(x => x.id !== msg.data.id))
@@ -428,7 +464,7 @@ export function MobileDropApp() {
                   {uploading ? `正在上传 ${progress}%…` : '选择照片、视频或文件'}
                 </strong>
                 <small style={{ color: 'var(--ink-secondary)', fontSize: 12.5 }}>
-                  原画质直传 · 秒达电脑
+                  原画质直传
                 </small>
               </button>
 
@@ -484,7 +520,6 @@ export function MobileDropApp() {
                         {formatBytes(item.size_bytes)} · {formatRelativeTime(item.created_at)}
                       </small>
                     </div>
-                    <span style={{ fontSize: 12, color: 'var(--success)' }}>已送达</span>
                   </div>
                 ))}
               </section>
@@ -510,7 +545,7 @@ export function MobileDropApp() {
                       style={{ width: 38, height: 38, borderRadius: 8, marginTop: 2 }}
                     >
                       {item.kind === 'image' && item.has_preview ? (
-                        <img src={mediaUrl('', item.id, 'preview')} alt="" />
+                        <img src={mediaUrl('', item.id, 'thumb')} alt="" loading="lazy" decoding="async" />
                       ) : (
                         <Icon name={kindIconName(item.kind)} size={18} />
                       )}
@@ -519,21 +554,8 @@ export function MobileDropApp() {
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ fontWeight: 600, wordBreak: 'break-all', fontSize: 14 }}>{item.name}</div>
                       {isTextLike && previewSnippet && (
-                        <div
-                          style={{
-                            marginTop: 6,
-                            padding: '8px 10px',
-                            borderRadius: 8,
-                            background: 'var(--bg-canvas)',
-                            border: '1px solid var(--hairline)',
-                            fontSize: 13,
-                            lineHeight: 1.5,
-                            wordBreak: 'break-all',
-                            userSelect: 'text',
-                          }}
-                        >
-                          {previewSnippet.slice(0, 280)}
-                          {(previewSnippet.length > 280 || item.text_content === null) ? '…' : ''}
+                        <div className="mobile-text-clamp">
+                          {previewSnippet}
                         </div>
                       )}
                       <small style={{ display: 'block', marginTop: 4, fontSize: 12, color: 'var(--ink-secondary)' }}>
@@ -592,7 +614,7 @@ export function MobileDropApp() {
                   }
                 >
                   <Icon name="copy" size={15} />
-                  复制「发往电脑」链接 (POST)
+                  复制「发往电脑」链接
                 </button>
                 <button
                   type="button"
@@ -605,7 +627,14 @@ export function MobileDropApp() {
                   }
                 >
                   <Icon name="copy" size={15} />
-                  复制「获取电脑文件」链接 (GET)
+                  复制「获取电脑文件」链接
+                </button>
+              </div>
+            ) : shortcutFailed ? (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                <span style={{ fontSize: 13, color: 'var(--danger)' }}>获取专属链接失败，请检查网络连接</span>
+                <button type="button" className="btn btn-secondary" onClick={() => void loadShortcutUrls()}>
+                  重试
                 </button>
               </div>
             ) : (
@@ -614,26 +643,24 @@ export function MobileDropApp() {
               </p>
             )}
 
-            <div
-              style={{
-                padding: 12,
-                borderRadius: 10,
-                background: 'var(--bg-canvas)',
-                border: '1px solid var(--hairline)',
-                fontSize: 13,
-                lineHeight: 1.6,
-              }}
-            >
-              <strong>快捷指令填法：</strong>
-              <ol style={{ margin: '6px 0 0', paddingLeft: 18 }}>
-                <li>
-                  <strong>发往电脑：</strong>共享表单输入外层加<strong>「重复［输入快捷指令的信息］中的每一项」</strong>，内部放「获取 URL 内容」（<code>POST</code>，头部留空，表单文件字段绑定<strong>「重复项目」</strong>）。
-                </li>
-                <li>
-                  <strong>获取电脑文件：</strong>「获取 URL 内容」粘贴拉取链接（<code>GET</code>，头部留空）→ 如果「文件大小 大于 0」→「存储文件」。
-                </li>
-              </ol>
-            </div>
+            <details className="apple-disclosure">
+              <summary className="apple-disclosure-summary" style={{ padding: '10px 12px' }}>
+                <div>
+                  <strong style={{ fontSize: 13 }}>查看快捷指令配置步骤</strong>
+                </div>
+                <Icon name="chevronRight" size={14} className="disclosure-chevron" />
+              </summary>
+              <div className="apple-disclosure-body" style={{ fontSize: 12.5, lineHeight: 1.6 }}>
+                <ol style={{ margin: 0, paddingLeft: 18 }}>
+                  <li>
+                    <strong>发往电脑：</strong>共享表单输入外层加<strong>「重复每一项」</strong>，内部放「获取 URL 内容」（方法 <code>POST</code>，头部留空，表单文件字段绑定<strong>「重复项目」</strong>）。
+                  </li>
+                  <li>
+                    <strong>获取电脑文件：</strong>「获取 URL 内容」粘贴拉取链接（方法 <code>GET</code>，头部留空）→ 如果「文件大小 大于 0」→「存储文件」。
+                  </li>
+                </ol>
+              </div>
+            </details>
           </section>
         )}
       </div>
