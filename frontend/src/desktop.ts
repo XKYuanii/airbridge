@@ -24,12 +24,25 @@ export function isTauriDesktop(): boolean {
 
 let cachedRuntime: Promise<RuntimeInfo> | null = null
 
+async function invokeRuntimeInfoWithRetry(): Promise<RuntimeInfo> {
+  let lastErr: unknown = null
+  for (let attempt = 0; attempt < 10; attempt++) {
+    try {
+      return await invoke<RuntimeInfo>('get_runtime_info')
+    } catch (err) {
+      lastErr = err
+      await new Promise(r => setTimeout(r, 25))
+    }
+  }
+  throw lastErr
+}
+
 export function getRuntimeInfo(): Promise<RuntimeInfo> {
   if (!isTauriDesktop()) {
     return Promise.resolve({
       backend_url: window.location.origin,
       instance_token: '',
-      app_version: '1.2.0',
+      app_version: '1.4.0',
       data_dir: '',
       save_dir: '',
       mdns_host: window.location.hostname,
@@ -37,7 +50,7 @@ export function getRuntimeInfo(): Promise<RuntimeInfo> {
     })
   }
   if (!cachedRuntime) {
-    cachedRuntime = invoke<RuntimeInfo>('get_runtime_info').catch(err => {
+    cachedRuntime = invokeRuntimeInfoWithRetry().catch(err => {
       cachedRuntime = null
       throw err
     })

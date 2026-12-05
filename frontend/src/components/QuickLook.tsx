@@ -1038,8 +1038,13 @@ export function QuickLook({
     }
   }
 
-  const rawSrc = mediaUrl(baseUrl, item.id, 'raw', false, undefined, item)
-  const previewSrc = mediaUrl(baseUrl, item.id, 'preview', false, previewVersionTag(item), item)
+  const mediaReady = Boolean(baseUrl) || !isTauriDesktop()
+  const rawSrc = mediaReady ? mediaUrl(baseUrl, item.id, 'raw', false, undefined, item) : ''
+  const previewSrc = mediaReady
+    ? mediaUrl(baseUrl, item.id, 'preview', false, previewVersionTag(item), item)
+    : ''
+  const isHeifImage =
+    /\.(heic|heif|avif)$/i.test(item.name) || /image\/(hei|avif)/i.test(item.mime_type || '')
   const isHttpUrl =
     item.kind === 'text' &&
     Boolean(exactFullText?.trim().match(/^https?:\/\/\S+$/i))
@@ -1174,7 +1179,11 @@ export function QuickLook({
           )}
 
           <div key={currentSnapKey} className="ql-media-swap">
-            {item.kind === 'image' && !imgFailed ? (
+            {!mediaReady && (item.kind === 'image' || item.kind === 'video' || item.kind === 'audio' || item.kind === 'pdf') ? (
+              <span style={{ color: 'var(--ink-secondary)', fontSize: 12.5 }}>
+                {lang === 'en' ? 'Loading preview…' : '正在加载预览…'}
+              </span>
+            ) : item.kind === 'image' && !imgFailed ? (
               <PanZoomStage
                 mode="image"
                 lang={lang}
@@ -1251,7 +1260,11 @@ export function QuickLook({
                 <h3>{item.name}</h3>
                 <p>
                   {item.kind === 'image' && imgFailed
-                    ? t.qlHeifFallbackHint
+                    ? isHeifImage
+                      ? t.qlHeifFallbackHint
+                      : lang === 'en'
+                        ? 'Preview failed to load. You can open the original file in your default viewer.'
+                        : '图片预览加载失败，可在默认看图应用中打开。'
                     : `${formatBytes(item.size_bytes)}`}
                 </p>
                 {isTauriDesktop() && (

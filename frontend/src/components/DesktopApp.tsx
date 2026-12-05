@@ -805,7 +805,7 @@ export function DesktopApp() {
 
   const loadStatusAndSettings = useCallback(async () => {
     const pre = bootPrefetchRef.current
-    const info = await (pre ? pre.runtime : getRuntimeInfo())
+    const info = await (pre ? pre.runtime.catch(() => getRuntimeInfo()) : getRuntimeInfo())
     setBaseUrl(info.backend_url)
     if (!didSeedRuntimeLangRef.current && info.language) {
       didSeedRuntimeLangRef.current = true
@@ -815,8 +815,8 @@ export function DesktopApp() {
       setLang(prev => (prev === earlyLang ? prev : earlyLang))
     }
     const [st, versioned] = await Promise.all([
-      pre ? pre.status : apiFetch<ServerStatus>('/api/status'),
-      pre ? pre.settings : fetchSettingsWithRev(),
+      pre ? pre.status.catch(() => apiFetch<ServerStatus>('/api/status')) : apiFetch<ServerStatus>('/api/status'),
+      pre ? pre.settings.catch(() => fetchSettingsWithRev()) : fetchSettingsWithRev(),
     ])
     setStatus(st)
     applyVersionedSettings(versioned)
@@ -857,24 +857,26 @@ export function DesktopApp() {
         const maxPages = Math.max(1, Math.ceil(desiredMinCount / PAGE_SIZE))
 
         for (let p = 0; p < maxPages; p++) {
+          const fetchPage = () =>
+            fetchTransfers({
+              archived,
+              direction,
+              kind: targetKind,
+              q: targetQ || undefined,
+              limit: PAGE_SIZE,
+              summary: 1,
+              ...(cursor
+                ? {
+                    after_pinned: cursor.pinned,
+                    after_created: cursor.created_at,
+                    after_id: cursor.id,
+                  }
+                : {}),
+            })
           const page: TransferItem[] =
             p === 0 && useBootTransfers
-              ? await useBootTransfers
-              : await fetchTransfers({
-                  archived,
-                  direction,
-                  kind: targetKind,
-                  q: targetQ || undefined,
-                  limit: PAGE_SIZE,
-                  summary: 1,
-                  ...(cursor
-                    ? {
-                        after_pinned: cursor.pinned,
-                        after_created: cursor.created_at,
-                        after_id: cursor.id,
-                      }
-                    : {}),
-                })
+              ? await useBootTransfers.catch(() => fetchPage())
+              : await fetchPage()
           if (myGen !== queryGenRef.current) return 'superseded'
           for (const row of page) {
             if (!seen.has(row.id)) {
@@ -966,10 +968,15 @@ export function DesktopApp() {
 
   // Re-query authoritative SQLite backend whenever tab, kindFilter, or debouncedQuery changes!
   useEffect(() => {
-    if (nav === 'settings') return
+    if (nav === 'settings') {
+      if (!settings || !status || !baseUrl) {
+        void loadStatusAndSettings().catch(e => notify(formatError(e)))
+      }
+      return
+    }
     scrollPaneRef.current?.scrollTo({ top: 0 })
     void fetchServerQuery(nav, kindFilter, debouncedQuery, PAGE_SIZE)
-  }, [debouncedQuery, fetchServerQuery, kindFilter, nav])
+  }, [baseUrl, debouncedQuery, fetchServerQuery, kindFilter, loadStatusAndSettings, nav, notify, settings, status])
 
   // Composite cursor pagination strictly anchored to the committed SERVER PAGE cursor & query generation!
   const handleLoadMore = useCallback(async () => {
