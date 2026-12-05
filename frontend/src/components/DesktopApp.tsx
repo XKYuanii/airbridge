@@ -1638,7 +1638,6 @@ export function DesktopApp() {
     (nav === 'all' && kindFilter === 'all' && !searchInput ? filteredItems.length : 0)
   const inboundCount = status?.inbound_count ?? 0
   const outboundPendingCount = status?.outbound_pending_count ?? 0
-  const displayArchivedCount = status?.archived_count ?? 0
 
   const archivableVisibleItems = useMemo(
     () =>
@@ -2777,7 +2776,6 @@ export function DesktopApp() {
           >
             <Icon name="archive" size={15} />
             {t.navArchived}
-            {displayArchivedCount > 0 && <span className="nav-badge">{displayArchivedCount}</span>}
           </button>
 
           <div className="sidebar-divider" />
