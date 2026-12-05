@@ -3,6 +3,7 @@ use crate::models::TransferItem;
 use image::ImageReader;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::mem::size_of;
@@ -11,12 +12,12 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{copy_nonoverlapping, null_mut};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
 use windows::core::{HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_EXISTS, GENERIC_READ, HANDLE, HGLOBAL,
-    HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    GlobalFree, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_EXISTS, GENERIC_READ, HANDLE,
+    HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     FileDispositionInfo, GetFileInformationByHandle, MoveFileExW, SetFileInformationByHandle,
@@ -574,34 +575,94 @@ pub fn query_process_exe_canonical(pid: u32) -> Option<String> {
     }
 }
 
+fn named_file_prep_gate(transfer_id: &str) -> Arc<Mutex<()>> {
+    static GATES: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map_mutex = GATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 512 {
+        map.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    map.entry(transfer_id.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
 pub fn ensure_clean_named_file(item: &TransferItem, staging_dir: &Path) -> Result<PathBuf, String> {
-    if let Some(exp) = &item.exported_path {
-        let p = PathBuf::from(exp);
-        if p.exists() {
-            return Ok(p);
+    if item.direction == "inbound" {
+        if let Some(exp) = &item.exported_path {
+            let p = PathBuf::from(exp);
+            if let Ok(m) = std::fs::metadata(&p) {
+                if m.is_file() && m.len() == item.size_bytes.max(0) as u64 {
+                    return Ok(p);
+                }
+            }
         }
     }
+    let sha_tag = &item.sha256[..item.sha256.len().min(16)];
+    let safe_id: String = item
+        .id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(64)
+        .collect();
+    let bucket_key = format!(
+        "{}-{}",
+        if safe_id.is_empty() { "item" } else { &safe_id },
+        if sha_tag.is_empty() { "0" } else { sha_tag }
+    );
+    let gate = named_file_prep_gate(&bucket_key);
+    let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+
     let src = PathBuf::from(&item.stored_path);
     if !src.exists() {
         return Err("原件文件不存在".into());
     }
-    let drag_dir = staging_dir.join("named").join(&item.id);
+    let drag_dir = staging_dir.join("named").join(&bucket_key);
     std::fs::create_dir_all(&drag_dir).map_err(|e| format!("创建临时导出目录失败：{e}"))?;
-    let clean_target = drag_dir.join(&item.name);
-    let valid_existing = std::fs::metadata(&clean_target)
-        .map(|m| m.is_file() && m.len() == item.size_bytes.max(0) as u64)
-        .unwrap_or(false);
-    if !valid_existing {
+    let safe_leaf = crate::transfer::sanitize_filename(&item.name, "file", "dat");
+    let clean_target = drag_dir.join(&safe_leaf);
+    if clean_target.parent() != Some(drag_dir.as_path()) {
+        return Err("非法临时文件路径".into());
+    }
+    let expected_len = item.size_bytes.max(0) as u64;
+    let is_valid_file = |p: &Path| -> bool {
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && m.len() == expected_len)
+            .unwrap_or(false)
+    };
+    if !is_valid_file(&clean_target) {
         let part_target = drag_dir.join(format!(".tmp-{}.part", Uuid::new_v4()));
-        if let Err(e) = std::fs::copy(&src, &part_target) {
-            let _ = std::fs::remove_file(&part_target);
-            return Err(format!("准备命名文件失败：{e}"));
+        match std::fs::copy(&src, &part_target) {
+            Ok(copied) if copied == expected_len => {}
+            Ok(copied) => {
+                let _ = std::fs::remove_file(&part_target);
+                return Err(format!("原件长度异常：期望 {expected_len} 字节，实际 {copied} 字节"));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&part_target);
+                return Err(format!("准备命名文件失败：{e}"));
+            }
         }
         if let Err(e) = std::fs::rename(&part_target, &clean_target) {
-            let _ = std::fs::remove_file(&part_target);
-            if !clean_target.exists() {
-                return Err(format!("发布命名文件失败：{e}"));
+            if is_valid_file(&clean_target) {
+                let _ = std::fs::remove_file(&part_target);
+                return Ok(clean_target);
             }
+            // Existing `clean_target` is locked on Windows with a stale/invalid size: publish into an isolated fresh bucket
+            // so the caller still receives a complete file bearing the exact clean leaf name!
+            let alt_dir = staging_dir
+                .join("named")
+                .join(format!("{bucket_key}-{}", Uuid::new_v4()));
+            if std::fs::create_dir_all(&alt_dir).is_ok() {
+                let alt_target = alt_dir.join(&safe_leaf);
+                if alt_target.parent() == Some(alt_dir.as_path())
+                    && std::fs::rename(&part_target, &alt_target).is_ok()
+                {
+                    return Ok(alt_target);
+                }
+            }
+            let _ = std::fs::remove_file(&part_target);
+            return Err(format!("发布命名文件失败：{e}"));
         }
     }
     Ok(clean_target)
@@ -621,6 +682,29 @@ pub fn detect_system_ui_language() -> &'static str {
     }
 }
 
+struct OwnedHGlobal(Option<HGLOBAL>);
+
+impl OwnedHGlobal {
+    fn new(h: HGLOBAL) -> Self {
+        Self(Some(h))
+    }
+
+    fn into_handle_transferred(mut self) -> HANDLE {
+        let h = self.0.take().expect("OwnedHGlobal already consumed");
+        HANDLE(h.0)
+    }
+}
+
+impl Drop for OwnedHGlobal {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            unsafe {
+                let _ = GlobalFree(Some(h));
+            }
+        }
+    }
+}
+
 pub fn copy_transfer_to_system_clipboard(
     owner_hwnd_raw: isize,
     item: &TransferItem,
@@ -629,19 +713,23 @@ pub fn copy_transfer_to_system_clipboard(
     mode: &str,
     is_en: bool,
 ) -> Result<String, String> {
-    if mode == "text" || item.kind == "text" || (mode == "auto" && item.kind == "code" && item.text_content.is_some()) {
-        let content = if let Some(t) = &item.text_content {
-            t.clone()
+    if mode == "text"
+        || item.kind == "text"
+        || (mode == "auto" && item.kind == "code" && item.text_content.is_some())
+    {
+        let text_hmem = if let Some(t) = &item.text_content {
+            alloc_unicode_text_hglobal(t)?
         } else {
-            std::fs::read_to_string(&item.stored_path).map_err(|e| {
+            let content = std::fs::read_to_string(&item.stored_path).map_err(|e| {
                 if is_en {
                     format!("Failed to read text: {e}")
                 } else {
                     format!("读取文本失败：{e}")
                 }
-            })?
+            })?;
+            alloc_unicode_text_hglobal(&content)?
         };
-        set_clipboard_data_blocks(owner_hwnd_raw, Some(&content), None, None, is_en)?;
+        publish_prepared_clipboard(owner_hwnd_raw, Some(text_hmem), None, None, is_en)?;
         return Ok(if is_en {
             "Copied text to clipboard".into()
         } else {
@@ -650,20 +738,32 @@ pub fn copy_transfer_to_system_clipboard(
     }
 
     let named_file = ensure_clean_named_file(item, staging_dir)?;
+    let hdrop_hmem = alloc_hdrop_hglobal(&named_file)?;
 
     if item.kind == "image" && mode != "file" {
         if let Some((rgba, w, h)) = load_rgba_for_clipboard(Path::new(&item.stored_path), preview_png) {
-            let dib = build_cf_dib_bgra(&rgba, w, h);
-            set_clipboard_data_blocks(owner_hwnd_raw, None, Some(&dib), Some(&named_file), is_en)?;
-            return Ok(if is_en {
-                "Copied image to clipboard".into()
-            } else {
-                "已复制图像到剪贴板".into()
-            });
+            // Build bottom-up BGRA CF_DIB directly inside target HGLOBAL BEFORE acquiring OpenClipboard,
+            // then drop `rgba` immediately so peak RAM is 1x fewer full-frame buffer and clipboard lock hold is <50us!
+            let dib_res = alloc_cf_dib_bgra_hglobal(&rgba, w, h);
+            drop(rgba);
+            if let Ok(dib_hmem) = dib_res {
+                publish_prepared_clipboard(
+                    owner_hwnd_raw,
+                    None,
+                    Some(dib_hmem),
+                    Some(hdrop_hmem),
+                    is_en,
+                )?;
+                return Ok(if is_en {
+                    "Copied image to clipboard".into()
+                } else {
+                    "已复制图像到剪贴板".into()
+                });
+            }
         }
     }
 
-    set_clipboard_data_blocks(owner_hwnd_raw, None, None, Some(&named_file), is_en)?;
+    publish_prepared_clipboard(owner_hwnd_raw, None, None, Some(hdrop_hmem), is_en)?;
     Ok(if is_en {
         format!("Copied \"{}\" to clipboard", item.name)
     } else {
@@ -687,19 +787,30 @@ fn load_rgba_for_clipboard(stored_path: &Path, preview_png: &Path) -> Option<(Ve
     if let Ok(reader) = ImageReader::open(source) {
         if let Ok(reader) = reader.with_guessed_format() {
             if let Ok(img) = reader.decode() {
-                let rgba = img.to_rgba8();
-                return Some((rgba.to_vec(), rgba.width(), rgba.height()));
+                // Consume DynamicImage without cloning when already Rgba8
+                let rgba = img.into_rgba8();
+                let (w, h) = rgba.dimensions();
+                return Some((rgba.into_raw(), w, h));
             }
         }
     }
     decode_image_with_wic(stored_path).ok()
 }
 
-fn build_cf_dib_bgra(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+fn alloc_cf_dib_bgra_hglobal(rgba: &[u8], width: u32, height: u32) -> Result<OwnedHGlobal, String> {
     let hdr_size = size_of::<BITMAPINFOHEADER>();
-    let row_bytes = (width as usize) * 4;
-    let img_bytes = row_bytes * (height as usize);
-    let mut out = vec![0u8; hdr_size + img_bytes];
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "图像行宽溢出".to_string())?;
+    let img_bytes = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| "图像像素大小溢出".to_string())?;
+    let total_bytes = hdr_size
+        .checked_add(img_bytes)
+        .ok_or_else(|| "DIB 缓冲大小溢出".to_string())?;
+    if rgba.len() < img_bytes {
+        return Err("RGBA 像素长度不足".into());
+    }
 
     let bmi = BITMAPINFOHEADER {
         biSize: hdr_size as u32,
@@ -716,37 +827,56 @@ fn build_cf_dib_bgra(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     };
 
     unsafe {
-        copy_nonoverlapping(&bmi as *const _ as *const u8, out.as_mut_ptr(), hdr_size);
-    }
-
-    // Convert top-down RGBA -> bottom-up BGRA
-    for y in 0..(height as usize) {
-        let src_row = &rgba[y * row_bytes..(y + 1) * row_bytes];
-        let dst_y = (height as usize) - 1 - y;
-        let dst_row = &mut out[hdr_size + dst_y * row_bytes..hdr_size + (dst_y + 1) * row_bytes];
-        for x in 0..(width as usize) {
-            let si = x * 4;
-            dst_row[si] = src_row[si + 2];     // B
-            dst_row[si + 1] = src_row[si + 1]; // G
-            dst_row[si + 2] = src_row[si];     // R
-            dst_row[si + 3] = src_row[si + 3]; // A
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, total_bytes)
+            .map_err(|e| format!("分配剪贴板图像内存失败：{e}"))?;
+        let owned = OwnedHGlobal::new(hmem);
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            return Err("锁定剪贴板图像内存失败".into());
         }
+        copy_nonoverlapping(&bmi as *const _ as *const u8, ptr, hdr_size);
+
+        let dst_pixels = std::slice::from_raw_parts_mut(ptr.add(hdr_size), img_bytes);
+        for y in 0..(height as usize) {
+            let src_row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+            let dst_y = (height as usize) - 1 - y;
+            let dst_row = &mut dst_pixels[dst_y * row_bytes..(dst_y + 1) * row_bytes];
+            for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                d[0] = s[2]; // B
+                d[1] = s[1]; // G
+                d[2] = s[0]; // R
+                d[3] = s[3]; // A
+            }
+        }
+        let _ = GlobalUnlock(hmem);
+        Ok(owned)
     }
-    out
 }
 
-fn alloc_global_bytes(bytes: &[u8]) -> Result<HGLOBAL, String> {
+fn alloc_global_owned(bytes: &[u8]) -> Result<OwnedHGlobal, String> {
     unsafe {
         let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
             .map_err(|e| format!("分配剪贴板内存失败：{e}"))?;
+        let owned = OwnedHGlobal::new(hmem);
         let ptr = GlobalLock(hmem);
         if ptr.is_null() {
             return Err("锁定剪贴板内存失败".into());
         }
         copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
         let _ = GlobalUnlock(hmem);
-        Ok(hmem)
+        Ok(owned)
     }
+}
+
+fn alloc_unicode_text_hglobal(text: &str) -> Result<OwnedHGlobal, String> {
+    let wide = to_wide(text);
+    let raw_bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
+    alloc_global_owned(raw_bytes)
+}
+
+fn alloc_hdrop_hglobal(file_path: &Path) -> Result<OwnedHGlobal, String> {
+    let drop_bytes = build_cf_hdrop_bytes(file_path);
+    alloc_global_owned(&drop_bytes)
 }
 
 fn build_cf_hdrop_bytes(file_path: &Path) -> Vec<u8> {
@@ -802,11 +932,11 @@ fn fallback_clipboard_hwnd() -> Option<HWND> {
     (raw != 0).then(|| HWND(raw as *mut _))
 }
 
-fn set_clipboard_data_blocks(
+fn publish_prepared_clipboard(
     owner_hwnd_raw: isize,
-    text: Option<&str>,
-    dib_bytes: Option<&[u8]>,
-    hdrop_file: Option<&Path>,
+    text_hmem: Option<OwnedHGlobal>,
+    dib_hmem: Option<OwnedHGlobal>,
+    hdrop_hmem: Option<OwnedHGlobal>,
     is_en: bool,
 ) -> Result<(), String> {
     let _serial = CLIPBOARD_LOCK.lock().map_err(|_| {
@@ -847,47 +977,69 @@ fn set_clipboard_data_blocks(
                 }
             })?;
 
-            if let Some(t) = text {
-                let wide = to_wide(t);
-                let raw_bytes =
-                    std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-                let hmem = alloc_global_bytes(raw_bytes)?;
-                SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).map_err(|e| {
+            if let Some(hmem) = text_hmem {
+                let raw = hmem.0.expect("text HGLOBAL");
+                SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(raw.0))).map_err(|e| {
                     if is_en {
                         format!("Failed to write clipboard text: {e}")
                     } else {
                         format!("写入剪贴板文本失败：{e}")
                     }
                 })?;
+                let _ = hmem.into_handle_transferred();
             }
 
-            if let Some(dib) = dib_bytes {
-                let hmem = alloc_global_bytes(dib)?;
-                SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hmem.0))).map_err(|e| {
+            if let Some(hmem) = dib_hmem {
+                let raw = hmem.0.expect("dib HGLOBAL");
+                SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(raw.0))).map_err(|e| {
                     if is_en {
                         format!("Failed to write clipboard image: {e}")
                     } else {
                         format!("写入剪贴板图像失败：{e}")
                     }
                 })?;
+                let _ = hmem.into_handle_transferred();
             }
 
-            if let Some(fp) = hdrop_file {
-                let drop_bytes = build_cf_hdrop_bytes(fp);
-                let hmem = alloc_global_bytes(&drop_bytes)?;
-                SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hmem.0))).map_err(|e| {
+            if let Some(hmem) = hdrop_hmem {
+                let raw = hmem.0.expect("hdrop HGLOBAL");
+                SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(raw.0))).map_err(|e| {
                     if is_en {
                         format!("Failed to write clipboard file: {e}")
                     } else {
                         format!("写入剪贴板文件失败：{e}")
                     }
                 })?;
+                let _ = hmem.into_handle_transferred();
             }
             Ok(())
         })();
 
         let _ = CloseClipboard();
         res
+    }
+}
+
+pub fn is_primary_mouse_drag_active(hwnd_raw: isize) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+        fn IsWindow(hwnd: *mut core::ffi::c_void) -> i32;
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    const SM_SWAPBUTTON: i32 = 23;
+    const VK_LBUTTON: i32 = 0x01;
+    const VK_RBUTTON: i32 = 0x02;
+    unsafe {
+        if hwnd_raw != 0 && IsWindow(hwnd_raw as *mut _) == 0 {
+            return false;
+        }
+        let vkey = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        (GetAsyncKeyState(vkey) as u16 & 0x8000) != 0
     }
 }
 

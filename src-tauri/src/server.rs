@@ -4,7 +4,7 @@ use crate::mdns::MdnsHandle;
 use crate::models::{AppSettings, BatchAction, DeviceRecord, RealtimeEvent, ServerStatus, TransferItem};
 use crate::qr::render_svg_qr;
 use crate::reqlog::RequestLogger;
-use crate::transfer::{is_heif_magic, IngestMeta, TransferEngine};
+use crate::transfer::{is_heif_magic, IngestError, IngestMeta, TransferEngine};
 use crate::webdav;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
@@ -24,7 +24,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
@@ -68,6 +68,7 @@ pub struct ServerController {
 
 struct RunningListener {
     shutdown: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
     listening_lan: bool,
     port: u16,
 }
@@ -78,6 +79,24 @@ impl ServerController {
             inner: Mutex::new(None),
             mdns: Mutex::new(None),
             settings_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub fn stop_now(&self) {
+        if let Ok(mut mdns_guard) = self.mdns.lock() {
+            if let Some(old_mdns) = mdns_guard.take() {
+                old_mdns.shutdown();
+            }
+        }
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(mut running) = guard.take() {
+                if let Some(tx) = running.shutdown.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(task) = running.task.take() {
+                    task.abort();
+                }
+            }
         }
     }
 
@@ -98,15 +117,23 @@ impl ServerController {
     }
 
     pub async fn start_or_reload(&self, state: AppState, listen_lan: bool, preferred_port: u16) -> Result<u16, String> {
-        let old_shutdown = self
+        let old_running = self
             .inner
             .lock()
             .map_err(|_| "服务锁异常".to_string())?
-            .take()
-            .and_then(|mut r| r.shutdown.take());
-        if let Some(tx) = old_shutdown {
-            let _ = tx.send(());
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            .take();
+        if let Some(mut r) = old_running {
+            if let Some(tx) = r.shutdown.take() {
+                let _ = tx.send(());
+            }
+            if let Some(mut task) = r.task.take() {
+                if tokio::time::timeout(std::time::Duration::from_millis(120), &mut task)
+                    .await
+                    .is_err()
+                {
+                    task.abort();
+                }
+            }
         }
 
         let bind_ip = if listen_lan {
@@ -161,7 +188,7 @@ impl ServerController {
         let router = build_router(state);
         let (tx, rx) = oneshot::channel::<()>();
 
-        tokio::spawn(async move {
+        let srv_task = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,
                 router.into_make_service_with_connect_info::<SocketAddr>(),
@@ -176,6 +203,7 @@ impl ServerController {
         let mut guard = self.inner.lock().map_err(|_| "服务锁异常".to_string())?;
         *guard = Some(RunningListener {
             shutdown: Some(tx),
+            task: Some(srv_task),
             listening_lan: listen_lan,
             port: actual_port,
         });
@@ -319,7 +347,7 @@ async fn cors_and_logging_middleware(
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, orig.parse().unwrap());
         h.insert(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            "X-AirBridge-Id, X-AirBridge-Kind, X-AirBridge-Name, X-Settings-Rev"
+            "X-AirBridge-Id, X-AirBridge-Kind, X-AirBridge-Name, X-AirBridge-Sha256, X-AirBridge-Created-At, X-Settings-Rev"
                 .parse()
                 .unwrap(),
         );
@@ -544,16 +572,15 @@ async fn api_status(
     headers: HeaderMap,
 ) -> Result<Json<ServerStatus>, (StatusCode, Json<serde_json::Value>)> {
     let _ = authenticate_or_local(&state, Some(peer), &headers)?;
-    let settings = state.db.get_settings().map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let settings = state
+        .db
+        .get_settings()
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     let (listening_lan, port) = state.controller.current_binding();
     let lan_ips = crate::mdns::detect_lan_ipv4s();
-    let devices = state.db.list_devices().unwrap_or_default();
-    let active_devices = devices.iter().filter(|d| d.revoked_at.is_none()).count();
-    let paired_devices = devices
-        .iter()
-        .filter(|d| d.revoked_at.is_none() && d.last_seen_at.is_some())
-        .count();
-    let (active_total_count, inbound_count, outbound_pending_count, archived_count) = state.db.counts()
+    let summary = state
+        .db
+        .status_summary()
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     let base = preferred_base_url(&state, port, &lan_ips, &settings);
     let externally_reachable = listening_lan || !settings.tailscale_domain.trim().is_empty();
@@ -569,12 +596,12 @@ async fn api_status(
         drop_url: if externally_reachable { format!("{base}/drop") } else { String::new() },
         quick_send_url: format!("{base}/api/quick-send"),
         quick_pull_url: format!("{base}/api/quick-pull"),
-        active_devices,
-        paired_devices,
-        active_total_count,
-        archived_count,
-        inbound_count,
-        outbound_pending_count,
+        active_devices: summary.active_devices,
+        paired_devices: summary.paired_devices,
+        active_total_count: summary.active_total,
+        archived_count: summary.archived,
+        inbound_count: summary.inbound,
+        outbound_pending_count: summary.outbound_pending,
     }))
 }
 
@@ -1020,10 +1047,102 @@ async fn api_shortcuts_guide(
 struct WireTap {
     total_bytes: usize,
     head_preview: Vec<u8>,
-    fallback_buf: Option<Vec<u8>>,
+    fallback_chunks: Option<Vec<Bytes>>,
+    fallback_tail: Vec<u8>,
+    fallback_bytes: usize,
+    saw_stream_error: bool,
 }
 
 const MAX_FALLBACK_BUFFER: usize = 64 * 1024 * 1024;
+const MAX_FALLBACK_CHUNKS: usize = 8192;
+const FALLBACK_COALESCE_SLAB: usize = 64 * 1024;
+const FALLBACK_COMPACT_SLAB: usize = 1024 * 1024;
+
+impl WireTap {
+    fn record_chunk(&mut self, bytes: &Bytes, already_committed: bool) {
+        self.total_bytes += bytes.len();
+        if self.head_preview.len() < 2048 {
+            let take = (2048 - self.head_preview.len()).min(bytes.len());
+            self.head_preview.extend_from_slice(&bytes[..take]);
+        }
+        if already_committed {
+            self.fallback_chunks = None;
+            self.fallback_tail.clear();
+            self.fallback_bytes = 0;
+            return;
+        }
+        let next_fb = self.fallback_bytes.saturating_add(bytes.len());
+        if next_fb > MAX_FALLBACK_BUFFER || self.fallback_chunks.is_none() {
+            self.fallback_chunks = None;
+            self.fallback_tail.clear();
+            self.fallback_bytes = 0;
+            return;
+        }
+        if let Some(ref mut chunks) = self.fallback_chunks {
+            let slab_target = if chunks.len() >= MAX_FALLBACK_CHUNKS / 2 {
+                FALLBACK_COMPACT_SLAB
+            } else {
+                FALLBACK_COALESCE_SLAB
+            };
+            if bytes.len() >= 4096
+                && chunks.len() < MAX_FALLBACK_CHUNKS / 2
+                && self.fallback_tail.is_empty()
+            {
+                chunks.push(bytes.clone());
+            } else {
+                self.fallback_tail.extend_from_slice(bytes);
+                if self.fallback_tail.len() >= slab_target {
+                    if chunks.len() + 1 < MAX_FALLBACK_CHUNKS {
+                        let slab = std::mem::take(&mut self.fallback_tail);
+                        chunks.push(Bytes::from(slab));
+                    } else {
+                        self.fallback_chunks = None;
+                        self.fallback_tail.clear();
+                        self.fallback_bytes = 0;
+                        return;
+                    }
+                }
+            }
+            self.fallback_bytes = next_fb;
+        }
+    }
+
+    fn record_error(&mut self) {
+        self.saw_stream_error = true;
+        self.fallback_chunks = None;
+        self.fallback_tail.clear();
+        self.fallback_bytes = 0;
+    }
+}
+
+struct ReturnableBodyStream<S> {
+    inner: Option<S>,
+    return_slot: Arc<Mutex<Option<S>>>,
+}
+
+impl<S: futures_util::Stream + Unpin> futures_util::Stream for ReturnableBodyStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match self.inner.as_mut() {
+            Some(s) => std::pin::Pin::new(s).poll_next(cx),
+            None => std::task::Poll::Ready(None),
+        }
+    }
+}
+
+impl<S> Drop for ReturnableBodyStream<S> {
+    fn drop(&mut self) {
+        if let Some(s) = self.inner.take() {
+            if let Ok(mut guard) = self.return_slot.lock() {
+                *guard = Some(s);
+            }
+        }
+    }
+}
 
 async fn api_quick_send(
     State(state): State<AppState>,
@@ -1070,36 +1189,55 @@ async fn receive_shortcut(
             json_err(StatusCode::BAD_REQUEST, "multipart/form-data 缺少 boundary 参数")
         })?;
 
+        let committed_parts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recoverable_header_err = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tap = Arc::new(Mutex::new(WireTap {
             total_bytes: 0,
             head_preview: Vec::with_capacity(2048),
-            fallback_buf: Some(Vec::new()),
+            fallback_chunks: Some(Vec::with_capacity(64)),
+            fallback_tail: Vec::new(),
+            fallback_bytes: 0,
+            saw_stream_error: false,
         }));
         let tap_for_stream = tap.clone();
+        let committed_for_stream = committed_parts.clone();
 
-        let body_stream = req.into_body().into_data_stream().map(move |chunk_res| {
-            if let Ok(ref bytes) = chunk_res {
-                if let Ok(mut g) = tap_for_stream.lock() {
-                    g.total_bytes += bytes.len();
-                    if g.head_preview.len() < 2048 {
-                        let take = (2048 - g.head_preview.len()).min(bytes.len());
-                        g.head_preview.extend_from_slice(&bytes[..take]);
+        let tapped_data_stream = req.into_body().into_data_stream().map(move |chunk_res| {
+            match chunk_res {
+                Ok(ref bytes) => {
+                    if let Ok(mut g) = tap_for_stream.lock() {
+                        let done = committed_for_stream.load(std::sync::atomic::Ordering::Relaxed) > 0;
+                        g.record_chunk(bytes, done);
                     }
-                    if let Some(ref mut fb) = g.fallback_buf {
-                        if fb.len() + bytes.len() <= MAX_FALLBACK_BUFFER {
-                            fb.extend_from_slice(bytes);
-                        } else {
-                            // Exceeds 64 MiB: drop fallback buffer to keep streaming RAM near zero
-                            g.fallback_buf = None;
-                        }
+                }
+                Err(_) => {
+                    if let Ok(mut g) = tap_for_stream.lock() {
+                        g.record_error();
                     }
                 }
             }
             chunk_res
         });
 
+        let return_slot = Arc::new(Mutex::new(None));
+        let body_stream = ReturnableBodyStream {
+            inner: Some(tapped_data_stream),
+            return_slot: return_slot.clone(),
+        };
+
         let multer_mp = multer::Multipart::new(body_stream, boundary.clone());
-        match handle_multer_ingest(&state, multer_mp, "inbound", device.clone(), "shortcut", path_token).await {
+        match handle_multer_ingest(
+            &state,
+            multer_mp,
+            "inbound",
+            device.clone(),
+            "shortcut",
+            path_token,
+            Some(&committed_parts),
+            Some(&recoverable_header_err),
+        )
+        .await
+        {
             Ok(ok_res) => {
                 let total = tap.lock().map(|g| g.total_bytes).unwrap_or(0);
                 state.logger.log_line(&format!(
@@ -1109,26 +1247,73 @@ async fn receive_shortcut(
                 return Ok(ok_res);
             }
             Err((status, err_json)) => {
-                let (total, head_str, fallback_bytes) = {
+                let already_committed = committed_parts.load(std::sync::atomic::Ordering::SeqCst);
+                let syntax_recoverable = recoverable_header_err.load(std::sync::atomic::Ordering::SeqCst);
+                let head_str = tap
+                    .lock()
+                    .map(|g| escape_wire_preview(&g.head_preview))
+                    .unwrap_or_default();
+
+                // Attempt tolerant raw byte-boundary fallback ONLY on genuine header syntax rejection from multer
+                // BEFORE committing any item: first bounded-drain any unpolled tail of `return_slot`, then validate
+                // complete RFC 2046 boundary structure + full integrity metadata!
+                if already_committed == 0 && syntax_recoverable {
+                    let rem_opt = return_slot.lock().ok().and_then(|mut g| g.take());
+                    if let Some(mut rem_stream) = rem_opt {
+                        while let Some(chunk_res) = rem_stream.next().await {
+                            if chunk_res.is_err() {
+                                break;
+                            }
+                            let over_cap = tap
+                                .lock()
+                                .map(|g| g.fallback_chunks.is_none() || g.saw_stream_error)
+                                .unwrap_or(true);
+                            if over_cap {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let (total, fallback_chunks, fallback_tail, fb_len, stream_err) = {
                     let mut g = tap.lock().unwrap();
-                    let hs = escape_wire_preview(&g.head_preview);
-                    (g.total_bytes, hs, g.fallback_buf.take())
+                    (
+                        g.total_bytes,
+                        g.fallback_chunks.take(),
+                        std::mem::take(&mut g.fallback_tail),
+                        g.fallback_bytes,
+                        g.saw_stream_error,
+                    )
                 };
                 state.logger.log_line(&format!(
-                    "[QUICK-SEND MULTIPART WARN] status={} err={} raw_bytes={total} head=\"{head_str}\"",
+                    "[QUICK-SEND MULTIPART WARN] status={} err={} raw_bytes={total} committed={already_committed} syntax_rec={syntax_recoverable} head=\"{head_str}\"",
                     status.as_u16(),
                     err_json.0
                 ));
 
-                // Attempt tolerant raw byte-boundary fallback if multer choked on non-standard part headers!
-                if let Some(raw_all) = fallback_bytes.filter(|b| !b.is_empty()) {
-                    if let Ok(recovered) =
-                        fallback_parse_multipart(&state, &raw_all, &boundary, "inbound", device, "shortcut", path_token).await
-                    {
-                        state.logger.log_line(&format!(
-                            "[QUICK-SEND RECOVERED] fallback boundary parser succeeded! raw_bytes={total}"
-                        ));
-                        return Ok(recovered);
+                if already_committed == 0 && syntax_recoverable && !stream_err {
+                    if let Some(chunks) = fallback_chunks.filter(|_| fb_len > 0) {
+                        let mut raw_all = Vec::with_capacity(fb_len);
+                        for c in chunks {
+                            raw_all.extend_from_slice(&c);
+                        }
+                        raw_all.extend_from_slice(&fallback_tail);
+                        match fallback_parse_multipart(
+                            &state, &raw_all, &boundary, "inbound", device, "shortcut", path_token,
+                        )
+                        .await
+                        {
+                            Ok(recovered) => {
+                                state.logger.log_line(&format!(
+                                    "[QUICK-SEND RECOVERED] fallback boundary parser succeeded! raw_bytes={total}"
+                                ));
+                                return Ok(recovered);
+                            }
+                            Err(FallbackParseError::Client(api_err)) => {
+                                return Err(api_err);
+                            }
+                            Err(FallbackParseError::Framing) => {}
+                        }
                     }
                 }
                 return Err((status, err_json));
@@ -1150,6 +1335,45 @@ async fn receive_shortcut(
                 .and_then(|b| extract_part_disposition_bytes(b).1)
         });
 
+    let raw_req_id = match headers.get("x-transfer-id") {
+        Some(v) => {
+            let s = v
+                .to_str()
+                .map_err(|_| json_err(StatusCode::BAD_REQUEST, "X-Transfer-Id 头包含非法字符"))?
+                .trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        }
+        None => None,
+    };
+    let raw_exp_sha = match headers.get("x-expected-sha256") {
+        Some(v) => {
+            let s = v
+                .to_str()
+                .map_err(|_| json_err(StatusCode::BAD_REQUEST, "X-Expected-Sha256 头包含非法字符"))?
+                .trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        }
+        None => None,
+    };
+    let raw_exp_size = match headers.get("x-expected-size") {
+        Some(v) => {
+            let s = v
+                .to_str()
+                .map_err(|_| json_err(StatusCode::BAD_REQUEST, "X-Expected-Size 头包含非法字符"))?;
+            parse_expected_size_field(s)?
+        }
+        None => None,
+    };
+    let has_raw_meta = raw_req_id.is_some() || raw_exp_sha.is_some() || raw_exp_size.is_some();
+
     if raw_name.is_none() && ct_lower.starts_with("application/json") {
         let bytes = axum::body::to_bytes(req.into_body(), 8 * 1024 * 1024)
             .await
@@ -1167,11 +1391,26 @@ async fn receive_shortcut(
                 .and_then(|v| v.as_str())
             {
                 let title = val.get("title").and_then(|v| v.as_str());
+                let json_tid = val
+                    .get("transfer_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
                 let (item, replayed) = state
                     .engine
-                    .ingest_text(text, "inbound", title, device, "shortcut")
+                    .ingest_text_with_meta_typed(
+                        text,
+                        "inbound",
+                        title,
+                        device,
+                        "shortcut",
+                        raw_req_id.or(json_tid),
+                        raw_exp_sha,
+                        raw_exp_size,
+                    )
                     .await
-                    .map_err(|e| json_err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+                    .map_err(map_ingest_err)?;
                 return Ok((
                     if replayed { StatusCode::OK } else { StatusCode::CREATED },
                     Json(serde_json::json!({ "item": item, "items": [item], "replayed": replayed })),
@@ -1184,22 +1423,22 @@ async fn receive_shortcut(
         // On /api/s/:token/send, if an actual .json file without a `text` key was uploaded as raw body, store it as a file!
         let (item, replayed) = state
             .engine
-            .ingest_stream(
+            .ingest_stream_typed(
                 std::io::Cursor::new(bytes.to_vec()),
                 IngestMeta {
-                    requested_id: None,
+                    requested_id: raw_req_id,
                     direction: "inbound".into(),
                     original_name: None,
                     content_type_hint: Some(ct_lower),
-                    expected_sha256: None,
-                    expected_size: None,
+                    expected_sha256: raw_exp_sha,
+                    expected_size: raw_exp_size,
                     device,
                     channel: "shortcut".into(),
                     preview_bytes: None,
                 },
             )
             .await
-            .map_err(|e| json_err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+            .map_err(map_ingest_err)?;
         return Ok((
             if replayed { StatusCode::OK } else { StatusCode::CREATED },
             Json(serde_json::json!({ "item": item, "items": [item], "replayed": replayed })),
@@ -1209,20 +1448,44 @@ async fn receive_shortcut(
     if path_token && ct_lower.starts_with("application/x-www-form-urlencoded") {
         use axum::extract::FromRequest;
         let axum::Form(fields) = axum::Form::<Vec<(String, String)>>::from_request(req, &state)
-            .await.map_err(|_| json_err(StatusCode::BAD_REQUEST, "无法解析文本表单"))?;
+            .await
+            .map_err(|_| json_err(StatusCode::BAD_REQUEST, "无法解析文本表单"))?;
+        if fields.is_empty() {
+            return Err(json_err(StatusCode::BAD_REQUEST, "文本表单为空"));
+        }
+        if has_raw_meta && fields.len() != 1 {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                "携带单件完整性或幂等头时仅允许提交单个表单字段",
+            ));
+        }
+        let mut req_id_once = raw_req_id;
+        let mut exp_sha_once = raw_exp_sha;
+        let mut exp_sz_once = raw_exp_size;
         let mut items = Vec::new();
         let mut any_new = false;
         for (_, value) in fields {
-            let (item, replayed) = state.engine.ingest_text(&value, "inbound", None, device.clone(), "shortcut")
-                .await.map_err(|e| json_err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+            let (item, replayed) = state
+                .engine
+                .ingest_text_with_meta_typed(
+                    &value,
+                    "inbound",
+                    None,
+                    device.clone(),
+                    "shortcut",
+                    req_id_once.take(),
+                    exp_sha_once.take(),
+                    exp_sz_once.take(),
+                )
+                .await
+                .map_err(map_ingest_err)?;
             any_new |= !replayed;
             items.push(item);
         }
-        if items.is_empty() {
-            return Err(json_err(StatusCode::BAD_REQUEST, "文本表单为空"));
-        }
-        return Ok((if any_new { StatusCode::CREATED } else { StatusCode::OK },
-            Json(serde_json::json!({ "item": items.first(), "items": items, "replayed": !any_new }))));
+        return Ok((
+            if any_new { StatusCode::CREATED } else { StatusCode::OK },
+            Json(serde_json::json!({ "item": items.first(), "items": items, "replayed": !any_new })),
+        ));
     }
     if raw_name.is_none() && (ct_lower.starts_with("text/plain") || ct_lower.starts_with("application/x-www-form-urlencoded")) {
         let bytes = axum::body::to_bytes(req.into_body(), 8 * 1024 * 1024)
@@ -1233,8 +1496,14 @@ async fn receive_shortcut(
             bytes.len(),
             escape_wire_preview(&bytes[..bytes.len().min(512)])
         ));
-        let text = String::from_utf8_lossy(&bytes);
-        if text.trim().is_empty() {
+        let text_cow = if has_raw_meta {
+            std::borrow::Cow::Borrowed(std::str::from_utf8(&bytes).map_err(|_| {
+                json_err(StatusCode::UNPROCESSABLE_ENTITY, "文本内容不是合法的 UTF-8 编码")
+            })?)
+        } else {
+            String::from_utf8_lossy(&bytes)
+        };
+        if text_cow.trim().is_empty() && !has_raw_meta {
             return Err(json_err(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "快捷指令传入文本为空（剪贴板无内容）",
@@ -1242,9 +1511,18 @@ async fn receive_shortcut(
         }
         let (item, replayed) = state
             .engine
-            .ingest_text(&text, "inbound", None, device, "shortcut")
+            .ingest_text_with_meta_typed(
+                &text_cow,
+                "inbound",
+                None,
+                device,
+                "shortcut",
+                raw_req_id,
+                raw_exp_sha,
+                raw_exp_size,
+            )
             .await
-            .map_err(|e| json_err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+            .map_err(map_ingest_err)?;
         return Ok((
             if replayed { StatusCode::OK } else { StatusCode::CREATED },
             Json(serde_json::json!({ "item": item, "items": [item], "replayed": replayed })),
@@ -1252,15 +1530,6 @@ async fn receive_shortcut(
     }
 
     // Raw file/clipboard body mode
-    let req_id = headers
-        .get("x-transfer-id")
-        .and_then(|v| v.to_str().ok())
-        .map(String::from);
-    let exp_sha = headers
-        .get("x-expected-sha256")
-        .and_then(|v| v.to_str().ok())
-        .map(String::from);
-
     let data_stream = req
         .into_body()
         .into_data_stream()
@@ -1269,10 +1538,10 @@ async fn receive_shortcut(
 
     let (item, replayed) = state
         .engine
-        .ingest_stream(
+        .ingest_stream_typed(
             reader,
             IngestMeta {
-                requested_id: req_id,
+                requested_id: raw_req_id,
                 direction: "inbound".into(),
                 original_name: raw_name,
                 content_type_hint: if ct_lower.is_empty() {
@@ -1280,8 +1549,8 @@ async fn receive_shortcut(
                 } else {
                     Some(ct_lower)
                 },
-                expected_sha256: exp_sha,
-                expected_size: None,
+                expected_sha256: raw_exp_sha,
+                expected_size: raw_exp_size,
                 device,
                 channel: "shortcut".into(),
                 preview_bytes: None,
@@ -1292,12 +1561,7 @@ async fn receive_shortcut(
             state
                 .logger
                 .log_line(&format!("[QUICK-SEND RAW ERR] err={e}"));
-            let code = if e.contains("conflict:") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::UNPROCESSABLE_ENTITY
-            };
-            json_err(code, &e)
+            map_ingest_err(e)
         })?;
 
     state.logger.log_line(&format!(
@@ -1418,6 +1682,132 @@ fn looks_like_plain_clipboard_text(bytes: &[u8], part_ct: Option<&str>) -> bool 
     std::str::from_utf8(bytes).is_ok()
 }
 
+const MAX_SIDECAR_PREVIEW: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultipartFieldRole {
+    TransferId,
+    ExpectedSha256,
+    ExpectedSize,
+    Channel,
+    Title,
+    ExplicitText,
+    SidecarPreview,
+    IgnoredMeta,
+    Payload,
+}
+
+fn classify_multipart_field(payload_only: bool, field_lc: &str, has_filename: bool) -> MultipartFieldRole {
+    if payload_only {
+        return MultipartFieldRole::Payload;
+    }
+    if matches!(field_lc, "preview" | "ocr_image") {
+        return MultipartFieldRole::SidecarPreview;
+    }
+    if !has_filename {
+        return match field_lc {
+            "transfer_id" | "capture_id" => MultipartFieldRole::TransferId,
+            "expected_sha256" => MultipartFieldRole::ExpectedSha256,
+            "expected_size" => MultipartFieldRole::ExpectedSize,
+            "channel" => MultipartFieldRole::Channel,
+            "title" => MultipartFieldRole::Title,
+            "text" => MultipartFieldRole::ExplicitText,
+            "group_mode" | "expense_id" | "category" | "reason" | "role_hint" => {
+                MultipartFieldRole::IgnoredMeta
+            }
+            _ => MultipartFieldRole::Payload,
+        };
+    }
+    MultipartFieldRole::Payload
+}
+
+fn parse_expected_size_field(raw: &str) -> Result<Option<u64>, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| json_err(StatusCode::BAD_REQUEST, "文件大小参数格式无效"))
+}
+
+fn map_ingest_err(err: IngestError) -> ApiError {
+    match err {
+        IngestError::IdConflict => json_err(StatusCode::CONFLICT, &err.to_string()),
+        IngestError::InvalidMetadata(ref msg) => json_err(StatusCode::BAD_REQUEST, msg),
+        IngestError::EmptyPayload(_)
+        | IngestError::SizeMismatch { .. }
+        | IngestError::Sha256Mismatch
+        | IngestError::Storage(_) => json_err(StatusCode::UNPROCESSABLE_ENTITY, &err.to_string()),
+    }
+}
+
+/// Validates metadata on a 0-byte multipart payload part:
+/// - Returns `Ok(())` ONLY when no explicit metadata (`transfer_id`, `expected_sha256`, `expected_size`) was attached,
+///   allowing unannotated 0-byte Shortcut slots to be skipped.
+/// - Otherwise validates ID & SHA-256 format (`400`), checks `expected_size` against `0` (`422`),
+///   checks `expected_sha256` against empty SHA-256 (`422`), and rejects the 0-byte payload (`422`).
+fn check_zero_byte_payload_meta(
+    req_id: Option<&str>,
+    exp_sha: Option<&str>,
+    exp_sz: Option<u64>,
+) -> Result<(), IngestError> {
+    let norm_id = crate::transfer::validate_explicit_transfer_id(req_id)?;
+    let norm_sha = crate::transfer::validate_expected_sha256_hex(exp_sha)?;
+    if norm_id.is_none() && norm_sha.is_none() && exp_sz.is_none() {
+        return Ok(());
+    }
+    if let Some(sz) = exp_sz {
+        if sz != 0 {
+            return Err(IngestError::SizeMismatch {
+                expected: sz,
+                actual: 0,
+            });
+        }
+    }
+    if let Some(ref s) = norm_sha {
+        const EMPTY_SHA256: &str =
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        if !crate::db::constant_time_eq(s, EMPTY_SHA256) {
+            return Err(IngestError::Sha256Mismatch);
+        }
+    }
+    Err(IngestError::EmptyPayload("上传分片为空（0 字节）".into()))
+}
+
+async fn apply_trailing_preview_sidecar(
+    state: &AppState,
+    sidecar: Vec<u8>,
+    last_id: &str,
+    last_sha: &str,
+    items: &mut [TransferItem],
+) {
+    if let Some(updated) = state
+        .engine
+        .apply_sidecar_preview_for_row(last_id, last_sha, sidecar)
+        .await
+    {
+        if let Some(slot) = items
+            .iter_mut()
+            .find(|i| i.id == updated.id && i.sha256 == updated.sha256)
+        {
+            slot.has_preview = updated.has_preview;
+            slot.image_width = updated.image_width;
+            slot.image_height = updated.image_height;
+        }
+    }
+}
+
+fn decode_strict_utf8_part<'a>(raw: &'a [u8], err_msg: &str) -> Result<&'a str, ApiError> {
+    std::str::from_utf8(raw).map_err(|_| json_err(StatusCode::UNPROCESSABLE_ENTITY, err_msg))
+}
+
+enum FallbackParseError {
+    Framing,
+    Client(ApiError),
+}
+
 async fn handle_multer_ingest(
     state: &AppState,
     mut mp: multer::Multipart<'_>,
@@ -1425,12 +1815,13 @@ async fn handle_multer_ingest(
     device: Option<DeviceRecord>,
     default_channel: &str,
     payload_only: bool,
+    committed_counter: Option<&std::sync::atomic::AtomicUsize>,
+    recoverable_header_err: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
     let mut requested_id: Option<String> = None;
     let mut expected_sha256: Option<String> = None;
     let mut expected_size: Option<u64> = None;
     let mut channel = default_channel.to_string();
-    let mut text_field: Option<String> = None;
     let mut title_hint: Option<String> = None;
     let mut preview_bytes: Option<Vec<u8>> = None;
     let mut items: Vec<TransferItem> = Vec::new();
@@ -1442,7 +1833,24 @@ async fn handle_multer_ingest(
     while let Some(field) = mp
         .next_field()
         .await
-        .map_err(|e| json_err(StatusCode::BAD_REQUEST, &format!("解析表单分片失败：{e}")))?
+        .map_err(|e| {
+            let is_header_syntax = matches!(
+                e,
+                multer::Error::ReadHeaderFailed(..)
+                    | multer::Error::IncompleteHeaders
+                    | multer::Error::IncompleteStream
+                    | multer::Error::NoMultipart
+                    | multer::Error::DecodeHeaderName { .. }
+                    | multer::Error::DecodeHeaderValue { .. }
+                    | multer::Error::DecodeContentType(..)
+            );
+            if is_header_syntax {
+                if let Some(flag) = recoverable_header_err {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            json_err(StatusCode::BAD_REQUEST, &format!("解析表单分片失败：{e}"))
+        })?
     {
         part_idx += 1;
         let raw_cd = field
@@ -1479,59 +1887,116 @@ async fn handle_multer_ingest(
             escape_wire_preview(raw_cd)
         ));
 
-        match if payload_only { "" } else { field_lc.as_str() } {
-            "transfer_id" | "capture_id" if file_name.is_none() => {
-                if let Ok(txt) = field.text().await {
-                    if !txt.trim().is_empty() {
-                        requested_id = Some(txt.trim().to_string());
+        match classify_multipart_field(payload_only, field_lc.as_str(), file_name.is_some()) {
+            MultipartFieldRole::TransferId => {
+                let raw = field
+                    .bytes()
+                    .await
+                    .map_err(|e| json_err(StatusCode::BAD_REQUEST, &format!("读取传输 ID 失败：{e}")))?;
+                let txt = std::str::from_utf8(&raw)
+                    .map_err(|_| json_err(StatusCode::BAD_REQUEST, "传输 ID 不是合法的 UTF-8 编码"))?
+                    .trim();
+                if !txt.is_empty() {
+                    requested_id = Some(txt.to_string());
+                }
+            }
+            MultipartFieldRole::ExpectedSha256 => {
+                let raw = field
+                    .bytes()
+                    .await
+                    .map_err(|e| json_err(StatusCode::BAD_REQUEST, &format!("读取校验值失败：{e}")))?;
+                let txt = std::str::from_utf8(&raw)
+                    .map_err(|_| json_err(StatusCode::BAD_REQUEST, "校验值不是合法的 UTF-8 编码"))?
+                    .trim();
+                if !txt.is_empty() {
+                    expected_sha256 = Some(txt.to_string());
+                }
+            }
+            MultipartFieldRole::ExpectedSize => {
+                let raw = field
+                    .bytes()
+                    .await
+                    .map_err(|e| json_err(StatusCode::BAD_REQUEST, &format!("读取长度参数失败：{e}")))?;
+                let txt = std::str::from_utf8(&raw)
+                    .map_err(|_| json_err(StatusCode::BAD_REQUEST, "文件大小参数格式无效"))?;
+                expected_size = parse_expected_size_field(txt)?;
+            }
+            MultipartFieldRole::Channel => {
+                if let Ok(raw) = field.bytes().await {
+                    if let Ok(txt) = std::str::from_utf8(&raw) {
+                        if matches!(txt.trim(), "shortcut" | "pwa" | "desktop" | "webdav") {
+                            channel = txt.trim().to_string();
+                        }
                     }
                 }
             }
-            "expected_sha256" if file_name.is_none() => {
-                if let Ok(txt) = field.text().await {
-                    if !txt.trim().is_empty() {
-                        expected_sha256 = Some(txt.trim().to_string());
-                    }
+            MultipartFieldRole::Title => {
+                if let Ok(raw) = field.bytes().await {
+                    title_hint = Some(String::from_utf8_lossy(&raw).into_owned());
                 }
             }
-            "expected_size" if file_name.is_none() => {
-                if let Ok(txt) = field.text().await {
-                    expected_size = txt.trim().parse::<u64>().ok();
-                }
-            }
-            "channel" if file_name.is_none() => {
-                if let Ok(txt) = field.text().await {
-                    if matches!(txt.trim(), "shortcut" | "pwa" | "desktop" | "webdav") {
-                        channel = txt.trim().to_string();
-                    }
-                }
-            }
-            "title" if file_name.is_none() => {
-                if let Ok(txt) = field.text().await {
-                    title_hint = Some(txt);
-                }
-            }
-            // Ignore Reimburse-legacy metadata text fields gracefully if user cloned a Reimburse Shortcut!
-            "group_mode" | "expense_id" | "category" | "reason" | "role_hint" if file_name.is_none() => {
+            MultipartFieldRole::IgnoredMeta => {
                 let _ = field.bytes().await;
             }
-            "text" if file_name.is_none() => {
-                if let Ok(txt) = field.text().await {
-                    if !txt.trim().is_empty() {
-                        text_field = Some(txt);
+            MultipartFieldRole::ExplicitText => {
+                let raw = field
+                    .bytes()
+                    .await
+                    .map_err(|e| json_err(StatusCode::BAD_REQUEST, &format!("读取文本分片失败：{e}")))?;
+                let txt = decode_strict_utf8_part(&raw, "文本字段不是合法的 UTF-8 编码")?;
+                let req_id = requested_id.take();
+                let exp_sha = expected_sha256.take();
+                let exp_sz = expected_size.take();
+                let has_meta = req_id.is_some() || exp_sha.is_some() || exp_sz.is_some();
+                if txt.trim().is_empty() && !has_meta {
+                    saw_empty_file_part = true;
+                    continue;
+                }
+                let (item, replayed) = state
+                    .engine
+                    .ingest_text_with_meta_typed(
+                        txt,
+                        direction,
+                        title_hint.as_deref(),
+                        device.clone(),
+                        &channel,
+                        req_id,
+                        exp_sha,
+                        exp_sz,
+                    )
+                    .await
+                    .map_err(map_ingest_err)?;
+                if !replayed {
+                    any_new = true;
+                }
+                if let Some(ctr) = committed_counter {
+                    ctr.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                items.push(item);
+            }
+            MultipartFieldRole::SidecarPreview => {
+                let mut buf = Some(Vec::new());
+                let mut stream = field;
+                while let Some(chunk_res) = stream.next().await {
+                    let Ok(chunk) = chunk_res else {
+                        buf = None;
+                        break;
+                    };
+                    if let Some(ref mut acc) = buf {
+                        if acc.len() + chunk.len() <= MAX_SIDECAR_PREVIEW {
+                            acc.extend_from_slice(&chunk);
+                        } else {
+                            // Exceeded 32 MiB cap: stop buffering immediately and drain remaining stream!
+                            buf = None;
+                        }
                     }
                 }
-            }
-            "preview" | "ocr_image" => {
-                if let Ok(b) = field.bytes().await {
-                    if !b.is_empty() && b.len() <= 32 * 1024 * 1024 {
-                        preview_bytes = Some(b.to_vec());
-                    }
+                if let Some(valid) = buf.filter(|b| !b.is_empty()) {
+                    preview_bytes = Some(valid);
                 }
             }
-            _ => {
+            MultipartFieldRole::Payload => {
                 // Universal payload handler: accepts ANY field name (`files`, `file`, `File`, `""`, etc.)!
-                // If `file_name` is absent, peek up to 64 KiB + 1 byte to check if this is clipboard plain text or 0-byte empty input!
                 if file_name.is_none() {
                     let mut head_buf = Vec::new();
                     let mut stream = field;
@@ -1549,6 +2014,15 @@ async fn handle_multer_ingest(
                     }
 
                     if head_buf.is_empty() && more_chunks.is_none() {
+                        let req_id = requested_id.take();
+                        let exp_sha = expected_sha256.take();
+                        let exp_sz = expected_size.take();
+                        check_zero_byte_payload_meta(
+                            req_id.as_deref(),
+                            exp_sha.as_deref(),
+                            exp_sz,
+                        )
+                        .map_err(map_ingest_err)?;
                         saw_empty_file_part = true;
                         state
                             .logger
@@ -1557,14 +2031,28 @@ async fn handle_multer_ingest(
                     }
 
                     if more_chunks.is_none() && looks_like_plain_clipboard_text(&head_buf, part_ct.as_deref()) {
-                        let txt = String::from_utf8_lossy(&head_buf);
+                        let txt = std::str::from_utf8(&head_buf).map_err(|_| {
+                            json_err(StatusCode::UNPROCESSABLE_ENTITY, "文本分片不是合法的 UTF-8 编码")
+                        })?;
                         let (item, replayed) = state
                             .engine
-                            .ingest_text(&txt, direction, title_hint.as_deref(), device.clone(), &channel)
+                            .ingest_text_with_meta_typed(
+                                txt,
+                                direction,
+                                title_hint.as_deref(),
+                                device.clone(),
+                                &channel,
+                                requested_id.take(),
+                                expected_sha256.take(),
+                                expected_size.take(),
+                            )
                             .await
-                            .map_err(|e| json_err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+                            .map_err(map_ingest_err)?;
                         if !replayed {
                             any_new = true;
+                        }
+                        if let Some(ctr) = committed_counter {
+                            ctr.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         }
                         items.push(item);
                         continue;
@@ -1579,7 +2067,7 @@ async fn handle_multer_ingest(
                     let reader = StreamReader::new(combined);
                     let (item, replayed) = state
                         .engine
-                        .ingest_stream(
+                        .ingest_stream_typed(
                             reader,
                             IngestMeta {
                                 requested_id: requested_id.take(),
@@ -1594,34 +2082,36 @@ async fn handle_multer_ingest(
                             },
                         )
                         .await
-                        .map_err(|e| {
-                            let code = if e.contains("conflict:") {
-                                StatusCode::CONFLICT
-                            } else {
-                                StatusCode::UNPROCESSABLE_ENTITY
-                            };
-                            json_err(code, &e)
-                        })?;
+                        .map_err(map_ingest_err)?;
                     if !replayed {
                         any_new = true;
+                    }
+                    if let Some(ctr) = committed_counter {
+                        ctr.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                     last_ingested_sha = Some((item.id.clone(), item.sha256.clone()));
                     items.push(item);
                 } else {
+                    let req_id_for_part = requested_id.take();
+                    let exp_sha_for_part = expected_sha256.take();
+                    let exp_sz_for_part = expected_size.take();
+                    let had_explicit_meta = req_id_for_part.is_some()
+                        || exp_sha_for_part.is_some()
+                        || exp_sz_for_part.is_some();
                     let reader = StreamReader::new(
                         field.map(|res| res.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))),
                     );
                     match state
                         .engine
-                        .ingest_stream(
+                        .ingest_stream_typed(
                             reader,
                             IngestMeta {
-                                requested_id: requested_id.take(),
+                                requested_id: req_id_for_part,
                                 direction: direction.to_string(),
                                 original_name: file_name,
                                 content_type_hint: part_ct,
-                                expected_sha256: expected_sha256.take(),
-                                expected_size: expected_size.take(),
+                                expected_sha256: exp_sha_for_part,
+                                expected_size: exp_sz_for_part,
                                 device: device.clone(),
                                 channel: channel.clone(),
                                 preview_bytes: preview_bytes.take(),
@@ -1633,70 +2123,53 @@ async fn handle_multer_ingest(
                             if !replayed {
                                 any_new = true;
                             }
+                            if let Some(ctr) = committed_counter {
+                                ctr.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
                             last_ingested_sha = Some((item.id.clone(), item.sha256.clone()));
                             items.push(item);
                         }
-                        Err(e) if e.contains("0 字节") => {
+                        Err(IngestError::EmptyPayload(msg)) if !had_explicit_meta => {
+                            let _ = msg;
                             saw_empty_file_part = true;
                             state
                                 .logger
                                 .log_line(&format!("[MULTIPART PART #{part_idx}] 0-byte named file skipped"));
                         }
                         Err(e) => {
-                            let code = if e.contains("conflict:") {
-                                StatusCode::CONFLICT
-                            } else {
-                                StatusCode::UNPROCESSABLE_ENTITY
-                            };
-                            return Err(json_err(code, &e));
+                            return Err(map_ingest_err(e));
                         }
                     }
                 }
             }
         }
+    }
+
+    if requested_id.is_some() || expected_sha256.is_some() || expected_size.is_some() {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "存在未绑定文件或文本载荷的校验元数据字段",
+        ));
     }
 
     // Attach trailing preview sidecar if it arrived after `file`
     if let (Some(sidecar), Some((last_id, last_sha))) = (preview_bytes, last_ingested_sha) {
-        let preview_path = state.engine.preview_path_for(&last_sha);
-        if !preview_path.exists() {
-            if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(sidecar)).with_guessed_format() {
-                if let Ok(img) = reader.decode() {
-                    let _ = tokio::fs::create_dir_all(state.engine.previews_dir()).await;
-                    let resized = if img.width() > 1600 || img.height() > 1600 {
-                        img.thumbnail(1600, 1600)
-                    } else {
-                        img
-                    };
-                    if resized.save(&preview_path).is_ok() {
-                        if let Some(pos) = items.iter().position(|i| i.id == last_id) {
-                            items[pos].has_preview = true;
-                        }
-                    }
-                }
-            }
-        }
+        apply_trailing_preview_sidecar(state, sidecar, &last_id, &last_sha, &mut items).await;
     }
 
     if items.is_empty() {
-        if let Some(txt) = text_field {
-            let (item, replayed) = state
-                .engine
-                .ingest_text(&txt, direction, title_hint.as_deref(), device, &channel)
-                .await
-                .map_err(|e| json_err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
-            if !replayed {
-                any_new = true;
-            }
-            items.push(item);
-        } else if saw_empty_file_part {
+        if saw_empty_file_part {
             return Err(json_err(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "快捷指令输入为空（请从系统共享表单调用，或确认手机剪贴板中有内容）",
             ));
-        } else {
-            return Err(json_err(StatusCode::BAD_REQUEST, "未检测到上传文件或文本内容"));
         }
+        if part_idx == 0 {
+            if let Some(flag) = recoverable_header_err {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        return Err(json_err(StatusCode::BAD_REQUEST, "未检测到上传文件或文本内容"));
     }
 
     if direction == "outbound" {
@@ -1734,53 +2207,97 @@ async fn fallback_parse_multipart(
     device: Option<DeviceRecord>,
     channel: &str,
     payload_only: bool,
-) -> Result<(StatusCode, Json<serde_json::Value>), String> {
+) -> Result<(StatusCode, Json<serde_json::Value>), FallbackParseError> {
     let delim = format!("--{boundary}").into_bytes();
-    let mut positions = Vec::new();
+    // Scan strictly for RFC 2046 boundary lines (`pos == 0` or preceded by `\n`, and followed by `\r\n`/`\n` or `--` + optional LWSP + EOL/EOF)
+    // so accidental `--boundary` byte sequences inside binary payloads can NEVER split or truncate a part!
+    let mut markers: Vec<(usize, usize, bool)> = Vec::new(); // (line_start, after_line, is_closing)
     let mut i = 0;
     while i + delim.len() <= raw.len() {
-        if &raw[i..i + delim.len()] == delim.as_slice() {
-            positions.push(i);
-            i += delim.len();
-        } else {
-            i += 1;
+        let at_line_start = i == 0 || raw[i - 1] == b'\n';
+        if at_line_start && &raw[i..i + delim.len()] == delim.as_slice() {
+            let line_start = if i >= 2 && raw[i - 2] == b'\r' && raw[i - 1] == b'\n' {
+                i - 2
+            } else if i >= 1 && raw[i - 1] == b'\n' {
+                i - 1
+            } else {
+                0
+            };
+            let mut cur = i + delim.len();
+            let is_closing = raw.get(cur..cur + 2) == Some(b"--");
+            if is_closing {
+                cur += 2;
+            }
+            while cur < raw.len() && (raw[cur] == b' ' || raw[cur] == b'\t') {
+                cur += 1;
+            }
+            if cur == raw.len() && is_closing {
+                markers.push((line_start, cur, true));
+                break;
+            } else if raw.get(cur..cur + 2) == Some(b"\r\n") {
+                markers.push((line_start, cur + 2, is_closing));
+                if is_closing {
+                    break;
+                }
+                i = cur + 2;
+                continue;
+            } else if raw.get(cur) == Some(&b'\n') {
+                markers.push((line_start, cur + 1, is_closing));
+                if is_closing {
+                    break;
+                }
+                i = cur + 1;
+                continue;
+            }
         }
-    }
-    if positions.len() < 2 {
-        return Err("fallback: fewer than 2 boundary markers".into());
+        i += 1;
     }
 
-    let mut items = Vec::new();
-    let mut any_new = false;
+    if markers.len() < 2 || !markers.last().is_some_and(|m| m.2) {
+        return Err(FallbackParseError::Framing);
+    }
 
-    for w in positions.windows(2) {
-        let mut part_start = w[0] + delim.len();
-        if raw.get(part_start..part_start + 2) == Some(b"--") {
+    enum StagedFallbackPart<'a> {
+        Text {
+            txt: &'a str,
+            title_hint: Option<String>,
+            req_id: Option<String>,
+            exp_sha: Option<String>,
+            exp_sz: Option<u64>,
+        },
+        Binary {
+            body: &'a [u8],
+            filename: Option<String>,
+            ct: Option<String>,
+            req_id: Option<String>,
+            exp_sha: Option<String>,
+            exp_sz: Option<u64>,
+            preview_bytes: Option<Vec<u8>>,
+        },
+    }
+
+    let mut requested_id: Option<String> = None;
+    let mut expected_sha256: Option<String> = None;
+    let mut expected_size: Option<u64> = None;
+    let mut channel_eff = channel.to_string();
+    let mut title_hint: Option<String> = None;
+    let mut preview_bytes: Option<Vec<u8>> = None;
+    let mut saw_empty_file_part = false;
+    let mut staged_parts: Vec<StagedFallbackPart<'_>> = Vec::new();
+
+    for w in markers.windows(2) {
+        if w[0].2 {
             break;
         }
-        if raw.get(part_start..part_start + 2) == Some(b"\r\n") {
-            part_start += 2;
-        } else if raw.get(part_start) == Some(&b'\n') {
-            part_start += 1;
+        let part_start = w[0].1;
+        let part_end = w[1].0;
+        if part_start > part_end {
+            return Err(FallbackParseError::Framing);
         }
-
-        let mut part_end = w[1];
-        if part_end >= 2 && &raw[part_end - 2..part_end] == b"\r\n" {
-            part_end -= 2;
-        } else if part_end >= 1 && raw[part_end - 1] == b'\n' {
-            part_end -= 1;
-        }
-        if part_start >= part_end {
-            continue;
-        }
-
         let part = &raw[part_start..part_end];
         let Some((hdr_bytes, body_bytes)) = split_headers_and_body(part) else {
-            continue;
+            return Err(FallbackParseError::Framing);
         };
-        if body_bytes.is_empty() {
-            continue;
-        }
 
         let mut cd_line: &[u8] = b"";
         let mut ct_val: Option<String> = None;
@@ -1798,53 +2315,292 @@ async fn fallback_parse_multipart(
         }
 
         let (fname_opt, filename_opt) = extract_part_disposition_bytes(cd_line);
-        let fname_lc = fname_opt.unwrap_or_default().to_ascii_lowercase();
-        if !payload_only && matches!(
-            fname_lc.as_str(),
-            "transfer_id" | "capture_id" | "expected_sha256" | "expected_size" | "channel" | "title" | "group_mode"
-        ) && filename_opt.is_none()
-        {
-            continue;
-        }
+        let fname_lc = fname_opt.unwrap_or_default().trim().to_ascii_lowercase();
 
-        if filename_opt.is_none() && looks_like_plain_clipboard_text(body_bytes, ct_val.as_deref()) {
-            let txt = String::from_utf8_lossy(body_bytes);
-            let (item, replayed) = state
-                .engine
-                .ingest_text(&txt, direction, None, device.clone(), channel)
-                .await?;
-            if !replayed {
-                any_new = true;
+        match classify_multipart_field(payload_only, fname_lc.as_str(), filename_opt.is_some()) {
+            MultipartFieldRole::TransferId => {
+                let txt = std::str::from_utf8(body_bytes)
+                    .map_err(|_| {
+                        FallbackParseError::Client(json_err(
+                            StatusCode::BAD_REQUEST,
+                            "传输 ID 不是合法的 UTF-8 编码",
+                        ))
+                    })?
+                    .trim();
+                if !txt.is_empty() {
+                    requested_id = Some(txt.to_string());
+                }
             }
-            items.push(item);
-        } else {
-            let (item, replayed) = state
-                .engine
-                .ingest_stream(
-                    std::io::Cursor::new(body_bytes.to_vec()),
-                    IngestMeta {
-                        requested_id: None,
-                        direction: direction.to_string(),
-                        original_name: filename_opt,
-                        content_type_hint: ct_val,
-                        expected_sha256: None,
-                        expected_size: None,
-                        device: device.clone(),
-                        channel: channel.to_string(),
-                        preview_bytes: None,
-                    },
-                )
-                .await?;
-            if !replayed {
-                any_new = true;
+            MultipartFieldRole::ExpectedSha256 => {
+                let txt = std::str::from_utf8(body_bytes)
+                    .map_err(|_| {
+                        FallbackParseError::Client(json_err(
+                            StatusCode::BAD_REQUEST,
+                            "校验值不是合法的 UTF-8 编码",
+                        ))
+                    })?
+                    .trim();
+                if !txt.is_empty() {
+                    expected_sha256 = Some(txt.to_string());
+                }
             }
-            items.push(item);
+            MultipartFieldRole::ExpectedSize => {
+                let txt = std::str::from_utf8(body_bytes).map_err(|_| {
+                    FallbackParseError::Client(json_err(
+                        StatusCode::BAD_REQUEST,
+                        "文件大小参数格式无效",
+                    ))
+                })?;
+                expected_size = parse_expected_size_field(txt).map_err(FallbackParseError::Client)?;
+            }
+            MultipartFieldRole::Channel => {
+                if let Ok(txt) = std::str::from_utf8(body_bytes) {
+                    if matches!(txt.trim(), "shortcut" | "pwa" | "desktop" | "webdav") {
+                        channel_eff = txt.trim().to_string();
+                    }
+                }
+            }
+            MultipartFieldRole::Title => {
+                title_hint = Some(String::from_utf8_lossy(body_bytes).into_owned());
+            }
+            MultipartFieldRole::IgnoredMeta => {}
+            MultipartFieldRole::SidecarPreview => {
+                if !body_bytes.is_empty() && body_bytes.len() <= MAX_SIDECAR_PREVIEW {
+                    preview_bytes = Some(body_bytes.to_vec());
+                } else {
+                    preview_bytes = None;
+                }
+            }
+            MultipartFieldRole::ExplicitText => {
+                let s = decode_strict_utf8_part(body_bytes, "文本字段不是合法的 UTF-8 编码")
+                    .map_err(FallbackParseError::Client)?;
+                let req_id = requested_id.take();
+                let exp_sha = expected_sha256.take();
+                let exp_sz = expected_size.take();
+                let has_meta = req_id.is_some() || exp_sha.is_some() || exp_sz.is_some();
+                if s.trim().is_empty() && !has_meta {
+                    saw_empty_file_part = true;
+                    continue;
+                }
+                staged_parts.push(StagedFallbackPart::Text {
+                    txt: s,
+                    title_hint: title_hint.clone(),
+                    req_id,
+                    exp_sha,
+                    exp_sz,
+                });
+            }
+            MultipartFieldRole::Payload => {
+                if body_bytes.is_empty() {
+                    let req_id = requested_id.take();
+                    let exp_sha = expected_sha256.take();
+                    let exp_sz = expected_size.take();
+                    check_zero_byte_payload_meta(
+                        req_id.as_deref(),
+                        exp_sha.as_deref(),
+                        exp_sz,
+                    )
+                    .map_err(|e| FallbackParseError::Client(map_ingest_err(e)))?;
+                    saw_empty_file_part = true;
+                    continue;
+                }
+
+                if filename_opt.is_none() && looks_like_plain_clipboard_text(body_bytes, ct_val.as_deref()) {
+                    let txt = std::str::from_utf8(body_bytes).map_err(|_| {
+                        FallbackParseError::Client(json_err(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "剪贴板文本不是合法的 UTF-8 编码",
+                        ))
+                    })?;
+                    staged_parts.push(StagedFallbackPart::Text {
+                        txt,
+                        title_hint: title_hint.clone(),
+                        req_id: requested_id.take(),
+                        exp_sha: expected_sha256.take(),
+                        exp_sz: expected_size.take(),
+                    });
+                } else {
+                    staged_parts.push(StagedFallbackPart::Binary {
+                        body: body_bytes,
+                        filename: filename_opt,
+                        ct: ct_val,
+                        req_id: requested_id.take(),
+                        exp_sha: expected_sha256.take(),
+                        exp_sz: expected_size.take(),
+                        preview_bytes: preview_bytes.take(),
+                    });
+                }
+            }
         }
     }
 
-    if items.is_empty() {
-        return Err("fallback: no non-empty items".into());
+    if requested_id.is_some() || expected_sha256.is_some() || expected_size.is_some() {
+        return Err(FallbackParseError::Client(json_err(
+            StatusCode::BAD_REQUEST,
+            "存在未绑定文件或文本载荷的校验元数据字段",
+        )));
     }
+
+    if staged_parts.is_empty() {
+        if saw_empty_file_part {
+            return Err(FallbackParseError::Client(json_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "快捷指令输入为空（请从系统共享表单调用，或确认手机剪贴板中有内容）",
+            )));
+        }
+        return Err(FallbackParseError::Framing);
+    }
+
+    // Pre-validate every staged part's ID/SHA format (`400`), size, SHA-256, and non-empty text (`422`) BEFORE committing any item!
+    for part in &staged_parts {
+        match part {
+            StagedFallbackPart::Text {
+                txt,
+                req_id,
+                exp_sha,
+                exp_sz,
+                ..
+            } => {
+                crate::transfer::validate_explicit_transfer_id(req_id.as_deref())
+                    .map_err(|e| FallbackParseError::Client(map_ingest_err(e)))?;
+                let norm_sha =
+                    crate::transfer::validate_expected_sha256_hex(exp_sha.as_deref())
+                        .map_err(|e| FallbackParseError::Client(map_ingest_err(e)))?;
+                let b = txt.as_bytes();
+                if let Some(sz) = exp_sz {
+                    if b.len() as u64 != *sz {
+                        return Err(FallbackParseError::Client(map_ingest_err(
+                            IngestError::SizeMismatch {
+                                expected: *sz,
+                                actual: b.len() as u64,
+                            },
+                        )));
+                    }
+                }
+                if let Some(ref norm) = norm_sha {
+                    let actual = crate::db::sha256_hex(b);
+                    if !crate::db::constant_time_eq(&actual, norm) {
+                        return Err(FallbackParseError::Client(map_ingest_err(
+                            IngestError::Sha256Mismatch,
+                        )));
+                    }
+                }
+                if txt.trim().is_empty() {
+                    return Err(FallbackParseError::Client(json_err(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "文本内容不能为空",
+                    )));
+                }
+            }
+            StagedFallbackPart::Binary {
+                body,
+                req_id,
+                exp_sha,
+                exp_sz,
+                ..
+            } => {
+                crate::transfer::validate_explicit_transfer_id(req_id.as_deref())
+                    .map_err(|e| FallbackParseError::Client(map_ingest_err(e)))?;
+                let norm_sha =
+                    crate::transfer::validate_expected_sha256_hex(exp_sha.as_deref())
+                        .map_err(|e| FallbackParseError::Client(map_ingest_err(e)))?;
+                if let Some(sz) = exp_sz {
+                    if body.len() as u64 != *sz {
+                        return Err(FallbackParseError::Client(map_ingest_err(
+                            IngestError::SizeMismatch {
+                                expected: *sz,
+                                actual: body.len() as u64,
+                            },
+                        )));
+                    }
+                }
+                if let Some(ref norm) = norm_sha {
+                    let actual = crate::db::sha256_hex(body);
+                    if !crate::db::constant_time_eq(&actual, norm) {
+                        return Err(FallbackParseError::Client(map_ingest_err(
+                            IngestError::Sha256Mismatch,
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut items = Vec::with_capacity(staged_parts.len());
+    let mut any_new = false;
+    let mut last_ingested_sha: Option<(String, String)> = None;
+    for part in staged_parts {
+        match part {
+            StagedFallbackPart::Text {
+                txt,
+                title_hint: part_title,
+                req_id,
+                exp_sha,
+                exp_sz,
+            } => {
+                let (item, replayed) = state
+                    .engine
+                    .ingest_text_with_meta_typed(
+                        txt,
+                        direction,
+                        part_title.as_deref(),
+                        device.clone(),
+                        &channel_eff,
+                        req_id,
+                        exp_sha,
+                        exp_sz,
+                    )
+                    .await
+                    .map_err(|e| FallbackParseError::Client(map_ingest_err(e)))?;
+                if !replayed {
+                    any_new = true;
+                }
+                items.push(item);
+            }
+            StagedFallbackPart::Binary {
+                body,
+                filename,
+                ct,
+                req_id,
+                exp_sha,
+                exp_sz,
+                preview_bytes: part_pv,
+            } => {
+                let (item, replayed) = state
+                    .engine
+                    .ingest_stream_typed(
+                        std::io::Cursor::new(body.to_vec()),
+                        IngestMeta {
+                            requested_id: req_id,
+                            direction: direction.to_string(),
+                            original_name: filename,
+                            content_type_hint: ct,
+                            expected_sha256: exp_sha,
+                            expected_size: exp_sz,
+                            device: device.clone(),
+                            channel: channel_eff.clone(),
+                            preview_bytes: part_pv,
+                        },
+                    )
+                    .await
+                    .map_err(|e| FallbackParseError::Client(map_ingest_err(e)))?;
+                if !replayed {
+                    any_new = true;
+                }
+                last_ingested_sha = Some((item.id.clone(), item.sha256.clone()));
+                items.push(item);
+            }
+        }
+    }
+
+    if let (Some(sidecar), Some((last_id, last_sha))) = (preview_bytes, last_ingested_sha) {
+        apply_trailing_preview_sidecar(state, sidecar, &last_id, &last_sha, &mut items).await;
+    }
+
+    if direction == "outbound" {
+        trigger_bark_for_outbound(state, &items);
+    }
+
     let summary: Vec<String> = items
         .iter()
         .map(|it| format!("{}({}:{}B)", it.name, it.kind, it.size_bytes))
@@ -1867,15 +2623,29 @@ async fn fallback_parse_multipart(
 }
 
 fn split_headers_and_body(part: &[u8]) -> Option<(&[u8], &[u8])> {
-    for i in 0..part.len().saturating_sub(3) {
-        if &part[i..i + 4] == b"\r\n\r\n" {
-            return Some((&part[..i], &part[i + 4..]));
-        }
+    if part.starts_with(b"\r\n") {
+        return Some((&part[..0], &part[2..]));
     }
-    for i in 0..part.len().saturating_sub(1) {
-        if &part[i..i + 2] == b"\n\n" {
-            return Some((&part[..i], &part[i + 2..]));
+    if part.starts_with(b"\n") {
+        return Some((&part[..0], &part[1..]));
+    }
+    let mut i = 0usize;
+    while i < part.len() {
+        let rel_nl = part[i..].iter().position(|&b| b == b'\n')?;
+        let nl_pos = i + rel_nl;
+        let hdr_end = if nl_pos > i && part[nl_pos - 1] == b'\r' {
+            nl_pos - 1
+        } else {
+            nl_pos
+        };
+        let next_line = nl_pos + 1;
+        if part[next_line..].starts_with(b"\r\n") {
+            return Some((&part[..hdr_end], &part[next_line + 2..]));
         }
+        if part[next_line..].starts_with(b"\n") {
+            return Some((&part[..hdr_end], &part[next_line + 1..]));
+        }
+        i = next_line;
     }
     None
 }
@@ -1900,23 +2670,31 @@ fn trigger_bark_for_outbound(state: &AppState, items: &[TransferItem]) {
 async fn api_quick_pull(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    method: Method,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let auth = authenticate_or_local_with_query(&state, Some(peer), &headers, q.get("token").map(String::as_str));
-    pull_shortcut(state, headers, q, auth).await
+    pull_shortcut(state, method, headers, q, auth).await
 }
 
 async fn api_shortcut_pull(
-    State(state): State<AppState>, AxumPath(token): AxumPath<String>,
-    headers: HeaderMap, Query(q): Query<HashMap<String, String>>,
+    State(state): State<AppState>,
+    AxumPath(token): AxumPath<String>,
+    method: Method,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let auth = state.db.authenticate_token(&token).map(Some).map_err(|e| json_err(StatusCode::UNAUTHORIZED, &e));
-    pull_shortcut(state, headers, q, auth).await
+    pull_shortcut(state, method, headers, q, auth).await
 }
 
 async fn pull_shortcut(
-    state: AppState, headers: HeaderMap, q: HashMap<String, String>, auth: Result<Option<DeviceRecord>, ApiError>,
+    state: AppState,
+    method: Method,
+    headers: HeaderMap,
+    q: HashMap<String, String>,
+    auth: Result<Option<DeviceRecord>, ApiError>,
 ) -> Response {
     // Return 0-byte body on 401 so iOS Shortcuts `If File Size > 0 -> Save File` never saves error JSON!
     if let Err((status, err)) = auth {
@@ -1936,23 +2714,26 @@ async fn pull_shortcut(
             .into_response();
     }
 
+    let head_only = method == Method::HEAD;
     let latest_fallback = q.get("latest").map(|v| v == "1" || v == "true").unwrap_or(false);
-    let auto_ack = q.get("ack").map(|v| v != "0" && v != "false").unwrap_or(true);
+    let auto_ack = !head_only && q.get("ack").map(|v| v != "0" && v != "false").unwrap_or(true);
 
-    let item_res = state.db.next_unacknowledged_outbound(latest_fallback);
-    let Some(mut item) = item_res.ok().flatten() else {
+    let item_res = state.db.next_unacknowledged_outbound_row_only(latest_fallback);
+    let Some(item) = item_res.ok().flatten() else {
         state
             .logger
             .log_line(&format!("[QUICK-PULL 204] no unacknowledged outbound items"));
         return StatusCode::NO_CONTENT.into_response();
     };
 
-    let mut resp = match stream_file_response(
+    let mut resp = match stream_file_response_checked(
         Path::new(&item.stored_path),
         &item.name,
         &item.mime_type,
         &headers,
         true,
+        head_only,
+        Some(item.size_bytes.max(0) as u64),
     )
     .await
     {
@@ -1967,10 +2748,12 @@ async fn pull_shortcut(
     };
 
     if auto_ack && item.acknowledged_at.is_none() {
-        if let Ok(Some(updated)) = state.db.acknowledge_transfer(&item.id) {
-            let _ = state.events.send(RealtimeEvent::TransferUpdated(updated.clone()));
-            item = updated;
-        }
+        let _ = state.db.acknowledge_outbound_snapshot_emitting(
+            &item.id,
+            &item.sha256,
+            &item.created_at,
+            Some(&state.events),
+        );
     }
 
     state.logger.log_line(&format!(
@@ -1997,7 +2780,7 @@ async fn api_list_transfers(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
-) -> Result<Json<Vec<TransferItem>>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let _ = authenticate_or_local(&state, Some(peer), &headers)?;
     let direction = q.get("direction").map(String::as_str);
     let kind = q.get("kind").map(String::as_str);
@@ -2034,7 +2817,14 @@ async fn api_list_transfers(
         .db
         .list_transfers_cursor_opts(direction, kind, search, limit, offset, archived, cursor, hydrate_text)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    Ok(Json(list))
+    let mut json_buf = Vec::with_capacity(list.len().saturating_mul(384).max(128));
+    serde_json::to_writer(&mut json_buf, &list)
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok((
+        [(header::CONTENT_TYPE, "application/json")],
+        json_buf,
+    )
+        .into_response())
 }
 
 async fn api_get_transfer(
@@ -2190,6 +2980,24 @@ struct UpdateTransferReq {
     archived: Option<bool>,
     pinned: Option<bool>,
     name: Option<String>,
+    #[serde(default)]
+    expected_sha256: Option<String>,
+    #[serde(default)]
+    expected_created_at: Option<String>,
+}
+
+fn parse_optional_snapshot_pair<'a>(
+    sha: Option<&'a str>,
+    created: Option<&'a str>,
+    err_msg: &str,
+) -> Result<Option<(&'a str, &'a str)>, (StatusCode, Json<serde_json::Value>)> {
+    let clean_sha = sha.map(str::trim).filter(|s| !s.is_empty());
+    let clean_created = created.map(str::trim).filter(|s| !s.is_empty());
+    match (clean_sha, clean_created) {
+        (None, None) => Ok(None),
+        (Some(s), Some(c)) => Ok(Some((s, c))),
+        _ => Err(json_err(StatusCode::BAD_REQUEST, err_msg)),
+    }
 }
 
 async fn api_update_transfer(
@@ -2200,19 +3008,42 @@ async fn api_update_transfer(
     Json(req): Json<UpdateTransferReq>,
 ) -> Result<Json<TransferItem>, (StatusCode, Json<serde_json::Value>)> {
     require_local_admin(&state, Some(peer), &headers)?;
-    let updated = state
+    let expected_snapshot = parse_optional_snapshot_pair(
+        req.expected_sha256.as_deref(),
+        req.expected_created_at.as_deref(),
+        "快照更新必须同时携带 expected_sha256 与 expected_created_at",
+    )?;
+    match state
         .engine
-        .update_transfer_meta(&id, req.pinned, None, req.name.as_deref(), req.archived)
+        .update_transfer_meta_snapshot(
+            &id,
+            req.pinned,
+            None,
+            req.name.as_deref(),
+            req.archived,
+            expected_snapshot,
+        )
         .await
         .map_err(|e| json_err(StatusCode::BAD_REQUEST, &e))?
-        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "文件记录不存在"))?;
-    let _ = state.events.send(RealtimeEvent::TransferUpdated(updated.clone()));
-    Ok(Json(updated))
+    {
+        crate::db::UpdateMetaOutcome::Updated(updated) => Ok(Json(updated)),
+        crate::db::UpdateMetaOutcome::NotFound => {
+            Err(json_err(StatusCode::NOT_FOUND, "文件记录不存在"))
+        }
+        crate::db::UpdateMetaOutcome::SnapshotConflict => Err(json_err(
+            StatusCode::CONFLICT,
+            "记录内容已变更，未修改新记录",
+        )),
+    }
 }
 
 #[derive(Deserialize)]
 struct RotateReq {
     delta: i32,
+    #[serde(default)]
+    expected_sha256: Option<String>,
+    #[serde(default)]
+    expected_created_at: Option<String>,
 }
 
 async fn api_rotate_transfer(
@@ -2223,19 +3054,88 @@ async fn api_rotate_transfer(
     Json(req): Json<RotateReq>,
 ) -> Result<Json<TransferItem>, (StatusCode, Json<serde_json::Value>)> {
     require_local_admin(&state, Some(peer), &headers)?;
-    let current = state
+    let expected_snapshot = parse_optional_snapshot_pair(
+        req.expected_sha256.as_deref(),
+        req.expected_created_at.as_deref(),
+        "快照旋转必须同时携带 expected_sha256 与 expected_created_at",
+    )?;
+    match state
         .db
-        .get_transfer(&id)
+        .rotate_transfer_delta_snapshot_emitting(&id, req.delta, expected_snapshot, Some(&state.events))
+        .map_err(|e| json_err(StatusCode::BAD_REQUEST, &e))?
+    {
+        crate::db::UpdateMetaOutcome::Updated(updated) => Ok(Json(updated)),
+        crate::db::UpdateMetaOutcome::NotFound => {
+            Err(json_err(StatusCode::NOT_FOUND, "文件记录不存在"))
+        }
+        crate::db::UpdateMetaOutcome::SnapshotConflict => Err(json_err(
+            StatusCode::CONFLICT,
+            "记录内容已变更，未修改新记录",
+        )),
+    }
+}
+
+#[doc(hidden)]
+pub fn acknowledge_outbound_snapshot_idempotent_with_hooks<F1, F2>(
+    db: &Database,
+    events: &tokio::sync::broadcast::Sender<RealtimeEvent>,
+    id: &str,
+    exp_sha: &str,
+    exp_created: &str,
+    on_before_first_read: F1,
+    on_before_retry: F2,
+) -> Result<TransferItem, (StatusCode, Json<serde_json::Value>)>
+where
+    F1: FnOnce(),
+    F2: FnOnce(),
+{
+    if let Some(updated) = db
+        .acknowledge_outbound_snapshot_emitting(id, exp_sha, exp_created, Some(events))
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+    {
+        return Ok(updated);
+    }
+    on_before_first_read();
+    let current = db
+        .get_transfer_row_only(id)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
         .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "文件记录不存在"))?;
-    let next_deg = (current.rotation_deg + req.delta).rem_euclid(360);
-    let updated = state
-        .db
-        .update_transfer_meta(&id, None, Some(next_deg), None, None)
-        .map_err(|e| json_err(StatusCode::BAD_REQUEST, &e))?
-        .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "文件记录不存在"))?;
-    let _ = state.events.send(RealtimeEvent::TransferUpdated(updated.clone()));
-    Ok(Json(updated))
+    if crate::db::constant_time_eq(&current.sha256, exp_sha)
+        && current.created_at == exp_created
+        && current.direction == "outbound"
+        && current.archived_at.is_none()
+    {
+        if current.acknowledged_at.is_some() {
+            return Ok(current);
+        }
+        on_before_retry();
+        // Handle micro-race where record was unarchived right after the first conditional UPDATE:
+        if let Some(updated) = db
+            .acknowledge_outbound_snapshot_emitting(id, exp_sha, exp_created, Some(events))
+            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+        {
+            return Ok(updated);
+        }
+        // If another concurrent request acknowledged the exact same active snapshot in the micro-window
+        // between `current` read and the retry UPDATE, return 200 idempotently without duplicate broadcast!
+        if let Some(reread) = db
+            .get_transfer_row_only(id)
+            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+        {
+            if crate::db::constant_time_eq(&reread.sha256, exp_sha)
+                && reread.created_at == exp_created
+                && reread.direction == "outbound"
+                && reread.archived_at.is_none()
+                && reread.acknowledged_at.is_some()
+            {
+                return Ok(reread);
+            }
+        }
+    }
+    Err(json_err(
+        StatusCode::CONFLICT,
+        "记录内容或状态已变更，未确认新记录",
+    ))
 }
 
 async fn api_ack_transfer(
@@ -2243,14 +3143,31 @@ async fn api_ack_transfer(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<TransferItem>, (StatusCode, Json<serde_json::Value>)> {
     let _ = authenticate_or_local(&state, Some(peer), &headers)?;
+    if let Some((exp_sha, exp_created)) = parse_optional_snapshot_pair(
+        q.get("sha256").map(String::as_str),
+        q.get("created_at").map(String::as_str),
+        "快照确认必须同时携带 sha256 与 created_at",
+    )? {
+        let item = acknowledge_outbound_snapshot_idempotent_with_hooks(
+            &state.db,
+            &state.events,
+            &id,
+            exp_sha,
+            exp_created,
+            || {},
+            || {},
+        )?;
+        return Ok(Json(item));
+    }
+
     let updated = state
         .db
-        .acknowledge_transfer(&id)
+        .acknowledge_transfer_emitting(&id, Some(&state.events))
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
         .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "文件记录不存在"))?;
-    let _ = state.events.send(RealtimeEvent::TransferUpdated(updated.clone()));
     Ok(Json(updated))
 }
 
@@ -2259,13 +3176,34 @@ async fn api_delete_transfer(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     require_local_admin(&state, Some(peer), &headers)?;
-    if state.engine.batch_transfers(BatchAction::Delete, std::slice::from_ref(&id)).await
-        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))? == 0 {
+    let expected_snapshot = parse_optional_snapshot_pair(
+        q.get("sha256").map(String::as_str),
+        q.get("created_at").map(String::as_str),
+        "快照删除必须同时携带 sha256 与 created_at",
+    )?;
+    if !state
+        .engine
+        .delete_single_transfer(&id, expected_snapshot)
+        .await
+        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+    {
+        if expected_snapshot.is_some()
+            && state
+                .db
+                .get_transfer_row_only(&id)
+                .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+                .is_some()
+        {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "记录内容已变更，未删除新记录",
+            ));
+        }
         return Err(json_err(StatusCode::NOT_FOUND, "记录不存在"));
     }
-    let _ = state.events.send(RealtimeEvent::TransferDeleted { id });
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -2274,6 +3212,8 @@ struct BatchRequest {
     action: BatchAction,
     #[serde(default)]
     ids: Vec<String>,
+    #[serde(default)]
+    items: Vec<crate::models::TransferSnapshotRef>,
 }
 
 async fn api_batch_transfers(
@@ -2281,44 +3221,99 @@ async fn api_batch_transfers(
     headers: HeaderMap, Json(req): Json<BatchRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_local_admin(&state, Some(peer), &headers)?;
-    if req.action != BatchAction::ArchiveCompleted && req.ids.is_empty() {
+    if req.action != BatchAction::ArchiveCompleted && req.ids.is_empty() && req.items.is_empty() {
         return Err(json_err(StatusCode::BAD_REQUEST, "请选择至少一条记录"));
     }
-    let changed = state.engine.batch_transfers(req.action, &req.ids).await
-        .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    let _ = state.events.send(RealtimeEvent::TransfersBatchChanged);
+    let changed = if !req.items.is_empty() {
+        let mut clean_items = Vec::with_capacity(req.items.len());
+        for s in req.items {
+            let id = s.id.trim().to_string();
+            let sha256 = s.sha256.trim().to_string();
+            let created_at = s.created_at.trim().to_string();
+            if id.is_empty() || sha256.is_empty() || created_at.is_empty() {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    "批量快照项必须同时包含 id、sha256 与 created_at",
+                ));
+            }
+            clean_items.push(crate::models::TransferSnapshotRef {
+                id,
+                sha256,
+                created_at,
+            });
+        }
+        state
+            .engine
+            .batch_transfer_snapshots_emitting(req.action, &clean_items)
+            .await
+            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+    } else {
+        state
+            .engine
+            .batch_transfers_emitting(req.action, &req.ids)
+            .await
+            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+    };
     Ok(Json(serde_json::json!({ "changed": changed })))
 }
 
 async fn api_transfer_raw(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    method: Method,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let device = authenticate_or_local_with_query(&state, Some(peer), &headers, q.get("token").map(String::as_str))?;
+    let expected_snapshot = parse_optional_snapshot_pair(
+        q.get("sha256").map(String::as_str),
+        q.get("created_at").map(String::as_str),
+        "快照读取必须同时携带 sha256 与 created_at",
+    )?;
     let item = state
         .db
-        .get_transfer(&id)
+        .get_transfer_row_only(&id)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
         .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "文件不存在"))?;
 
+    if let Some((exp_sha, exp_created)) = expected_snapshot {
+        if !crate::db::constant_time_eq(&item.sha256, exp_sha) || item.created_at != exp_created {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "记录内容已变更，请刷新后重试",
+            ));
+        }
+    }
+
     let attachment = q.get("download").map(|v| v == "1").unwrap_or(false);
-    let resp = stream_file_response(
+    let head_only = method == Method::HEAD;
+    let mut resp = stream_file_response_checked(
         Path::new(&item.stored_path),
         &item.name,
         &item.mime_type,
         &headers,
         attachment,
+        head_only,
+        Some(item.size_bytes.max(0) as u64),
     )
     .await
     .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))?;
 
-    if device.is_some() && item.direction == "outbound" && attachment && item.acknowledged_at.is_none() {
-        if let Ok(Some(updated)) = state.db.acknowledge_transfer(&item.id) {
-            let _ = state.events.send(RealtimeEvent::TransferUpdated(updated));
-        }
+    if let Ok(v) = header::HeaderValue::from_str(&item.sha256) {
+        resp.headers_mut().insert("x-airbridge-sha256", v);
+    }
+    if let Ok(v) = header::HeaderValue::from_str(&item.created_at) {
+        resp.headers_mut().insert("x-airbridge-created-at", v);
+    }
+
+    if !head_only && device.is_some() && item.direction == "outbound" && attachment && item.acknowledged_at.is_none() {
+        let _ = state.db.acknowledge_outbound_snapshot_emitting(
+            &item.id,
+            &item.sha256,
+            &item.created_at,
+            Some(&state.events),
+        );
     }
 
     Ok(resp)
@@ -2327,88 +3322,141 @@ async fn api_transfer_raw(
 async fn api_transfer_preview(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    method: Method,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let _ = authenticate_or_local(&state, Some(peer), &headers)?;
+    let expected_snapshot = parse_optional_snapshot_pair(
+        q.get("sha256").map(String::as_str),
+        q.get("created_at").map(String::as_str),
+        "快照预览必须同时携带 sha256 与 created_at",
+    )?;
     let item = state
         .db
         .get_transfer_row_only(&id)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
         .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "文件不存在"))?;
+    if let Some((exp_sha, exp_created)) = expected_snapshot {
+        if !crate::db::constant_time_eq(&item.sha256, exp_sha) || item.created_at != exp_created {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "记录内容已变更，请刷新后重试",
+            ));
+        }
+    }
 
     let is_thumb = q.get("size").map(String::as_str) == Some("thumb");
-    let etag_val = if is_thumb {
-        format!("\"{}-sm\"", item.sha256)
-    } else {
-        format!("\"{}-pv\"", item.sha256)
-    };
+    let head_only = method == Method::HEAD;
+    let expected_orig_orig = item.size_bytes.max(0) as u64;
+    let expected_orig_len = Some(expected_orig_orig);
+    let thumb_png = state.engine.thumb_path_for(&item.sha256);
+    let preview_png = state.engine.preview_path_for(&item.sha256);
+    let stored_path = PathBuf::from(&item.stored_path);
 
-    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
-        if inm.trim() == etag_val {
+    if let Some(inm_raw) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let inm_owned = inm_raw.to_string();
+        let sha_c = item.sha256.clone();
+        let thumb_c = thumb_png.clone();
+        let preview_c = preview_png.clone();
+        let stored_c = stored_path.clone();
+        let matched = tokio::task::spawn_blocking(move || -> Option<(String, bool)> {
+            let file_nonempty = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0);
+            let (etag, immutable) = if is_thumb && file_nonempty(&thumb_c) {
+                (format!("\"{sha_c}-sm\""), true)
+            } else if file_nonempty(&preview_c) {
+                (format!("\"{sha_c}-pv\""), true)
+            } else if std::fs::metadata(&stored_c)
+                .is_ok_and(|m| m.is_file() && m.len() == expected_orig_orig && m.len() > 0)
+            {
+                (format!("\"{sha_c}-raw\""), false)
+            } else {
+                return None;
+            };
+            let hit = inm_owned == "*"
+                || inm_owned
+                    .split(',')
+                    .map(|t| t.trim().strip_prefix("W/").unwrap_or(t.trim()))
+                    .any(|t| t == etag);
+            hit.then_some((etag, immutable))
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some((candidate_etag, candidate_immutable)) = matched {
             let mut not_mod = StatusCode::NOT_MODIFIED.into_response();
             let h = not_mod.headers_mut();
-            h.insert(header::ETAG, etag_val.parse().unwrap());
+            h.insert(header::ETAG, candidate_etag.parse().unwrap());
             h.insert(
                 header::CACHE_CONTROL,
-                "private, max-age=86400, immutable".parse().unwrap(),
+                (if candidate_immutable {
+                    "private, max-age=86400, immutable"
+                } else {
+                    "private, no-cache"
+                })
+                .parse()
+                .unwrap(),
             );
             return Ok(not_mod);
         }
     }
 
-    let mut resp = if is_thumb {
-        let thumb_png = state.engine.thumb_path_for(&item.sha256);
-        if thumb_png.exists() {
-            stream_file_response(&thumb_png, "thumb.png", "image/png", &headers, false)
-                .await
-                .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))?
+    let (mut resp, served_etag, served_immutable) = if is_thumb {
+        if let Ok(r) = stream_file_response_checked(&thumb_png, "thumb.png", "image/png", &headers, false, head_only, None).await {
+            (r, format!("\"{}-sm\"", item.sha256), true)
+        } else if let Ok(r) = stream_file_response_checked(&preview_png, "preview.png", "image/png", &headers, false, head_only, None).await {
+            (r, format!("\"{}-pv\"", item.sha256), true)
         } else {
-            let preview_png = state.engine.preview_path_for(&item.sha256);
-            if preview_png.exists() {
-                stream_file_response(&preview_png, "preview.png", "image/png", &headers, false)
-                    .await
-                    .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))?
-            } else {
-                stream_file_response(
-                    Path::new(&item.stored_path),
-                    &item.name,
-                    &item.mime_type,
-                    &headers,
-                    false,
-                )
-                .await
-                .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))?
-            }
-        }
-    } else {
-        let preview_png = state.engine.preview_path_for(&item.sha256);
-        if preview_png.exists() {
-            stream_file_response(&preview_png, "preview.png", "image/png", &headers, false)
-                .await
-                .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))?
-        } else {
-            stream_file_response(
-                Path::new(&item.stored_path),
+            let r = stream_file_response_checked(
+                &stored_path,
                 &item.name,
                 &item.mime_type,
                 &headers,
                 false,
+                head_only,
+                expected_orig_len,
             )
             .await
-            .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))?
+            .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))?;
+            (r, format!("\"{}-raw\"", item.sha256), false)
         }
+    } else if let Ok(r) = stream_file_response_checked(&preview_png, "preview.png", "image/png", &headers, false, head_only, None).await {
+        (r, format!("\"{}-pv\"", item.sha256), true)
+    } else {
+        let r = stream_file_response_checked(
+            &stored_path,
+            &item.name,
+            &item.mime_type,
+            &headers,
+            false,
+            head_only,
+            expected_orig_len,
+        )
+        .await
+        .map_err(|e| json_err(StatusCode::NOT_FOUND, &e))?;
+        (r, format!("\"{}-raw\"", item.sha256), false)
     };
 
-    // Previews & thumbnails are content-addressed by SHA-256 — allow Blink in-memory decoded bitmap cache!
     let h = resp.headers_mut();
-    if let Ok(ev) = etag_val.parse() {
+    if let Ok(ev) = served_etag.parse() {
         h.insert(header::ETAG, ev);
     }
     h.insert(
         header::CACHE_CONTROL,
-        "private, max-age=86400, immutable".parse().unwrap(),
+        (if served_immutable {
+            "private, max-age=86400, immutable"
+        } else {
+            "private, no-cache"
+        })
+        .parse()
+        .unwrap(),
     );
     Ok(resp)
 }
@@ -2459,9 +3507,29 @@ fn pdf_mem_cache() -> &'static Mutex<PdfPageMemCache> {
     CACHE.get_or_init(|| Mutex::new(PdfPageMemCache::default()))
 }
 
-fn pdf_render_semaphore() -> &'static tokio::sync::Semaphore {
-    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    SEM.get_or_init(|| tokio::sync::Semaphore::new(2))
+fn pdf_render_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+}
+
+fn pdf_meta_cache() -> &'static Mutex<std::collections::VecDeque<(String, Bytes)>> {
+    static META: std::sync::OnceLock<Mutex<std::collections::VecDeque<(String, Bytes)>>> =
+        std::sync::OnceLock::new();
+    META.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+type PdfRenderWatchRx = tokio::sync::watch::Receiver<Option<Result<Bytes, String>>>;
+
+#[derive(Clone)]
+struct PdfInflightEntry {
+    rx: PdfRenderWatchRx,
+    waiters: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn pdf_inflight_renders() -> &'static Mutex<HashMap<String, PdfInflightEntry>> {
+    static INFLIGHT: std::sync::OnceLock<Mutex<HashMap<String, PdfInflightEntry>>> =
+        std::sync::OnceLock::new();
+    INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 async fn api_transfer_pdf_info(
@@ -2469,15 +3537,47 @@ async fn api_transfer_pdf_info(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let _ = authenticate_or_local(&state, Some(peer), &headers)?;
+    let expected_snapshot = parse_optional_snapshot_pair(
+        q.get("sha256").map(String::as_str),
+        q.get("created_at").map(String::as_str),
+        "PDF 快照查询必须同时携带 sha256 与 created_at",
+    )?;
     let item = state
         .db
         .get_transfer_row_only(&id)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
         .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "文件不存在"))?;
+    if let Some((exp_sha, exp_created)) = expected_snapshot {
+        if !crate::db::constant_time_eq(&item.sha256, exp_sha) || item.created_at != exp_created {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "记录内容已变更，请刷新后重试",
+            ));
+        }
+    }
     if item.kind != "pdf" {
         return Err(json_err(StatusCode::BAD_REQUEST, "该记录不是 PDF 文档"));
+    }
+
+    if let Ok(mut guard) = pdf_meta_cache().lock() {
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &item.sha256) {
+            if let Some(pair) = guard.remove(pos) {
+                let hit_json = pair.1.clone();
+                guard.push_back(pair);
+                return Ok((
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "application/json"),
+                        (header::CACHE_CONTROL, "private, no-store"),
+                    ],
+                    hit_json,
+                )
+                    .into_response());
+            }
+        }
     }
 
     let stored = PathBuf::from(&item.stored_path);
@@ -2486,12 +3586,30 @@ async fn api_transfer_pdf_info(
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
         .map_err(|e| json_err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
 
-    let mut resp = Json(meta).into_response();
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        "private, no-store".parse().unwrap(),
+    let body_bytes = Bytes::from(
+        serde_json::to_vec(&meta)
+            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?,
     );
-    Ok(resp)
+    if body_bytes.len() <= 512 * 1024 {
+        if let Ok(mut guard) = pdf_meta_cache().lock() {
+            if !guard.iter().any(|(k, _)| k == &item.sha256) {
+                if guard.len() >= 64 {
+                    guard.pop_front();
+                }
+                guard.push_back((item.sha256, body_bytes.clone()));
+            }
+        }
+    }
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ],
+        body_bytes,
+    )
+        .into_response())
 }
 
 async fn api_transfer_pdf_page(
@@ -2507,11 +3625,24 @@ async fn api_transfer_pdf_page(
         &headers,
         q.get("token").map(String::as_str),
     )?;
+    let expected_snapshot = parse_optional_snapshot_pair(
+        q.get("sha256").map(String::as_str),
+        q.get("created_at").map(String::as_str),
+        "PDF 页面快照渲染必须同时携带 sha256 与 created_at",
+    )?;
     let item = state
         .db
         .get_transfer_row_only(&id)
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
         .ok_or_else(|| json_err(StatusCode::NOT_FOUND, "文件不存在"))?;
+    if let Some((exp_sha, exp_created)) = expected_snapshot {
+        if !crate::db::constant_time_eq(&item.sha256, exp_sha) || item.created_at != exp_created {
+            return Err(json_err(
+                StatusCode::CONFLICT,
+                "记录内容已变更，请刷新后重试",
+            ));
+        }
+    }
     if item.kind != "pdf" {
         return Err(json_err(StatusCode::BAD_REQUEST, "该记录不是 PDF 文档"));
     }
@@ -2519,66 +3650,160 @@ async fn api_transfer_pdf_page(
     let cache_key = format!("{}:v2:p{}", item.sha256, page_idx);
     if let Ok(mut guard) = pdf_mem_cache().lock() {
         if let Some(hit) = guard.get(&cache_key) {
-            let mut resp = (
+            return Ok((
                 StatusCode::OK,
-                [(header::CONTENT_TYPE, "image/png")],
+                [
+                    (header::CONTENT_TYPE, "image/png"),
+                    (header::CACHE_CONTROL, "private, no-store"),
+                ],
                 hit,
             )
-                .into_response();
-            resp.headers_mut().insert(
-                header::CACHE_CONTROL,
-                "private, no-store".parse().unwrap(),
-            );
-            return Ok(resp);
+                .into_response());
         }
     }
 
-    let _permit = pdf_render_semaphore()
-        .acquire()
-        .await
-        .map_err(|_| json_err(StatusCode::SERVICE_UNAVAILABLE, "渲染队列繁忙"))?;
-
-    // Re-check cache after acquiring semaphore (deduplicates concurrent requests for same page)
-    if let Ok(mut guard) = pdf_mem_cache().lock() {
-        if let Some(hit) = guard.get(&cache_key) {
-            let mut resp = (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "image/png")],
-                hit,
-            )
-                .into_response();
-            resp.headers_mut().insert(
-                header::CACHE_CONTROL,
-                "private, no-store".parse().unwrap(),
-            );
-            return Ok(resp);
+    // Cancellation-safe singleflight with live-waiter pruning:
+    // - Detached worker holds `OwnedSemaphorePermit` + inflight registration until WinRT finishes.
+    // - If all HTTP clients canceled BEFORE `acquire_owned()` grants a permit, the queued worker exits immediately
+    //   without wasting WinRT CPU on abandoned offscreen pages!
+    struct PdfWaiterGuard(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for PdfWaiterGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
         }
     }
 
-    let stored = PathBuf::from(&item.stored_path);
-    let raw_vec = tokio::task::spawn_blocking(move || {
-        crate::win_shell::render_pdf_page_png(&stored, page_idx)
-    })
-    .await
-    .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
-    .map_err(|e| json_err(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+    let (mut rx, _waiter_guard) = {
+        let mut inflight = pdf_inflight_renders().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = inflight.get(&cache_key) {
+            existing.waiters.fetch_add(1, std::sync::atomic::Ordering::Acquire);
+            (existing.rx.clone(), PdfWaiterGuard(existing.waiters.clone()))
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel::<Option<Result<Bytes, String>>>(None);
+            let waiters = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+            inflight.insert(
+                cache_key.clone(),
+                PdfInflightEntry {
+                    rx: rx.clone(),
+                    waiters: waiters.clone(),
+                },
+            );
+            let worker_key = cache_key.clone();
+            let worker_waiters = waiters.clone();
+            let stored = PathBuf::from(&item.stored_path);
+            tokio::spawn(async move {
+                struct InflightCleanup {
+                    key: String,
+                    waiters: Arc<std::sync::atomic::AtomicUsize>,
+                    armed: bool,
+                }
+                impl Drop for InflightCleanup {
+                    fn drop(&mut self) {
+                        if !self.armed {
+                            return;
+                        }
+                        if let Ok(mut map) = pdf_inflight_renders().lock() {
+                            if map
+                                .get(&self.key)
+                                .is_some_and(|entry| Arc::ptr_eq(&entry.waiters, &self.waiters))
+                            {
+                                map.remove(&self.key);
+                            }
+                        }
+                    }
+                }
+                let mut cleanup = InflightCleanup {
+                    key: worker_key.clone(),
+                    waiters: worker_waiters.clone(),
+                    armed: true,
+                };
 
-    let png_bytes = axum::body::Bytes::from(raw_vec);
-    if let Ok(mut guard) = pdf_mem_cache().lock() {
-        guard.insert(cache_key, png_bytes.clone());
+                let Ok(_permit) = pdf_render_semaphore().clone().acquire_owned().await else {
+                    let _ = tx.send(Some(Err("渲染队列不可用".into())));
+                    return;
+                };
+
+                // Remove ONLY our own generation's entry if 0 waiters remain BEFORE rendering
+                if worker_waiters.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                    let abort_no_waiters = {
+                        let mut map = pdf_inflight_renders().lock().unwrap_or_else(|e| e.into_inner());
+                        if worker_waiters.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                            if map
+                                .get(&worker_key)
+                                .is_some_and(|entry| Arc::ptr_eq(&entry.waiters, &worker_waiters))
+                            {
+                                map.remove(&worker_key);
+                            }
+                            cleanup.armed = false;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if abort_no_waiters {
+                        return;
+                    }
+                }
+
+                if let Ok(mut guard) = pdf_mem_cache().lock() {
+                    if let Some(hit) = guard.get(&worker_key) {
+                        let _ = tx.send(Some(Ok(hit)));
+                        return;
+                    }
+                }
+
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::win_shell::render_pdf_page_png(&stored, page_idx)
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r)
+                .map(Bytes::from);
+
+                if let Ok(ref png_bytes) = res {
+                    if let Ok(mut guard) = pdf_mem_cache().lock() {
+                        guard.insert(worker_key.clone(), png_bytes.clone());
+                    }
+                }
+                let _ = tx.send(Some(res));
+            });
+            (rx, PdfWaiterGuard(waiters))
+        }
+    };
+
+    loop {
+        if let Some(done) = rx.borrow().clone() {
+            return match done {
+                Ok(png_bytes) => Ok((
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "image/png"),
+                        (header::CACHE_CONTROL, "private, no-store"),
+                    ],
+                    png_bytes,
+                )
+                    .into_response()),
+                Err(err_msg) => Err(json_err(StatusCode::UNPROCESSABLE_ENTITY, &err_msg)),
+            };
+        }
+        if rx.changed().await.is_err() {
+            if let Some(done) = rx.borrow().clone() {
+                return match done {
+                    Ok(png_bytes) => Ok((
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, "image/png"),
+                            (header::CACHE_CONTROL, "private, no-store"),
+                        ],
+                        png_bytes,
+                    )
+                        .into_response()),
+                    Err(err_msg) => Err(json_err(StatusCode::UNPROCESSABLE_ENTITY, &err_msg)),
+                };
+            }
+            return Err(json_err(StatusCode::INTERNAL_SERVER_ERROR, "PDF 页面渲染任务中断"));
+        }
     }
-
-    let mut resp = (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "image/png")],
-        png_bytes,
-    )
-        .into_response();
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        "private, no-store".parse().unwrap(),
-    );
-    Ok(resp)
 }
 
 pub async fn stream_file_response(
@@ -2588,10 +3813,133 @@ pub async fn stream_file_response(
     headers: &HeaderMap,
     as_attachment: bool,
 ) -> Result<Response, String> {
-    let meta = tokio::fs::metadata(file_path)
-        .await
-        .map_err(|_| "存储原件不存在或已被移除".to_string())?;
-    let total_len = meta.len();
+    stream_file_response_checked(file_path, display_name, mime_type, headers, as_attachment, false, None).await
+}
+
+pub async fn stream_file_response_opts(
+    file_path: &Path,
+    display_name: &str,
+    mime_type: &str,
+    headers: &HeaderMap,
+    as_attachment: bool,
+    head_only: bool,
+) -> Result<Response, String> {
+    stream_file_response_checked(file_path, display_name, mime_type, headers, as_attachment, head_only, None).await
+}
+
+pub async fn stream_file_response_checked(
+    file_path: &Path,
+    display_name: &str,
+    mime_type: &str,
+    headers: &HeaderMap,
+    as_attachment: bool,
+    head_only: bool,
+    expected_len: Option<u64>,
+) -> Result<Response, String> {
+    const INLINE_READ_LIMIT: u64 = 256 * 1024;
+    const STREAM_BUF_CAP: usize = 512 * 1024;
+
+    enum PreparedFile {
+        Empty,
+        HeadFull { total_len: u64 },
+        HeadPartial { start: u64, end: u64, total_len: u64 },
+        FullInline { total_len: u64, bytes: Bytes },
+        PartialInline { start: u64, end: u64, total_len: u64, bytes: Bytes },
+        FullStream { total_len: u64, file: std::fs::File },
+        PartialStream { start: u64, end: u64, total_len: u64, file: std::fs::File },
+    }
+
+    let path_owned = file_path.to_path_buf();
+    let range_spec = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+
+    let prepared = tokio::task::spawn_blocking(move || -> Result<PreparedFile, String> {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::os::windows::fs::FileExt;
+
+        let mut file = std::fs::File::open(&path_owned)
+            .map_err(|_| "存储原件不存在或已被移除".to_string())?;
+        let total_len = file
+            .metadata()
+            .map_err(|_| "存储原件不存在或已被移除".to_string())?
+            .len();
+
+        if let Some(exp) = expected_len {
+            if total_len != exp {
+                return Err(format!("存储原件长度异常：期望 {exp} 字节，实际 {total_len} 字节"));
+            }
+        } else if total_len == 0 {
+            return Err("存储文件为空（0 字节）".to_string());
+        }
+
+        if total_len == 0 {
+            return Ok(PreparedFile::Empty);
+        }
+
+        if let Some(ref rh) = range_spec {
+            if let Some((start, end)) = parse_byte_range(rh, total_len) {
+                let chunk_len = end - start + 1;
+                if head_only {
+                    return Ok(PreparedFile::HeadPartial {
+                        start,
+                        end,
+                        total_len,
+                    });
+                }
+                if chunk_len <= INLINE_READ_LIMIT {
+                    let mut buf = vec![0u8; chunk_len as usize];
+                    let mut done = 0usize;
+                    while done < buf.len() {
+                        let n = file
+                            .seek_read(&mut buf[done..], start + done as u64)
+                            .map_err(|e| e.to_string())?;
+                        if n == 0 {
+                            return Err("读取文件分片时意外到达文件末尾".to_string());
+                        }
+                        done += n;
+                    }
+                    return Ok(PreparedFile::PartialInline {
+                        start,
+                        end,
+                        total_len,
+                        bytes: Bytes::from(buf),
+                    });
+                }
+                file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+                return Ok(PreparedFile::PartialStream {
+                    start,
+                    end,
+                    total_len,
+                    file,
+                });
+            }
+        }
+
+        if head_only {
+            return Ok(PreparedFile::HeadFull { total_len });
+        }
+
+        if total_len <= INLINE_READ_LIMIT {
+            let mut buf = Vec::with_capacity(total_len as usize);
+            file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            if buf.len() as u64 != total_len {
+                return Err(format!(
+                    "读取文件长度不完整：期望 {total_len} 字节，实际 {} 字节",
+                    buf.len()
+                ));
+            }
+            return Ok(PreparedFile::FullInline {
+                total_len,
+                bytes: Bytes::from(buf),
+            });
+        }
+
+        Ok(PreparedFile::FullStream { total_len, file })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     let ext = Path::new(display_name)
         .extension()
@@ -2609,8 +3957,8 @@ pub async fn stream_file_response(
         "{disp_type}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_name}"
     );
 
-    if total_len == 0 {
-        return Ok((
+    match prepared {
+        PreparedFile::Empty => Ok((
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, mime_type.to_string()),
@@ -2619,20 +3967,96 @@ pub async fn stream_file_response(
             ],
             Body::empty(),
         )
-            .into_response());
-    }
-
-    if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        if let Some((start, end)) = parse_byte_range(range_hdr, total_len) {
+            .into_response()),
+        PreparedFile::HeadFull { total_len } => Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime_type.to_string()),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+                (header::CONTENT_LENGTH, total_len.to_string()),
+                (header::CONTENT_DISPOSITION, disposition),
+            ],
+            Body::empty(),
+        )
+            .into_response()),
+        PreparedFile::HeadPartial {
+            start,
+            end,
+            total_len,
+        } => {
             let chunk_len = end - start + 1;
-            let mut f = tokio::fs::File::open(file_path)
-                .await
-                .map_err(|e| e.to_string())?;
-            f.seek(std::io::SeekFrom::Start(start))
-                .await
-                .map_err(|e| e.to_string())?;
-            let stream = ReaderStream::with_capacity(f.take(chunk_len), 256 * 1024);
-            return Ok((
+            Ok((
+                StatusCode::PARTIAL_CONTENT,
+                [
+                    (header::CONTENT_TYPE, mime_type.to_string()),
+                    (header::ACCEPT_RANGES, "bytes".to_string()),
+                    (
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{total_len}"),
+                    ),
+                    (header::CONTENT_LENGTH, chunk_len.to_string()),
+                    (header::CONTENT_DISPOSITION, disposition),
+                ],
+                Body::empty(),
+            )
+                .into_response())
+        }
+        PreparedFile::FullInline { total_len, bytes } => Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime_type.to_string()),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+                (header::CONTENT_LENGTH, total_len.to_string()),
+                (header::CONTENT_DISPOSITION, disposition),
+            ],
+            bytes,
+        )
+            .into_response()),
+        PreparedFile::PartialInline {
+            start,
+            end,
+            total_len,
+            bytes,
+        } => Ok((
+            StatusCode::PARTIAL_CONTENT,
+            [
+                (header::CONTENT_TYPE, mime_type.to_string()),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+                (
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total_len}"),
+                ),
+                (header::CONTENT_LENGTH, bytes.len().to_string()),
+                (header::CONTENT_DISPOSITION, disposition),
+            ],
+            bytes,
+        )
+            .into_response()),
+        PreparedFile::FullStream { total_len, file } => {
+            let tf = tokio::fs::File::from_std(file);
+            let stream = ReaderStream::with_capacity(tf, STREAM_BUF_CAP);
+            Ok((
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, mime_type.to_string()),
+                    (header::ACCEPT_RANGES, "bytes".to_string()),
+                    (header::CONTENT_LENGTH, total_len.to_string()),
+                    (header::CONTENT_DISPOSITION, disposition),
+                ],
+                Body::from_stream(stream),
+            )
+                .into_response())
+        }
+        PreparedFile::PartialStream {
+            start,
+            end,
+            total_len,
+            file,
+        } => {
+            let chunk_len = end - start + 1;
+            let tf = tokio::fs::File::from_std(file);
+            let stream = ReaderStream::with_capacity(tf.take(chunk_len), STREAM_BUF_CAP);
+            Ok((
                 StatusCode::PARTIAL_CONTENT,
                 [
                     (header::CONTENT_TYPE, mime_type.to_string()),
@@ -2646,25 +4070,9 @@ pub async fn stream_file_response(
                 ],
                 Body::from_stream(stream),
             )
-                .into_response());
+                .into_response())
         }
     }
-
-    let f = tokio::fs::File::open(file_path)
-        .await
-        .map_err(|e| e.to_string())?;
-    let stream = ReaderStream::with_capacity(f, 256 * 1024);
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, mime_type.to_string()),
-            (header::ACCEPT_RANGES, "bytes".to_string()),
-            (header::CONTENT_LENGTH, total_len.to_string()),
-            (header::CONTENT_DISPOSITION, disposition),
-        ],
-        Body::from_stream(stream),
-    )
-        .into_response())
 }
 
 fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
@@ -2694,6 +4102,96 @@ fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
     }
 }
 
+struct EncodingPrefs {
+    br_q: f32,
+    gz_q: f32,
+    id_q: f32,
+}
+
+fn negotiate_encoding_prefs(headers: &HeaderMap) -> EncodingPrefs {
+    let mut vals = headers.get_all(header::ACCEPT_ENCODING).iter();
+    let Some(first) = vals.next() else {
+        return EncodingPrefs {
+            br_q: 0.0,
+            gz_q: 0.0,
+            id_q: 1.0,
+        };
+    };
+
+    let mut exp_br: Option<f32> = None;
+    let mut exp_gz: Option<f32> = None;
+    let mut exp_id: Option<f32> = None;
+    let mut star_q: Option<f32> = None;
+
+    for hv in std::iter::once(first).chain(vals) {
+        let Ok(raw) = hv.to_str() else {
+            continue;
+        };
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut segs = trimmed.split(';');
+            let enc = segs.next().unwrap_or("").trim().to_ascii_lowercase();
+            let mut q = 1.0f32;
+            for param in segs {
+                if let Some((k, v)) = param.trim().split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("q") {
+                        if let Ok(parsed) = v.trim().parse::<f32>() {
+                            q = parsed.clamp(0.0, 1.0);
+                        }
+                    }
+                }
+            }
+            match enc.as_str() {
+                "br" => exp_br = Some(q),
+                "gzip" | "x-gzip" => exp_gz = Some(q),
+                "identity" => exp_id = Some(q),
+                "*" => star_q = Some(q),
+                _ => {}
+            }
+        }
+    }
+
+    EncodingPrefs {
+        br_q: exp_br.or(star_q).unwrap_or(0.0),
+        gz_q: exp_gz.or(star_q).unwrap_or(0.0),
+        id_q: exp_id.or(star_q).unwrap_or(1.0),
+    }
+}
+
+fn looks_like_html_document(bytes: &[u8]) -> bool {
+    let trimmed = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|idx| &bytes[idx..])
+        .unwrap_or(&[]);
+    let head = &trimmed[..trimmed.len().min(32)];
+    let lower = head.to_ascii_lowercase();
+    lower.starts_with(b"<!doctype html") || lower.starts_with(b"<html")
+}
+
+fn asset_mime_for_key(key: &str) -> String {
+    if key.ends_with(".webmanifest") {
+        "application/manifest+json".to_string()
+    } else {
+        mime_guess::from_path(key)
+            .first_or_octet_stream()
+            .essence_str()
+            .to_string()
+    }
+}
+
+fn is_compressible_asset(key: &str) -> bool {
+    key.ends_with(".js")
+        || key.ends_with(".css")
+        || key.ends_with(".svg")
+        || key.ends_with(".html")
+        || key.ends_with(".json")
+        || key.ends_with(".webmanifest")
+}
+
 async fn serve_frontend(
     State(state): State<AppState>,
     req: Request<Body>,
@@ -2707,24 +4205,160 @@ async fn serve_frontend(
     }
 
     let rel = path.trim_start_matches('/');
-    let asset_key = if rel.is_empty() || rel == "drop" || rel.starts_with("drop/") {
+    let query = req.uri().query().unwrap_or("");
+    let is_capsule_query = query.split('&').any(|kv| kv == "window=capsule");
+    let is_desktop_query = query.split('&').any(|kv| kv == "mode=desktop");
+
+    // Over HTTP, normal browser visits (`/`, `/index.html`, `/drop`, or deep SPA paths) default to Mobile `/drop`
+    // unless `window=capsule` or `mode=desktop` is explicitly requested (matching HEAD behavior).
+    let fallback_html = if is_capsule_query {
+        "capsule.html"
+    } else if is_desktop_query {
         "index.html"
+    } else {
+        "drop.html"
+    };
+
+    let asset_key = if rel.is_empty() || rel == "index.html" || rel == "drop" || rel.starts_with("drop/") {
+        fallback_html
     } else {
         rel
     };
 
     let immutable_asset = asset_key.starts_with("assets/");
+    let prefs = negotiate_encoding_prefs(req.headers());
 
     if let Some(lookup) = &state.asset_lookup {
-        if let Some((bytes, mime)) = lookup(asset_key).or_else(|| lookup("index.html")) {
-            let mut r = ([(header::CONTENT_TYPE, mime)], bytes).into_response();
-            if immutable_asset {
-                r.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    "public, max-age=31536000, immutable".parse().unwrap(),
-                );
+        // Guard against SPA-fallback resolvers returning `index.html` for missing `.js`/`.css`/`.gz`/`.br` paths,
+        // while preserving genuine non-HTML assets (such as `.webmanifest`) whose MIME `tauri-utils` defaulted to `text/html`!
+        let has_genuine_asset = |key: &str| -> Option<(Vec<u8>, String)> {
+            let (bytes, mime) = lookup(key)?;
+            if key != "index.html"
+                && !key.ends_with(".html")
+                && mime.starts_with("text/html")
+                && looks_like_html_document(&bytes)
+            {
+                return None;
             }
-            return r;
+            if key.ends_with(".gz") && !bytes.starts_with(&[0x1f, 0x8b]) {
+                return None;
+            }
+            let normalized_mime = if key.ends_with(".webmanifest")
+                || (!key.ends_with(".html") && mime.starts_with("text/html"))
+            {
+                asset_mime_for_key(key)
+            } else {
+                mime
+            };
+            Some((bytes, normalized_mime))
+        };
+
+        let try_serve_key = |target_key: &str, is_immutable: bool| -> Option<Response> {
+            let target_compressible = is_compressible_asset(target_key);
+            let base_mime = asset_mime_for_key(target_key);
+            let mut candidates: [(&str, f32); 3] = [
+                ("br", if target_compressible { prefs.br_q } else { 0.0 }),
+                ("gzip", if target_compressible { prefs.gz_q } else { 0.0 }),
+                ("identity", prefs.id_q),
+            ];
+            candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+            let mut any_representation_exists = false;
+            for (enc, q) in candidates {
+                if q <= 0.0 {
+                    continue;
+                }
+                match enc {
+                    "br" => {
+                        let br_key = format!("{target_key}.br");
+                        if let Some((br_bytes, _)) = has_genuine_asset(&br_key) {
+                            let mut r = (
+                                [
+                                    (header::CONTENT_TYPE, base_mime),
+                                    (header::CONTENT_ENCODING, "br".into()),
+                                    (header::VARY, "Accept-Encoding".into()),
+                                ],
+                                br_bytes,
+                            )
+                                .into_response();
+                            if is_immutable {
+                                r.headers_mut().insert(
+                                    header::CACHE_CONTROL,
+                                    "public, max-age=31536000, immutable".parse().unwrap(),
+                                );
+                            }
+                            return Some(r);
+                        }
+                    }
+                    "gzip" => {
+                        let gz_key = format!("{target_key}.gz");
+                        if let Some((gz_bytes, _)) = has_genuine_asset(&gz_key) {
+                            let mut r = (
+                                [
+                                    (header::CONTENT_TYPE, base_mime),
+                                    (header::CONTENT_ENCODING, "gzip".into()),
+                                    (header::VARY, "Accept-Encoding".into()),
+                                ],
+                                gz_bytes,
+                            )
+                                .into_response();
+                            if is_immutable {
+                                r.headers_mut().insert(
+                                    header::CACHE_CONTROL,
+                                    "public, max-age=31536000, immutable".parse().unwrap(),
+                                );
+                            }
+                            return Some(r);
+                        }
+                    }
+                    _ => {
+                        if let Some((identity_bytes, target_mime)) = has_genuine_asset(target_key) {
+                            let mut r =
+                                ([(header::CONTENT_TYPE, target_mime)], identity_bytes).into_response();
+                            if target_compressible {
+                                r.headers_mut()
+                                    .insert(header::VARY, "Accept-Encoding".parse().unwrap());
+                            }
+                            if is_immutable {
+                                r.headers_mut().insert(
+                                    header::CACHE_CONTROL,
+                                    "public, max-age=31536000, immutable".parse().unwrap(),
+                                );
+                            }
+                            return Some(r);
+                        }
+                        return None;
+                    }
+                }
+            }
+            if prefs.id_q <= 0.0 && has_genuine_asset(target_key).is_some() {
+                any_representation_exists = true;
+            }
+            if any_representation_exists {
+                return Some((StatusCode::NOT_ACCEPTABLE, "不支持请求的编码格式").into_response());
+            }
+            None
+        };
+
+        if let Some(resp) = try_serve_key(asset_key, immutable_asset) {
+            return resp;
+        }
+        let embedded_has_root = has_genuine_asset("index.html").is_some();
+        if embedded_has_root || state.frontend_dist.is_none() {
+            if immutable_asset {
+                return (StatusCode::NOT_FOUND, "静态分片不存在").into_response();
+            }
+            if fallback_html != asset_key {
+                if let Some(resp) = try_serve_key(fallback_html, false) {
+                    return resp;
+                }
+            }
+            if fallback_html != "index.html" && asset_key != "index.html" {
+                if let Some(resp) = try_serve_key("index.html", false) {
+                    return resp;
+                }
+            }
+            return (StatusCode::NOT_FOUND, "页面资源未找到").into_response();
         }
     }
 
@@ -2736,38 +4370,130 @@ async fn serve_frontend(
         )
             .into_response();
     };
-
-    let candidate = if asset_key == "index.html" {
-        dist.join("index.html")
-    } else {
-        let joined = dist.join(asset_key);
-        if joined
-            .canonicalize()
+    let Ok(dist_canon) = dist.canonicalize() else {
+        return (StatusCode::NOT_FOUND, "页面资源目录不可用").into_response();
+    };
+    let is_safe_dist_file = |p: &Path| -> bool {
+        p.canonicalize()
             .ok()
-            .zip(dist.canonicalize().ok())
-            .is_some_and(|(c, base)| c.starts_with(base) && c.is_file())
-        {
-            joined
+            .is_some_and(|c| c.starts_with(&dist_canon) && c.is_file())
+    };
+
+    let candidate = if matches!(asset_key, "index.html" | "drop.html" | "capsule.html") {
+        let preferred = dist.join(asset_key);
+        if is_safe_dist_file(&preferred) {
+            preferred
         } else {
             dist.join("index.html")
         }
+    } else {
+        let joined = dist.join(asset_key);
+        if is_safe_dist_file(&joined) {
+            joined
+        } else if immutable_asset {
+            return (StatusCode::NOT_FOUND, "静态分片不存在").into_response();
+        } else {
+            let fb = dist.join(fallback_html);
+            if is_safe_dist_file(&fb) {
+                fb
+            } else {
+                dist.join("index.html")
+            }
+        }
     };
 
-    match tokio::fs::read(&candidate).await {
-        Ok(bytes) => {
-            let mime = mime_guess::from_path(&candidate)
-                .first_or_octet_stream()
-                .essence_str()
-                .to_string();
-            let mut r = ([(header::CONTENT_TYPE, mime)], bytes).into_response();
-            if immutable_asset && candidate.file_name().and_then(|s| s.to_str()) != Some("index.html") {
-                r.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    "public, max-age=31536000, immutable".parse().unwrap(),
-                );
-            }
-            r
+    let cand_str = candidate.to_string_lossy();
+    let base_mime = asset_mime_for_key(&cand_str);
+    let cand_compressible = is_compressible_asset(&cand_str);
+
+    let mut fs_order: [(&str, f32); 3] = [
+        ("br", if cand_compressible { prefs.br_q } else { 0.0 }),
+        ("gzip", if cand_compressible { prefs.gz_q } else { 0.0 }),
+        ("identity", prefs.id_q),
+    ];
+    fs_order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    for (enc, q) in fs_order {
+        if q <= 0.0 {
+            continue;
         }
-        Err(_) => (StatusCode::NOT_FOUND, "页面资源未找到").into_response(),
+        match enc {
+            "br" => {
+                let br_path = PathBuf::from(format!("{cand_str}.br"));
+                if is_safe_dist_file(&br_path) {
+                    if let Ok(br_bytes) = tokio::fs::read(&br_path).await {
+                        let mut r = (
+                            [
+                                (header::CONTENT_TYPE, base_mime),
+                                (header::CONTENT_ENCODING, "br".into()),
+                                (header::VARY, "Accept-Encoding".into()),
+                            ],
+                            br_bytes,
+                        )
+                            .into_response();
+                        if immutable_asset {
+                            r.headers_mut().insert(
+                                header::CACHE_CONTROL,
+                                "public, max-age=31536000, immutable".parse().unwrap(),
+                            );
+                        }
+                        return r;
+                    }
+                }
+            }
+            "gzip" => {
+                let gz_path = PathBuf::from(format!("{cand_str}.gz"));
+                if is_safe_dist_file(&gz_path) {
+                    if let Ok(gz_bytes) = tokio::fs::read(&gz_path).await {
+                        let mut r = (
+                            [
+                                (header::CONTENT_TYPE, base_mime),
+                                (header::CONTENT_ENCODING, "gzip".into()),
+                                (header::VARY, "Accept-Encoding".into()),
+                            ],
+                            gz_bytes,
+                        )
+                            .into_response();
+                        if immutable_asset {
+                            r.headers_mut().insert(
+                                header::CACHE_CONTROL,
+                                "public, max-age=31536000, immutable".parse().unwrap(),
+                            );
+                        }
+                        return r;
+                    }
+                }
+            }
+            _ => {
+                if !is_safe_dist_file(&candidate) {
+                    return (StatusCode::NOT_FOUND, "页面资源未找到").into_response();
+                }
+                return match tokio::fs::read(&candidate).await {
+                    Ok(bytes) => {
+                        let mut r = ([(header::CONTENT_TYPE, base_mime)], bytes).into_response();
+                        if cand_compressible {
+                            r.headers_mut()
+                                .insert(header::VARY, "Accept-Encoding".parse().unwrap());
+                        }
+                        if immutable_asset
+                            && candidate.file_name().and_then(|s| s.to_str()) != Some("index.html")
+                        {
+                            r.headers_mut().insert(
+                                header::CACHE_CONTROL,
+                                "public, max-age=31536000, immutable".parse().unwrap(),
+                            );
+                        }
+                        r
+                    }
+                    Err(_) => (StatusCode::NOT_FOUND, "页面资源未找到").into_response(),
+                };
+            }
+        }
+    }
+
+    if is_safe_dist_file(&candidate) {
+        (StatusCode::NOT_ACCEPTABLE, "不支持请求的编码格式").into_response()
+    } else {
+        (StatusCode::NOT_FOUND, "页面资源未找到").into_response()
     }
 }

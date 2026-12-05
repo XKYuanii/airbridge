@@ -60,22 +60,137 @@ export const minimizeWindow = () => invoke<void>('minimize_window')
 export const toggleMaximize = () => invoke<void>('toggle_maximize')
 export const isMaximized = () => invoke<boolean>('is_maximized')
 export const hideToTray = () => invoke<void>('hide_to_tray')
-export const showMainWindow = (transferId?: string, noticeId?: number) =>
-  invoke<void>('show_main_window', { transferId: transferId ?? null, noticeId: noticeId ?? null })
+export const showMainWindow = (
+  transferId?: string,
+  noticeId?: number,
+  snapshot?: { sha256: string; created_at: string },
+) =>
+  invoke<void>('show_main_window', {
+    transferId: transferId ?? null,
+    noticeId: noticeId ?? null,
+    expectedSha256: snapshot?.sha256 ?? null,
+    expectedCreatedAt: snapshot?.created_at ?? null,
+  })
 export const presentCapsule = (noticeId?: number) =>
   invoke<void>('present_capsule', { noticeId: noticeId ?? null })
 export const dismissCapsule = (noticeId?: number) =>
   invoke<void>('dismiss_capsule', { noticeId: noticeId ?? null })
 export const quitApp = () => invoke<void>('quit_app')
 export const startWindowDrag = () => invoke<void>('start_window_drag')
-export const startNativeFileDrag = (transferId: string) =>
-  invoke<void>('start_native_file_drag', { transferId })
-export const copyTransferToClipboard = (transferId: string, mode?: 'auto' | 'file' | 'text') =>
-  invoke<string>('copy_transfer_to_clipboard', { transferId, mode: mode ?? 'auto' })
-export const revealTransferInExplorer = (transferId: string) =>
-  invoke<void>('reveal_transfer_in_explorer', { transferId })
-export const openTransferDefault = (transferId: string) =>
-  invoke<void>('open_transfer_default', { transferId })
+
+let dragGestureSeq = 0
+let dragDocGenPromise: Promise<number> | null = null
+let dragCancelBindingCleanup: (() => void) | null = null
+
+function ensureDragDocGen(): Promise<number> {
+  if (!dragDocGenPromise) {
+    dragDocGenPromise = invoke<number>('register_drag_session').catch(err => {
+      dragDocGenPromise = null
+      throw err
+    })
+  }
+  return dragDocGenPromise
+}
+
+if (typeof window !== 'undefined' && isTauriDesktop()) {
+  window.setTimeout(() => {
+    void ensureDragDocGen().catch(() => {})
+  }, 0)
+}
+
+export function cancelPendingNativeDrag(seq?: number, docGen?: number): void {
+  if (!isTauriDesktop()) return
+  if (docGen !== undefined && docGen > 0) {
+    void invoke<void>('cancel_native_file_drag', {
+      docGen,
+      dragSeq: seq ?? null,
+    }).catch(() => {})
+    return
+  }
+  void ensureDragDocGen()
+    .then(dg => {
+      if (dg > 0) {
+        return invoke<void>('cancel_native_file_drag', {
+          docGen: dg,
+          dragSeq: seq ?? null,
+        })
+      }
+    })
+    .catch(() => {})
+}
+
+export function startNativeFileDrag(
+  transferId: string,
+  snapshot?: { sha256: string; created_at: string },
+): Promise<void> {
+  if (!isTauriDesktop()) return Promise.resolve()
+  const mySeq = ++dragGestureSeq
+  let releasedBeforeStart = false
+  dragCancelBindingCleanup?.()
+  const abortIfReleased = () => {
+    releasedBeforeStart = true
+    cleanup()
+    cancelPendingNativeDrag(mySeq)
+  }
+  const cleanup = () => {
+    if (dragCancelBindingCleanup === cleanup) {
+      dragCancelBindingCleanup = null
+    }
+    window.removeEventListener('pointerup', abortIfReleased, true)
+    window.removeEventListener('pointercancel', abortIfReleased, true)
+    window.removeEventListener('pointerdown', abortIfReleased, true)
+    window.removeEventListener('pagehide', abortIfReleased, true)
+  }
+  dragCancelBindingCleanup = cleanup
+  window.addEventListener('pointerup', abortIfReleased, true)
+  window.addEventListener('pointercancel', abortIfReleased, true)
+  window.addEventListener('pointerdown', abortIfReleased, true)
+  window.addEventListener('pagehide', abortIfReleased, true)
+  return ensureDragDocGen()
+    .then(dg => {
+      if (releasedBeforeStart || !(dg > 0)) return
+      return invoke<void>('start_native_file_drag', {
+        transferId,
+        docGen: dg,
+        dragSeq: mySeq,
+        expectedSha256: snapshot?.sha256 ?? null,
+        expectedCreatedAt: snapshot?.created_at ?? null,
+      })
+    })
+    .catch(() => {})
+    .finally(() => {
+      cleanup()
+    })
+}
+export const copyTransferToClipboard = (
+  transferId: string,
+  mode?: 'auto' | 'file' | 'text',
+  snapshot?: { sha256: string; created_at: string },
+) =>
+  invoke<string>('copy_transfer_to_clipboard', {
+    transferId,
+    mode: mode ?? 'auto',
+    expectedSha256: snapshot?.sha256 ?? null,
+    expectedCreatedAt: snapshot?.created_at ?? null,
+  })
+export const revealTransferInExplorer = (
+  transferId: string,
+  snapshot?: { sha256: string; created_at: string },
+) =>
+  invoke<void>('reveal_transfer_in_explorer', {
+    transferId,
+    expectedSha256: snapshot?.sha256 ?? null,
+    expectedCreatedAt: snapshot?.created_at ?? null,
+  })
+export const openTransferDefault = (
+  transferId: string,
+  snapshot?: { sha256: string; created_at: string },
+) =>
+  invoke<void>('open_transfer_default', {
+    transferId,
+    expectedSha256: snapshot?.sha256 ?? null,
+    expectedCreatedAt: snapshot?.created_at ?? null,
+  })
 export const openSaveDir = () => invoke<void>('open_save_dir')
 export const pickSaveDir = () => invoke<string | null>('pick_save_dir')
 export const pickOutboxFiles = <T = unknown>() => invoke<T[]>('pick_outbox_files')

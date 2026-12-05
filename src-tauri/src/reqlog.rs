@@ -3,12 +3,24 @@ use chrono::Local;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+
+struct LoggerState {
+    file: Option<File>,
+    file_id: Option<String>,
+    written: u64,
+    ops: u32,
+    rotate_backoff_left: u8,
+}
+
 pub struct RequestLogger {
     path: PathBuf,
-    lock: Mutex<()>,
+    state: Mutex<LoggerState>,
 }
 
 impl RequestLogger {
@@ -17,7 +29,13 @@ impl RequestLogger {
         let path = data_dir.join("requests.log");
         Self {
             path,
-            lock: Mutex::new(()),
+            state: Mutex::new(LoggerState {
+                file: None,
+                file_id: None,
+                written: 0,
+                ops: 0,
+                rotate_backoff_left: 0,
+            }),
         }
     }
 
@@ -25,21 +43,95 @@ impl RequestLogger {
         &self.path
     }
 
+    fn open_append_handle(path: &Path) -> Option<(File, Option<String>, u64)> {
+        let f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .share_mode(FILE_SHARE_ALL)
+            .open(path)
+            .ok()?;
+        let sz = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let fid = crate::win_shell::win32_file_identity_from_file(&f).map(|(id, _)| id);
+        Some((f, fid, sz))
+    }
+
     pub fn log_line(&self, msg: &str) {
-        let Ok(_guard) = self.lock.lock() else {
+        let stamp = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let mut line = String::with_capacity(28 + msg.len());
+        use std::fmt::Write as _;
+        let _ = writeln!(&mut line, "[{stamp}] {msg}");
+
+        let Ok(mut guard) = self.state.lock() else {
             return;
         };
-        // Rotate if log exceeds 5 MiB
-        if let Ok(meta) = std::fs::metadata(&self.path) {
-            if meta.len() > 5 * 1024 * 1024 {
-                let bak = self.path.with_extension("log.1");
-                let _ = std::fs::rename(&self.path, bak);
+
+        guard.ops = guard.ops.wrapping_add(1);
+        if guard.rotate_backoff_left > 0 {
+            guard.rotate_backoff_left -= 1;
+        }
+        if guard.file.is_some() && (guard.ops & 63 == 0) {
+            let disk_len = std::fs::metadata(&self.path).map(|m| m.len()).ok();
+            let disk_fid = crate::win_shell::win32_file_identity(&self.path).map(|(id, _)| id);
+            match (disk_fid, disk_len) {
+                (Some(fid), Some(len)) => {
+                    if guard.file_id.as_deref() != Some(fid.as_str()) || len < guard.written {
+                        guard.file = None;
+                        guard.file_id = None;
+                        guard.written = 0;
+                    } else {
+                        guard.written = len;
+                    }
+                }
+                _ => {
+                    guard.file = None;
+                    guard.file_id = None;
+                    guard.written = 0;
+                }
             }
         }
-        let stamp = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
-            let _ = writeln!(f, "[{stamp}] {msg}");
-            let _ = f.flush();
+
+        if guard.file.is_none() {
+            if let Some((f, fid, sz)) = Self::open_append_handle(&self.path) {
+                guard.file = Some(f);
+                guard.file_id = fid;
+                guard.written = sz;
+            }
+        }
+
+        if guard.written > LOG_ROTATE_BYTES && guard.rotate_backoff_left == 0 {
+            // Close handle before rename on Windows so rotation never hits self-sharing conflicts
+            guard.file = None;
+            guard.file_id = None;
+            guard.written = 0;
+            let bak = self.path.with_extension("log.1");
+            if std::fs::rename(&self.path, bak).is_err() {
+                guard.rotate_backoff_left = 64;
+            }
+            if let Some((f, fid, sz)) = Self::open_append_handle(&self.path) {
+                guard.file = Some(f);
+                guard.file_id = fid;
+                guard.written = sz;
+            }
+        }
+
+        let bytes = line.as_bytes();
+        let mut wrote_ok = false;
+        if let Some(ref mut f) = guard.file {
+            if f.write_all(bytes).is_ok() {
+                guard.written = guard.written.saturating_add(bytes.len() as u64);
+                wrote_ok = true;
+            }
+        }
+        if !wrote_ok {
+            guard.file = None;
+            guard.file_id = None;
+            if let Some((mut f, fid, sz)) = Self::open_append_handle(&self.path) {
+                if f.write_all(bytes).is_ok() {
+                    guard.written = sz.saturating_add(bytes.len() as u64);
+                    guard.file_id = fid;
+                    guard.file = Some(f);
+                }
+            }
         }
     }
 
@@ -76,7 +168,11 @@ impl RequestLogger {
     }
 
     pub fn read_tail(&self, max_bytes: usize) -> String {
-        let Ok(mut f) = File::open(&self.path) else {
+        let Ok(mut f) = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_ALL)
+            .open(&self.path)
+        else {
             return String::new();
         };
         use std::io::{Read, Seek, SeekFrom};

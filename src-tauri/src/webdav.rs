@@ -1,6 +1,6 @@
-use crate::models::{DeviceRecord, RealtimeEvent, TransferItem};
-use crate::server::{authenticate_or_local, stream_file_response, AppState};
-use crate::transfer::IngestMeta;
+use crate::models::{DeviceRecord, TransferItem};
+use crate::server::{authenticate_or_local, stream_file_response_checked, AppState};
+use crate::transfer::{IngestError, IngestMeta};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path as AxumPath, State};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
@@ -220,7 +220,12 @@ fn handle_propfind(state: &AppState, headers: &HeaderMap, segments: &[&str]) -> 
             &now_rfc,
         ));
         if depth != "0" {
-            let items = deduplicate_dav_names(state.db.list_transfers(Some(dir), None, None, 300, Some(false)).unwrap_or_default());
+            let items = deduplicate_dav_names(
+                state
+                    .db
+                    .list_transfers_cursor_opts(Some(dir), None, None, 300, 0, Some(false), None, false)
+                    .unwrap_or_default(),
+            );
             for (dav_name, item) in items {
                 let href = encode_dav_href(&[folder, &dav_name], false);
                 entries.push_str(&xml_file_entry(&href, &dav_name, &item));
@@ -254,24 +259,25 @@ async fn handle_get_or_head(
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    if !head_only && device.is_some() && item.direction == "outbound" && item.acknowledged_at.is_none() {
-        if let Ok(Some(updated)) = state.db.acknowledge_transfer(&item.id) {
-            let _ = state.events.send(RealtimeEvent::TransferUpdated(updated));
-        }
-    }
-
-    match stream_file_response(
+    match stream_file_response_checked(
         Path::new(&item.stored_path),
         &dav_name,
         &item.mime_type,
         headers,
         false,
+        head_only,
+        Some(item.size_bytes.max(0) as u64),
     )
     .await
     {
-        Ok(mut resp) => {
-            if head_only {
-                *resp.body_mut() = Body::empty();
+        Ok(resp) => {
+            if !head_only && device.is_some() && item.direction == "outbound" && item.acknowledged_at.is_none() {
+                let _ = state.db.acknowledge_outbound_snapshot_emitting(
+                    &item.id,
+                    &item.sha256,
+                    &item.created_at,
+                    Some(&state.events),
+                );
             }
             resp
         }
@@ -294,10 +300,16 @@ async fn handle_put(
         return StatusCode::CREATED.into_response();
     }
 
-    // Handle iOS Files.app initial 0-byte reservation PUT gracefully
+    // Handle iOS Files.app initial 0-byte reservation PUT gracefully and enforce explicit Content-Length
+    let mut expected_size = None;
     if let Some(cl) = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()) {
-        if cl.trim() == "0" {
+        let trimmed = cl.trim();
+        if trimmed == "0" {
             return StatusCode::CREATED.into_response();
+        }
+        match trimmed.parse::<u64>() {
+            Ok(sz) => expected_size = Some(sz),
+            Err(_) => return (StatusCode::BAD_REQUEST, "Invalid Content-Length").into_response(),
         }
     }
 
@@ -314,7 +326,7 @@ async fn handle_put(
 
     match state
         .engine
-        .ingest_stream(
+        .ingest_stream_typed(
             reader,
             IngestMeta {
                 requested_id: None,
@@ -322,7 +334,7 @@ async fn handle_put(
                 original_name: Some(file_name.to_string()),
                 content_type_hint: ct,
                 expected_sha256: None,
-                expected_size: None,
+                expected_size,
                 device,
                 channel: "webdav".into(),
                 preview_bytes: None,
@@ -331,8 +343,11 @@ async fn handle_put(
         .await
     {
         Ok(_) => StatusCode::CREATED.into_response(),
-        Err(e) if e.contains("0 字节") => StatusCode::CREATED.into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(IngestError::EmptyPayload(_)) => StatusCode::CREATED.into_response(),
+        Err(IngestError::SizeMismatch { .. } | IngestError::Sha256Mismatch) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, "Incomplete WebDAV upload").into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
@@ -343,8 +358,11 @@ async fn handle_delete(state: &AppState, segments: &[&str]) -> Response {
         }
     }
     if let Some((_, item)) = resolve_dav_item(state, segments) {
-        if let Ok(1) = state.engine.batch_transfers(crate::models::BatchAction::Delete, std::slice::from_ref(&item.id)).await {
-            let _ = state.events.send(RealtimeEvent::TransferDeleted { id: item.id });
+        if let Ok(true) = state
+            .engine
+            .delete_single_transfer(&item.id, Some((&item.sha256, &item.created_at)))
+            .await
+        {
             return StatusCode::NO_CONTENT.into_response();
         }
     }
@@ -359,7 +377,12 @@ fn resolve_dav_item(state: &AppState, segments: &[&str]) -> Option<(String, Tran
         _ => return None,
     };
 
-    let items = deduplicate_dav_names(state.db.list_transfers(dir_filter, None, None, 300, Some(false)).ok()?);
+    let items = deduplicate_dav_names(
+        state
+            .db
+            .list_transfers_cursor_opts(dir_filter, None, None, 300, 0, Some(false), None, false)
+            .ok()?,
+    );
     items.into_iter().find(|(n, _)| n == target_name)
 }
 

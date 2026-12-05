@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   apiFetch,
   copyTextCrossContext,
@@ -8,6 +8,7 @@ import {
   formatError,
   mediaUrl,
   pdfPageUrl,
+  previewVersionTag,
   type PdfDocInfo,
   type TransferItem,
 } from '../api'
@@ -36,6 +37,7 @@ interface PanZoomStageProps {
   pdfInfo?: PdfDocInfo
   baseUrl: string
   transferId: string
+  transferSnapshot: Pick<TransferItem, 'sha256' | 'created_at'>
   onImageError?: () => void
 }
 
@@ -80,6 +82,7 @@ function PanZoomStage({
   pdfInfo,
   baseUrl,
   transferId,
+  transferSnapshot,
   onImageError,
 }: PanZoomStageProps) {
   const viewportRef = useRef<HTMLDivElement>(null)
@@ -99,8 +102,22 @@ function PanZoomStage({
     setLoadedImgDim(null)
   }, [imageSrc, transferId])
 
+  useEffect(() => {
+    if (
+      fallbackImageSrc &&
+      activeImgSrc &&
+      activeImgSrc !== imageSrc &&
+      activeImgSrc !== fallbackImageSrc
+    ) {
+      setActiveImgSrc(fallbackImageSrc)
+    }
+  }, [activeImgSrc, fallbackImageSrc, imageSrc])
+
   const bakedScaleRef = useRef(1)
   bakedScaleRef.current = bakedScale
+  const visWindowRef = useRef(visWindow)
+  visWindowRef.current = visWindow
+  const lastRenderedPctRef = useRef(-1)
 
   const vpRectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null)
   const lastWheelRectTsRef = useRef(0)
@@ -143,51 +160,71 @@ function PanZoomStage({
     return () => ro.disconnect()
   }, [])
 
-  // Compute fitted 1.0x unrounded floating-point page/image geometry (eliminates bake rounding drift)
+  // Compute fitted 1.0x unrounded floating-point page/image geometry (memoized so PDF window updates do 0 page-map allocations)
   const availW = Math.max(160, boxSize.w - 40)
   const availH = Math.max(140, boxSize.h - 44)
   const quarterTurn = Math.abs(rotationDeg % 180) === 90
 
-  let contentTotalW = availW
-  let contentTotalH = availH
-  let fittedImgW = 0
-  let fittedImgH = 0
-  let fittedImgSlotW = 0
-  let fittedImgSlotH = 0
-  let fittedPdfPages: Array<{ w: number; h: number; slotW: number; slotH: number; top1x: number }> = []
+  const {
+    contentTotalW,
+    contentTotalH,
+    fittedImgW,
+    fittedImgH,
+    fittedImgSlotW,
+    fittedImgSlotH,
+    fittedPdfPages,
+  } = useMemo(() => {
+    let totalW = availW
+    let totalH = availH
+    let imgW = 0
+    let imgH = 0
+    let imgSlotW = 0
+    let imgSlotH = 0
+    let pages: Array<{ w: number; h: number; slotW: number; slotH: number; top1x: number }> = []
 
-  if (mode === 'image') {
-    const rawW = loadedImgDim?.w || naturalWidth || 960
-    const rawH = loadedImgDim?.h || naturalHeight || 640
-    const effW = quarterTurn ? rawH : rawW
-    const effH = quarterTurn ? rawW : rawH
-    const fit = Math.min(availW / Math.max(1, effW), availH / Math.max(1, effH))
-    fittedImgW = Math.max(1, rawW * fit)
-    fittedImgH = Math.max(1, rawH * fit)
-    fittedImgSlotW = quarterTurn ? fittedImgH : fittedImgW
-    fittedImgSlotH = quarterTurn ? fittedImgW : fittedImgH
-    contentTotalW = fittedImgSlotW
-    contentTotalH = fittedImgSlotH
-  } else if (pdfInfo && pdfInfo.pages.length > 0) {
-    const p0 = pdfInfo.pages[0]
-    const p0EffW = quarterTurn ? p0.height : p0.width
-    const p0EffH = quarterTurn ? p0.width : p0.height
-    const fit0 = Math.min(availW / Math.max(1, p0EffW), availH / Math.max(1, p0EffH))
-    let runningTop = 0
-    let maxSlotW = 1
-    fittedPdfPages = pdfInfo.pages.map((p, idx) => {
-      const w = Math.max(1, p.width * fit0)
-      const h = Math.max(1, p.height * fit0)
-      const slotW = quarterTurn ? h : w
-      const slotH = quarterTurn ? w : h
-      const top1x = runningTop
-      runningTop += slotH + (idx < pdfInfo.pages.length - 1 ? PAGE_GAP_1X : 0)
-      if (slotW > maxSlotW) maxSlotW = slotW
-      return { w, h, slotW, slotH, top1x }
-    })
-    contentTotalW = maxSlotW
-    contentTotalH = Math.max(1, runningTop)
-  }
+    if (mode === 'image') {
+      const rawW = loadedImgDim?.w || naturalWidth || 960
+      const rawH = loadedImgDim?.h || naturalHeight || 640
+      const effW = quarterTurn ? rawH : rawW
+      const effH = quarterTurn ? rawW : rawH
+      const fit = Math.min(availW / Math.max(1, effW), availH / Math.max(1, effH))
+      imgW = Math.max(1, rawW * fit)
+      imgH = Math.max(1, rawH * fit)
+      imgSlotW = quarterTurn ? imgH : imgW
+      imgSlotH = quarterTurn ? imgW : imgH
+      totalW = imgSlotW
+      totalH = imgSlotH
+    } else if (pdfInfo && pdfInfo.pages.length > 0) {
+      const p0 = pdfInfo.pages[0]
+      const p0EffW = quarterTurn ? p0.height : p0.width
+      const p0EffH = quarterTurn ? p0.width : p0.height
+      const fit0 = Math.min(availW / Math.max(1, p0EffW), availH / Math.max(1, p0EffH))
+      let runningTop = 0
+      let maxSlotW = 1
+      pages = pdfInfo.pages.map((p, idx) => {
+        const w = Math.max(1, p.width * fit0)
+        const h = Math.max(1, p.height * fit0)
+        const slotW = quarterTurn ? h : w
+        const slotH = quarterTurn ? w : h
+        const top1x = runningTop
+        runningTop += slotH + (idx < pdfInfo.pages.length - 1 ? PAGE_GAP_1X : 0)
+        if (slotW > maxSlotW) maxSlotW = slotW
+        return { w, h, slotW, slotH, top1x }
+      })
+      totalW = maxSlotW
+      totalH = Math.max(1, runningTop)
+    }
+
+    return {
+      contentTotalW: totalW,
+      contentTotalH: totalH,
+      fittedImgW: imgW,
+      fittedImgH: imgH,
+      fittedImgSlotW: imgSlotW,
+      fittedImgSlotH: imgSlotH,
+      fittedPdfPages: pages,
+    }
+  }, [availH, availW, loadedImgDim, mode, naturalHeight, naturalWidth, pdfInfo, quarterTurn])
 
   // Native pixel density cap for bakedScale (stops increasing layout size once source pixels are 1:1 exhausted)
   const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1
@@ -209,48 +246,68 @@ function PanZoomStage({
       if (count <= 3) {
         return { start: 0, end: Math.max(0, count - 1) }
       }
+      const s = Math.max(0.05, scale)
       const halfCanvas = contentTotalH / 2
-      const halfVp = boxSize.h * 0.65
-      let first = -1
-      let last = -1
-      for (let i = 0; i < count; i++) {
-        const pg = fittedPdfPages[i]
-        const uTop = pg.top1x - halfCanvas
-        const uBot = uTop + pg.slotH
-        const scrTop = ty + scale * uTop
-        const scrBot = ty + scale * uBot
-        if (scrBot >= -halfVp && scrTop <= halfVp) {
-          if (first === -1) first = i
-          last = i
+      const halfVp = boxSize.h * 0.5
+      // Transform true viewport bounds [-halfVp, halfVp] into 1x page coordinates:
+      // scr = ty + s * (y - halfCanvas)  ==>  y = (scr - ty) / s + halfCanvas
+      const minDocY = (-halfVp - ty) / s + halfCanvas
+      const maxDocY = (halfVp - ty) / s + halfCanvas
+
+      // Binary search first page whose bottom (top1x + slotH) >= minDocY
+      let lo = 0
+      let hi = count - 1
+      let first = count
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1
+        const pg = fittedPdfPages[mid]
+        if (pg.top1x + pg.slotH >= minDocY) {
+          first = mid
+          hi = mid - 1
+        } else {
+          lo = mid + 1
         }
       }
-      if (first === -1) {
-        // Fallback: find page closest to viewport center
-        let bestIdx = 0
-        let bestDist = Infinity
-        for (let i = 0; i < count; i++) {
-          const pg = fittedPdfPages[i]
-          const uMid = pg.top1x + pg.slotH / 2 - halfCanvas
-          const dist = Math.abs(ty + scale * uMid)
-          if (dist < bestDist) {
-            bestDist = dist
-            bestIdx = i
+
+      if (first >= count || fittedPdfPages[first].top1x > maxDocY) {
+        const centerDocY = -ty / s + halfCanvas
+        let cLo = 0
+        let cHi = count - 1
+        while (cLo < cHi) {
+          const mid = (cLo + cHi) >>> 1
+          if (fittedPdfPages[mid].top1x + fittedPdfPages[mid].slotH < centerDocY) {
+            cLo = mid + 1
+          } else {
+            cHi = mid
           }
         }
-        first = bestIdx
-        last = bestIdx
+        first = cLo
       }
-      // Retain visible page(s) plus at most 1 neighbor page within memory budget
+
+      let lLo = first
+      let lHi = count - 1
+      let last = first
+      while (lLo <= lHi) {
+        const mid = (lLo + lHi) >>> 1
+        if (fittedPdfPages[mid].top1x <= maxDocY) {
+          last = mid
+          lLo = mid + 1
+        } else {
+          lHi = mid - 1
+        }
+      }
+
       return {
         start: Math.max(0, first - 1),
-        end: Math.min(count - 1, Math.min(first + 2, last + 1)),
+        end: Math.min(count - 1, Math.max(first + 1, last + 1)),
       }
     },
     [boxSize.h, contentTotalH, fittedPdfPages],
   )
 
-  const latestBakeMetaRef = useRef({ maxBakeScale, computeVisibleRange })
-  latestBakeMetaRef.current = { maxBakeScale, computeVisibleRange }
+  const pageCount = fittedPdfPages.length
+  const latestBakeMetaRef = useRef({ maxBakeScale, computeVisibleRange, pageCount })
+  latestBakeMetaRef.current = { maxBakeScale, computeVisibleRange, pageCount }
 
   const applyCanvasTransformImmediate = useCallback(() => {
     const el = canvasRef.current
@@ -260,7 +317,11 @@ function PanZoomStage({
       el.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale / b})`
     }
     if (zoomBtnRef.current) {
-      zoomBtnRef.current.textContent = `${Math.round(scale * 100)}%`
+      const pct = Math.round(scale * 100)
+      if (pct !== lastRenderedPctRef.current) {
+        lastRenderedPctRef.current = pct
+        zoomBtnRef.current.textContent = `${pct}%`
+      }
     }
   }, [])
 
@@ -272,9 +333,18 @@ function PanZoomStage({
       rafTransformRef.current = window.requestAnimationFrame(() => {
         rafTransformRef.current = null
         applyCanvasTransformImmediate()
+        if (mode === 'pdf' && latestBakeMetaRef.current.pageCount > 3) {
+          const { ty, scale } = tfRef.current
+          const nextVis = latestBakeMetaRef.current.computeVisibleRange(ty, scale)
+          const curVis = visWindowRef.current
+          if (nextVis.start !== curVis.start || nextVis.end !== curVis.end) {
+            visWindowRef.current = nextVis
+            setVisWindow(nextVis)
+          }
+        }
       })
     }
-  }, [applyCanvasTransformImmediate])
+  }, [applyCanvasTransformImmediate, mode])
 
   const scheduleIdleCommit = useCallback(
     (delayMs = IDLE_BAKE_MS) => {
@@ -384,8 +454,8 @@ function PanZoomStage({
     [applyCanvasTransformImmediate, availH, contentTotalH, mode, scheduleIdleCommit],
   )
 
-  // Reset position ONLY when item/document/viewport/rotation changes (NEVER on bakedScale commit!)
-  const fitResetKey = `${transferId}|${mode}|${pdfInfo?.page_count ?? 0}|${rotationDeg}|${boxSize.w}x${boxSize.h}`
+  // Reset position ONLY when item/snapshot/document/viewport/rotation changes (NEVER on bakedScale commit!)
+  const fitResetKey = `${transferId}|${transferSnapshot.sha256}|${transferSnapshot.created_at}|${mode}|${pdfInfo?.page_count ?? 0}|${rotationDeg}|${boxSize.w}x${boxSize.h}`
   const prevFitKeyRef = useRef('')
   useLayoutEffect(() => {
     if (prevFitKeyRef.current === fitResetKey) return
@@ -587,39 +657,69 @@ function PanZoomStage({
               }}
             />
           </div>
-        ) : (
-          fittedPdfPages.map((pg, idx) => {
-            const shouldMountImg = idx >= visWindow.start && idx <= visWindow.end
-            return (
-              <div
-                key={idx}
-                className="ql-pdf-page-slot"
-                style={{
-                  width: `${pg.slotW * bakedScale}px`,
-                  height: `${pg.slotH * bakedScale}px`,
-                }}
-              >
+        ) : (() => {
+          const totalPages = fittedPdfPages.length
+          if (totalPages === 0) return null
+          const slotStart = totalPages > 6 ? Math.max(0, visWindow.start - 1) : 0
+          const slotEnd = totalPages > 6 ? Math.min(totalPages - 1, visWindow.end + 1) : totalPages - 1
+          const topSpacerH =
+            slotStart > 0
+              ? Math.max(0, (fittedPdfPages[slotStart].top1x - PAGE_GAP_1X) * bakedScale)
+              : 0
+          const endPg = fittedPdfPages[slotEnd]
+          const bottomSpacerH =
+            slotEnd < totalPages - 1
+              ? Math.max(0, (contentTotalH - (endPg.top1x + endPg.slotH) - PAGE_GAP_1X) * bakedScale)
+              : 0
+          return (
+            <>
+              {slotStart > 0 && (
                 <div
-                  className="ql-pdf-page-sheet"
-                  style={{
-                    width: `${pg.w * bakedScale}px`,
-                    height: `${pg.h * bakedScale}px`,
-                    transform: rotationDeg ? `rotate(${rotationDeg}deg)` : undefined,
-                  }}
-                >
-                  {shouldMountImg ? (
-                    <img
-                      src={pdfPageUrl(baseUrl, transferId, idx)}
-                      alt={lang === 'en' ? `Page ${idx + 1}` : `第 ${idx + 1} 页`}
-                      draggable={false}
-                      decoding="async"
-                    />
-                  ) : null}
-                </div>
-              </div>
-            )
-          })
-        )}
+                  aria-hidden="true"
+                  style={{ width: `${contentTotalW * bakedScale}px`, height: `${topSpacerH}px`, flexShrink: 0 }}
+                />
+              )}
+              {fittedPdfPages.slice(slotStart, slotEnd + 1).map((pg, relIdx) => {
+                const idx = slotStart + relIdx
+                const shouldMountImg = idx >= visWindow.start && idx <= visWindow.end
+                return (
+                  <div
+                    key={idx}
+                    className="ql-pdf-page-slot"
+                    style={{
+                      width: `${pg.slotW * bakedScale}px`,
+                      height: `${pg.slotH * bakedScale}px`,
+                    }}
+                  >
+                    <div
+                      className="ql-pdf-page-sheet"
+                      style={{
+                        width: `${pg.w * bakedScale}px`,
+                        height: `${pg.h * bakedScale}px`,
+                        transform: rotationDeg ? `rotate(${rotationDeg}deg)` : undefined,
+                      }}
+                    >
+                      {shouldMountImg ? (
+                        <img
+                          src={pdfPageUrl(baseUrl, transferId, idx, transferSnapshot)}
+                          alt={lang === 'en' ? `Page ${idx + 1}` : `第 ${idx + 1} 页`}
+                          draggable={false}
+                          decoding="async"
+                        />
+                      ) : null}
+                    </div>
+                  </div>
+                )
+              })}
+              {slotEnd < totalPages - 1 && (
+                <div
+                  aria-hidden="true"
+                  style={{ width: `${contentTotalW * bakedScale}px`, height: `${bottomSpacerH}px`, flexShrink: 0 }}
+                />
+              )}
+            </>
+          )
+        })()}
       </div>
 
       <div
@@ -674,7 +774,7 @@ interface QuickLookProps {
   hasNext: boolean
   onPrev: () => void
   onNext: () => void
-  onClose: () => void
+  onClose: (expectedSnapshot?: Pick<TransferItem, 'id' | 'sha256' | 'created_at'>) => void
   onUpdated: (updated: TransferItem) => void
   onToggleArchive: (item: TransferItem) => Promise<boolean>
   notify: (msg: string) => void
@@ -695,8 +795,11 @@ export function QuickLook({
   notify,
 }: QuickLookProps) {
   const t = getDict(lang)
-  const [imgFailed, setImgFailed] = useState(false)
-  const [remoteText, setRemoteText] = useState<string | null>(null)
+  const currentMediaKey = `${item.id}:${previewVersionTag(item)}`
+  const currentSnapKey = `${item.id}:${item.sha256}:${item.created_at}`
+  const [failedMediaKey, setFailedMediaKey] = useState<string | null>(null)
+  const imgFailed = failedMediaKey === currentMediaKey
+  const [remoteTextEntry, setRemoteTextEntry] = useState<{ snapKey: string; text: string } | null>(null)
   const [loadingText, setLoadingText] = useState(false)
   const [pdfInfo, setPdfInfo] = useState<PdfDocInfo | null>(null)
   const [pdfLoading, setPdfLoading] = useState(false)
@@ -704,8 +807,11 @@ export function QuickLook({
 
   const windowRef = useRef<HTMLDivElement>(null)
   const prevFocusRef = useRef<HTMLElement | null>(null)
+  const mountedRef = useRef(true)
   const currentItemIdRef = useRef(item.id)
   currentItemIdRef.current = item.id
+  const currentSnapKeyRef = useRef(currentSnapKey)
+  currentSnapKeyRef.current = currentSnapKey
 
   const isTextLike = item.kind === 'text' || item.kind === 'code'
   const isPanZoomMedia =
@@ -713,9 +819,11 @@ export function QuickLook({
 
   // Focus modal on mount and restore focus to current item (or previous element) on unmount
   useEffect(() => {
+    mountedRef.current = true
     prevFocusRef.current = document.activeElement as HTMLElement | null
     windowRef.current?.focus({ preventScroll: true })
     return () => {
+      mountedRef.current = false
       const selector = `[data-transfer-id="${CSS.escape(currentItemIdRef.current)}"]`
       const itemEl =
         document.querySelector<HTMLElement>(selector) ||
@@ -730,17 +838,20 @@ export function QuickLook({
 
   // Load full raw text on demand when item exceeds 64 KiB inline threshold
   useEffect(() => {
-    setImgFailed(false)
-    setRemoteText(null)
     if (!isTextLike || item.text_content !== null) {
+      setLoadingText(false)
+      return
+    }
+    const targetSnapKey = `${item.id}:${item.sha256}:${item.created_at}`
+    if (remoteTextEntry?.snapKey === targetSnapKey) {
       setLoadingText(false)
       return
     }
     let cancelled = false
     setLoadingText(true)
-    void fetchTransferFullText(item.id)
+    void fetchTransferFullText(item.id, { sha256: item.sha256, created_at: item.created_at })
       .then(txt => {
-        if (!cancelled) setRemoteText(txt)
+        if (!cancelled) setRemoteTextEntry({ snapKey: targetSnapKey, text: txt })
       })
       .catch(() => {
         // fallback to preview note
@@ -751,7 +862,7 @@ export function QuickLook({
     return () => {
       cancelled = true
     }
-  }, [isTextLike, item.id, item.text_content])
+  }, [isTextLike, item.created_at, item.id, item.sha256, item.text_content, remoteTextEntry?.snapKey])
 
   // Load native PDF page dimensions for grab-to-pan high-DPI stage
   useEffect(() => {
@@ -763,7 +874,7 @@ export function QuickLook({
     }
     let cancelled = false
     setPdfLoading(true)
-    void fetchPdfInfo(item.id)
+    void fetchPdfInfo(item.id, { sha256: item.sha256, created_at: item.created_at })
       .then(info => {
         if (!cancelled) {
           if (info.page_count > 0 && info.pages.length > 0) {
@@ -782,35 +893,72 @@ export function QuickLook({
     return () => {
       cancelled = true
     }
-  }, [item.id, item.kind])
+  }, [item.created_at, item.id, item.kind, item.sha256])
 
   async function rotate(delta: number) {
+    const snap = {
+      id: item.id,
+      sha256: item.sha256,
+      created_at: item.created_at,
+    }
+    const snapKey = `${snap.id}:${snap.sha256}:${snap.created_at}`
     try {
-      const updated = await apiFetch<TransferItem>(`/api/transfers/${encodeURIComponent(item.id)}/rotate`, {
-        method: 'POST',
-        body: JSON.stringify({ delta }),
-      })
-      onUpdated(updated)
+      const updated = await apiFetch<TransferItem>(
+        `/api/transfers/${encodeURIComponent(snap.id)}/rotate`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            delta,
+            expected_sha256: snap.sha256,
+            expected_created_at: snap.created_at,
+          }),
+        },
+      )
+      if (mountedRef.current) onUpdated(updated)
     } catch (e) {
-      notify(formatError(e))
+      if (mountedRef.current && currentSnapKeyRef.current === snapKey) notify(formatError(e))
     }
   }
 
-  const exactFullText = item.text_content ?? remoteText
+  const exactFullText =
+    item.text_content ??
+    (remoteTextEntry?.snapKey === currentSnapKey ? remoteTextEntry.text : null)
 
   async function handleCopy() {
+    const snap = {
+      id: item.id,
+      sha256: item.sha256,
+      created_at: item.created_at,
+    }
+    const expectedSnapKey = `${snap.id}:${snap.sha256}:${snap.created_at}`
+    const isSameMountedSnap = () =>
+      mountedRef.current && currentSnapKeyRef.current === expectedSnapKey
     try {
       if (isTauriDesktop()) {
         const mode = isTextLike ? 'text' : 'auto'
-        const msg = await copyTransferToClipboard(item.id, mode)
-        notify(msg)
+        const msg = await copyTransferToClipboard(snap.id, mode, {
+          sha256: snap.sha256,
+          created_at: snap.created_at,
+        })
+        if (mountedRef.current) notify(msg)
       } else if (isTextLike) {
-        const textToCopy = exactFullText ?? (await fetchTransferFullText(item.id))
-        const ok = await copyTextCrossContext(textToCopy)
+        let textToCopy = exactFullText
+        if (textToCopy === null) {
+          const fetched = await fetchTransferFullText(snap.id, {
+            sha256: snap.sha256,
+            created_at: snap.created_at,
+          })
+          if (!isSameMountedSnap()) return
+          setRemoteTextEntry({ snapKey: expectedSnapKey, text: fetched })
+          textToCopy = fetched
+        }
+        if (!isSameMountedSnap()) return
+        const ok = await copyTextCrossContext(textToCopy, isSameMountedSnap)
+        if (!isSameMountedSnap()) return
         notify(ok ? t.toastCopied : t.toastCopyFailed)
       }
     } catch (e) {
-      notify(formatError(e))
+      if (mountedRef.current) notify(formatError(e))
     }
   }
 
@@ -824,8 +972,16 @@ export function QuickLook({
     if (e.key.toLowerCase() === 'e' && !e.ctrlKey && !e.metaKey) {
       e.preventDefault()
       e.stopPropagation()
+      const archiveSnap = {
+        id: item.id,
+        sha256: item.sha256,
+        created_at: item.created_at,
+      }
+      const archiveSnapKey = `${archiveSnap.id}:${archiveSnap.sha256}:${archiveSnap.created_at}`
       void onToggleArchive(item).then(ok => {
-        if (ok) onClose()
+        if (ok && mountedRef.current && currentSnapKeyRef.current === archiveSnapKey) {
+          onClose(archiveSnap)
+        }
       })
       return
     }
@@ -862,8 +1018,8 @@ export function QuickLook({
     }
   }
 
-  const rawSrc = mediaUrl(baseUrl, item.id, 'raw')
-  const previewSrc = mediaUrl(baseUrl, item.id, 'preview')
+  const rawSrc = mediaUrl(baseUrl, item.id, 'raw', false, undefined, item)
+  const previewSrc = mediaUrl(baseUrl, item.id, 'preview', false, previewVersionTag(item), item)
   const isHttpUrl =
     item.kind === 'text' &&
     Boolean(exactFullText?.trim().match(/^https?:\/\/\S+$/i))
@@ -878,7 +1034,7 @@ export function QuickLook({
       <div
         className={`quicklook-backdrop ${stage}`}
         aria-hidden="true"
-        onMouseDown={onClose}
+        onMouseDown={() => onClose()}
       />
       <div
         ref={windowRef}
@@ -926,8 +1082,16 @@ export function QuickLook({
               disabled={stage === 'exit'}
               onClick={() => {
                 if (stage === 'exit') return
+                const archiveSnap = {
+                  id: item.id,
+                  sha256: item.sha256,
+                  created_at: item.created_at,
+                }
+                const archiveSnapKey = `${archiveSnap.id}:${archiveSnap.sha256}:${archiveSnap.created_at}`
                 void onToggleArchive(item).then(ok => {
-                  if (ok) onClose()
+                  if (ok && mountedRef.current && currentSnapKeyRef.current === archiveSnapKey) {
+                    onClose(archiveSnap)
+                  }
                 })
               }}
             >
@@ -941,7 +1105,12 @@ export function QuickLook({
                   type="button"
                   className="btn btn-secondary"
                   title={t.ctxReveal}
-                  onClick={() => void revealTransferInExplorer(item.id).catch(e => notify(formatError(e)))}
+                  onClick={() =>
+                    void revealTransferInExplorer(item.id, {
+                      sha256: item.sha256,
+                      created_at: item.created_at,
+                    }).catch(e => notify(formatError(e)))
+                  }
                 >
                   <Icon name="folder" size={13} />
                   {t.qlReveal}
@@ -950,7 +1119,12 @@ export function QuickLook({
                   type="button"
                   className="btn btn-secondary"
                   title={t.ctxOpenDefault}
-                  onClick={() => void openTransferDefault(item.id).catch(e => notify(formatError(e)))}
+                  onClick={() =>
+                    void openTransferDefault(item.id, {
+                      sha256: item.sha256,
+                      created_at: item.created_at,
+                    }).catch(e => notify(formatError(e)))
+                  }
                 >
                   <Icon name="external" size={13} />
                   {t.qlOpen}
@@ -958,7 +1132,7 @@ export function QuickLook({
               </>
             )}
 
-            <button type="button" className="icon-btn compact" aria-label={t.qlCloseAria} onClick={onClose}>
+            <button type="button" className="icon-btn compact" aria-label={t.qlCloseAria} onClick={() => onClose()}>
               <Icon name="close" size={15} />
             </button>
           </div>
@@ -976,7 +1150,7 @@ export function QuickLook({
             </button>
           )}
 
-          <div key={item.id} className="ql-media-swap">
+          <div key={currentSnapKey} className="ql-media-swap">
             {item.kind === 'image' && !imgFailed ? (
               <PanZoomStage
                 mode="image"
@@ -993,7 +1167,8 @@ export function QuickLook({
                 rotationDeg={item.rotation_deg}
                 baseUrl={baseUrl}
                 transferId={item.id}
-                onImageError={() => setImgFailed(true)}
+                transferSnapshot={{ sha256: item.sha256, created_at: item.created_at }}
+                onImageError={() => setFailedMediaKey(currentMediaKey)}
               />
             ) : item.kind === 'pdf' && !pdfFallbackIframe ? (
               pdfLoading && !pdfInfo ? (
@@ -1006,6 +1181,7 @@ export function QuickLook({
                   rotationDeg={item.rotation_deg}
                   baseUrl={baseUrl}
                   transferId={item.id}
+                  transferSnapshot={{ sha256: item.sha256, created_at: item.created_at }}
                 />
               ) : null
             ) : item.kind === 'pdf' ? (
@@ -1060,7 +1236,12 @@ export function QuickLook({
                     <button
                       type="button"
                       className="btn btn-primary"
-                      onClick={() => void openTransferDefault(item.id).catch(e => notify(formatError(e)))}
+                      onClick={() =>
+                        void openTransferDefault(item.id, {
+                          sha256: item.sha256,
+                          created_at: item.created_at,
+                        }).catch(e => notify(formatError(e)))
+                      }
                     >
                       <Icon name="external" size={14} />
                       {t.qlOpenDefaultBtn}

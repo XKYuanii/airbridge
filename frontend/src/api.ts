@@ -119,10 +119,27 @@ export interface ShortcutsGuide {
 export type RealtimeMessage =
   | { event: 'transfer_added'; data: TransferItem }
   | { event: 'transfer_updated'; data: TransferItem }
-  | { event: 'transfer_deleted'; data: { id: string } }
+  | { event: 'transfer_deleted'; data: { id: string; sha256?: string; created_at?: string } }
   | { event: 'transfers_batch_changed' }
   | { event: 'device_changed' }
   | { event: 'settings_changed' }
+
+export function isSameTransferSnapshot(
+  a: Pick<TransferItem, 'id' | 'sha256' | 'created_at'> | null | undefined,
+  b: Pick<TransferItem, 'id' | 'sha256' | 'created_at'> | null | undefined,
+): boolean {
+  return Boolean(a && b && a.id === b.id && a.sha256 === b.sha256 && a.created_at === b.created_at)
+}
+
+export function matchesDeletedEvent(
+  item: Pick<TransferItem, 'id' | 'sha256' | 'created_at'>,
+  del: { id: string; sha256?: string; created_at?: string },
+): boolean {
+  if (item.id !== del.id) return false
+  if (del.sha256 && item.sha256 !== del.sha256) return false
+  if (del.created_at && item.created_at !== del.created_at) return false
+  return true
+}
 
 const MOBILE_TOKEN_KEY = 'airbridge_device_token'
 
@@ -226,9 +243,15 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   return (await res.json()) as T
 }
 
-export async function fetchTransferFullText(id: string): Promise<string> {
+export async function fetchTransferFullText(
+  id: string,
+  snapshot?: Pick<TransferItem, 'sha256' | 'created_at'>,
+): Promise<string> {
   const { base, headers } = await apiBase()
-  const res = await fetch(`${base}/api/transfers/${encodeURIComponent(id)}/raw`, {
+  const qs = snapshot
+    ? `?sha256=${encodeURIComponent(snapshot.sha256)}&created_at=${encodeURIComponent(snapshot.created_at)}`
+    : ''
+  const res = await fetch(`${base}/api/transfers/${encodeURIComponent(id)}/raw${qs}`, {
     headers,
     credentials: isTauriDesktop() ? 'omit' : 'same-origin',
   })
@@ -238,7 +261,34 @@ export async function fetchTransferFullText(id: string): Promise<string> {
       getActiveUiLang() === 'en' ? `Failed to load full text (${res.status})` : `加载完整文本失败 (${res.status})`,
     )
   }
+  if (snapshot) {
+    const respSha = res.headers.get('x-airbridge-sha256')
+    const respCreated = res.headers.get('x-airbridge-created-at')
+    if (
+      !respSha ||
+      !respCreated ||
+      respSha.toLowerCase() !== snapshot.sha256.toLowerCase() ||
+      respCreated !== snapshot.created_at
+    ) {
+      throw new ApiError(
+        409,
+        getActiveUiLang() === 'en' ? 'Transfer content changed — please tap Copy again' : '记录内容已更新，请重新点击复制',
+      )
+    }
+  }
   return res.text()
+}
+
+export function acknowledgeTransferSnapshot(
+  item: Pick<TransferItem, 'id' | 'sha256' | 'created_at'>,
+): Promise<TransferItem> {
+  const qs = new URLSearchParams({
+    sha256: item.sha256,
+    created_at: item.created_at,
+  })
+  return apiFetch<TransferItem>(`/api/transfers/${encodeURIComponent(item.id)}/ack?${qs.toString()}`, {
+    method: 'POST',
+  })
 }
 
 export async function logoutMobileSession(): Promise<void> {
@@ -293,29 +343,85 @@ export const fetchTransferById = (id: string) =>
   apiFetch<TransferItem>(`/api/transfers/${encodeURIComponent(id)}`)
 
 export type TransferPatch = Partial<Pick<TransferItem, 'pinned' | 'name'>> & { archived?: boolean }
-export const updateTransfer = (id: string, patch: TransferPatch) =>
+export const updateTransfer = (
+  id: string,
+  patch: TransferPatch,
+  snapshot?: Pick<TransferItem, 'sha256' | 'created_at'>,
+) =>
   apiFetch<TransferItem>(`/api/transfers/${encodeURIComponent(id)}`, {
-    method: 'PATCH', body: JSON.stringify(patch),
+    method: 'PATCH',
+    body: JSON.stringify(
+      snapshot
+        ? {
+            ...patch,
+            expected_sha256: snapshot.sha256,
+            expected_created_at: snapshot.created_at,
+          }
+        : patch,
+    ),
   })
+
+export const deleteTransferSnapshot = (
+  item: Pick<TransferItem, 'id' | 'sha256' | 'created_at'>,
+) => {
+  const qs = new URLSearchParams({
+    sha256: item.sha256,
+    created_at: item.created_at,
+  })
+  return apiFetch<{ ok: boolean }>(
+    `/api/transfers/${encodeURIComponent(item.id)}?${qs.toString()}`,
+    { method: 'DELETE' },
+  )
+}
+
+export interface TransferSnapshotRef {
+  id: string
+  sha256: string
+  created_at: string
+}
 
 export type BatchAction = 'archive' | 'unarchive' | 'delete' | 'ack' | 'archive_completed'
 export function batchTransfers(action: 'archive_completed'): Promise<{ changed: number }>
-export function batchTransfers(action: Exclude<BatchAction, 'archive_completed'>, ids: string[]): Promise<{ changed: number }>
-export function batchTransfers(action: BatchAction, ids?: string[]) {
+export function batchTransfers(
+  action: Exclude<BatchAction, 'archive_completed'>,
+  targets: string[] | TransferSnapshotRef[],
+): Promise<{ changed: number }>
+export function batchTransfers(
+  action: BatchAction,
+  targets?: string[] | TransferSnapshotRef[],
+) {
+  if (targets && targets.length > 0 && typeof targets[0] === 'object') {
+    const items = (targets as TransferSnapshotRef[]).map(t => ({
+      id: t.id,
+      sha256: t.sha256,
+      created_at: t.created_at,
+    }))
+    return apiFetch<{ changed: number }>('/api/transfers/batch', {
+      method: 'POST',
+      body: JSON.stringify({ action, items }),
+    })
+  }
   return apiFetch<{ changed: number }>('/api/transfers/batch', {
-    method: 'POST', body: JSON.stringify({ action, ids }),
+    method: 'POST',
+    body: JSON.stringify({ action, ids: targets as string[] | undefined }),
   })
 }
 
-export async function copyTextCrossContext(text: string): Promise<boolean> {
+export async function copyTextCrossContext(
+  text: string,
+  shouldProceed?: () => boolean,
+): Promise<boolean> {
+  if (shouldProceed && !shouldProceed()) return false
   if (window.isSecureContext && navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(text)
       return true
     } catch {
-      // fallback below
+      // Re-check caller validity after async `writeText` rejection before attempting `execCommand` fallback!
+      if (shouldProceed && !shouldProceed()) return false
     }
   }
+  if (shouldProceed && !shouldProceed()) return false
 
   const previous = document.activeElement
   const input = document.createElement('textarea')
@@ -336,17 +442,61 @@ export async function copyTextCrossContext(text: string): Promise<boolean> {
   }
 }
 
+export function previewVersionTag(item: Pick<TransferItem, 'sha256' | 'has_preview'>): string {
+  return `${item.sha256.slice(0, 16)}-${item.has_preview ? 1 : 0}`
+}
+
+export function mergeTransferPreservingText(
+  prev: TransferItem | null | undefined,
+  incoming: TransferItem,
+): TransferItem {
+  if (
+    prev &&
+    incoming.text_content === null &&
+    prev.text_content !== null &&
+    prev.id === incoming.id &&
+    prev.sha256 === incoming.sha256 &&
+    prev.created_at === incoming.created_at
+  ) {
+    return { ...incoming, text_content: prev.text_content }
+  }
+  return incoming
+}
+
 export function mediaUrl(
   base: string,
   id: string,
   type: 'thumb' | 'preview' | 'raw',
   download = false,
+  versionTag?: string,
+  snapshot?: Pick<TransferItem, 'sha256' | 'created_at'>,
 ): string {
+  const params = new URLSearchParams()
   if (type === 'thumb') {
-    return `${base}/api/transfers/${encodeURIComponent(id)}/preview?size=thumb`
+    params.set('size', 'thumb')
+    if (versionTag) params.set('v', versionTag)
+    if (snapshot) {
+      params.set('sha256', snapshot.sha256)
+      params.set('created_at', snapshot.created_at)
+    }
+    return `${base}/api/transfers/${encodeURIComponent(id)}/preview?${params.toString()}`
   }
-  const q = download ? '?download=1' : ''
-  return `${base}/api/transfers/${encodeURIComponent(id)}/${type}${q}`
+  if (type === 'preview') {
+    if (versionTag) params.set('v', versionTag)
+    if (snapshot) {
+      params.set('sha256', snapshot.sha256)
+      params.set('created_at', snapshot.created_at)
+    }
+    const qs = params.toString()
+    return `${base}/api/transfers/${encodeURIComponent(id)}/preview${qs ? `?${qs}` : ''}`
+  }
+  if (download) params.set('download', '1')
+  if (snapshot) {
+    params.set('sha256', snapshot.sha256)
+    params.set('created_at', snapshot.created_at)
+  }
+  const qs = params.toString()
+  return `${base}/api/transfers/${encodeURIComponent(id)}/${type}${qs ? `?${qs}` : ''}`
 }
 
 export interface PdfPageSize {
@@ -360,11 +510,28 @@ export interface PdfDocInfo {
   pages: PdfPageSize[]
 }
 
-export const fetchPdfInfo = (id: string) =>
-  apiFetch<PdfDocInfo>(`/api/transfers/${encodeURIComponent(id)}/pdf-info`)
+export const fetchPdfInfo = (
+  id: string,
+  snapshot?: Pick<TransferItem, 'sha256' | 'created_at'>,
+) => {
+  const qs = snapshot
+    ? `?${new URLSearchParams({ sha256: snapshot.sha256, created_at: snapshot.created_at }).toString()}`
+    : ''
+  return apiFetch<PdfDocInfo>(`/api/transfers/${encodeURIComponent(id)}/pdf-info${qs}`)
+}
 
-export function pdfPageUrl(base: string, id: string, pageIndex: number): string {
-  return `${base}/api/transfers/${encodeURIComponent(id)}/pdf-page/${pageIndex}?v=2`
+export function pdfPageUrl(
+  base: string,
+  id: string,
+  pageIndex: number,
+  snapshot?: Pick<TransferItem, 'sha256' | 'created_at'>,
+): string {
+  const params = new URLSearchParams({ v: '2' })
+  if (snapshot) {
+    params.set('sha256', snapshot.sha256)
+    params.set('created_at', snapshot.created_at)
+  }
+  return `${base}/api/transfers/${encodeURIComponent(id)}/pdf-page/${pageIndex}?${params.toString()}`
 }
 
 export async function uploadFilesWithProgress(
@@ -479,6 +646,38 @@ async function requestSettingsWithRev(init: RequestInit = {}): Promise<Versioned
 
 export function fetchSettingsWithRev(): Promise<VersionedSettings> {
   return requestSettingsWithRev()
+}
+
+export interface DesktopBootstrapPrefetch {
+  runtime: Promise<import('./desktop').RuntimeInfo>
+  status: Promise<ServerStatus>
+  settings: Promise<VersionedSettings>
+  initialTransfers: Promise<TransferItem[]>
+}
+
+let pendingBootstrap: DesktopBootstrapPrefetch | null = null
+
+export function prefetchDesktopBootstrap(): void {
+  if (pendingBootstrap) return
+  const runtime = getRuntimeInfo()
+  pendingBootstrap = {
+    runtime,
+    status: apiFetch<ServerStatus>('/api/status'),
+    settings: fetchSettingsWithRev(),
+    initialTransfers: fetchTransfers({
+      archived: 0,
+      direction: 'all',
+      kind: 'all',
+      limit: 350,
+      summary: 1,
+    }),
+  }
+}
+
+export function consumeDesktopBootstrap(): DesktopBootstrapPrefetch | null {
+  const b = pendingBootstrap
+  pendingBootstrap = null
+  return b
 }
 
 let settingsSaveChain: Promise<unknown> = Promise.resolve()

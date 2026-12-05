@@ -5,17 +5,23 @@ import {
   apiFetch,
   batchTransfers,
   bumpSettingsHttpSeq,
+  consumeDesktopBootstrap,
   copyTextCrossContext,
+  deleteTransferSnapshot,
   fetchSettingsWithRev,
   fetchTransferById,
   fetchTransferFullText,
   fetchTransfers,
   formatBytes,
   formatError,
+  isSameTransferSnapshot,
+  matchesDeletedEvent,
+  mergeTransferPreservingText,
   patchSettingsQueuedWithRev,
   updateTransfer,
   uploadFilesWithProgress,
   type AppSettings,
+  type DesktopBootstrapPrefetch,
   type RealtimeMessage,
   type ServerStatus,
   type TransferItem,
@@ -128,7 +134,13 @@ export function DesktopApp() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [anchorId, setAnchorId] = useState<string | null>(null)
 
-  const [quickLookId, setQuickLookId] = useState<string | null>(null)
+  const [qlSession, setQlSession] = useState<{
+    openSeq: number
+    id: string
+    sha256?: string
+    created_at?: string
+  } | null>(null)
+  const quickLookId = qlSession?.id ?? null
   const [fetchedQlItem, setFetchedQlItem] = useState<TransferItem | null>(null)
   const [closingQlItem, setClosingQlItem] = useState<TransferItem | null>(null)
   const [settings, setSettings] = useState<AppSettings | null>(null)
@@ -157,8 +169,183 @@ export function DesktopApp() {
   const hasMoreRef = useRef(false)
   hasMoreRef.current = hasMore
   const pageCursorRef = useRef<PageCursor | null>(null)
-  const quickLookIdRef = useRef<string | null>(null)
-  quickLookIdRef.current = quickLookId
+  const qlOpenSeqRef = useRef(0)
+  const qlSessionRef = useRef<{
+    openSeq: number
+    id: string
+    sha256?: string
+    created_at?: string
+  } | null>(null)
+  qlSessionRef.current = qlSession
+  const inFlightQlFetchRef = useRef<{
+    openSeq: number
+    id: string
+    sha256?: string
+    created_at?: string
+    invalidated: boolean
+    deletedSnaps: Array<{ sha256?: string; created_at?: string }>
+  } | null>(null)
+  const fetchedQlItemRef = useRef<TransferItem | null>(null)
+  fetchedQlItemRef.current = fetchedQlItem
+  const inFlightDesktopCopyRef = useRef<{
+    id: string
+    sha256: string
+    created_at: string
+    invalidated: boolean
+    startBatchEpoch: number
+  } | null>(null)
+  const desktopBatchEpochRef = useRef(0)
+  const reconciledDesktopBatchEpochRef = useRef(0)
+  const failedDesktopBatchEpochRef = useRef(0)
+  const inFlightDesktopBatchRef = useRef<Promise<void> | null>(null)
+  const deskSseSeqRef = useRef(0)
+  const deskEvictedSseSeqRef = useRef(0)
+  const activeDeskQueryCountRef = useRef(0)
+  const deskSseJournalRef = useRef<Array<{ seq: number; msg: RealtimeMessage }>>([])
+
+  const commitFetchedQlItem = useCallback(
+    (
+      nextOrUpdater:
+        | TransferItem
+        | null
+        | ((prev: TransferItem | null) => TransferItem | null),
+    ) => {
+      const next =
+        typeof nextOrUpdater === 'function'
+          ? nextOrUpdater(fetchedQlItemRef.current)
+          : nextOrUpdater
+      fetchedQlItemRef.current = next
+      setFetchedQlItem(next)
+    },
+    [],
+  )
+
+  const commitItems = useCallback(
+    (nextOrUpdater: TransferItem[] | ((prev: TransferItem[]) => TransferItem[])) => {
+      const next =
+        typeof nextOrUpdater === 'function' ? nextOrUpdater(itemsRef.current) : nextOrUpdater
+      itemsRef.current = next
+      setItems(next)
+    },
+    [],
+  )
+
+  const openQuickLookForItem = useCallback(
+    (target: Pick<TransferItem, 'id' | 'sha256' | 'created_at'>) => {
+      setClosingQlItem(prev => (isSameTransferSnapshot(prev, target) ? prev : null))
+      const next = {
+        openSeq: ++qlOpenSeqRef.current,
+        id: target.id,
+        sha256: target.sha256,
+        created_at: target.created_at,
+      }
+      qlSessionRef.current = next
+      setQlSession(next)
+    },
+    [],
+  )
+
+  const openQuickLookTarget = useCallback(
+    (id: string, sha256?: string | null, created_at?: string | null) => {
+      const cleanSha = sha256?.trim() || undefined
+      const cleanCreated = created_at?.trim() || undefined
+      setClosingQlItem(prev => {
+        if (!prev || prev.id !== id) return null
+        if (cleanSha && prev.sha256 !== cleanSha) return null
+        if (cleanCreated && prev.created_at !== cleanCreated) return null
+        return prev
+      })
+      if (
+        fetchedQlItemRef.current?.id === id &&
+        ((cleanSha && fetchedQlItemRef.current.sha256 !== cleanSha) ||
+          (cleanCreated && fetchedQlItemRef.current.created_at !== cleanCreated))
+      ) {
+        commitFetchedQlItem(null)
+      }
+      const next = {
+        openSeq: ++qlOpenSeqRef.current,
+        id,
+        sha256: cleanSha,
+        created_at: cleanCreated,
+      }
+      qlSessionRef.current = next
+      setQlSession(next)
+    },
+    [commitFetchedQlItem],
+  )
+
+  const closeQuickLook = useCallback(
+    (
+      expected?:
+        | Pick<TransferItem, 'id' | 'sha256' | 'created_at'>
+        | { openSeq: number },
+    ) => {
+      const curr = qlSessionRef.current
+      if (!curr) return
+      if (expected) {
+        if ('openSeq' in expected) {
+          if (curr.openSeq !== expected.openSeq) return
+        } else {
+          if (curr.id !== expected.id) return
+          if (curr.sha256 && curr.sha256 !== expected.sha256) return
+          if (curr.created_at && curr.created_at !== expected.created_at) return
+          const known =
+            itemsRef.current.find(x => x.id === curr.id) ??
+            (fetchedQlItemRef.current?.id === curr.id ? fetchedQlItemRef.current : null)
+          if (known && !isSameTransferSnapshot(known, expected)) return
+        }
+      }
+      qlSessionRef.current = null
+      setQlSession(null)
+    },
+    [],
+  )
+
+  const applyDesktopRealtimeOp = useCallback(
+    (
+      list: TransferItem[],
+      msg: RealtimeMessage,
+      cNav: NavTab,
+      cKind: KindFilter,
+      cQ: string,
+      cursorBound: PageCursor | null,
+    ): TransferItem[] => {
+      if (msg.event === 'transfer_added') {
+        if (matchesActiveFilter(msg.data, cNav, cKind, cQ)) {
+          if (cursorBound && compareTransferOrder(msg.data, cursorBound) > 0) {
+            return list.filter(x => x.id !== msg.data.id)
+          }
+          const existing = list.find(x => x.id === msg.data.id)
+          const merged = mergeTransferPreservingText(existing, msg.data)
+          return [merged, ...list.filter(x => x.id !== msg.data.id)].sort(compareTransferOrder)
+        }
+        return list.filter(x => x.id !== msg.data.id)
+      }
+      if (msg.event === 'transfer_updated') {
+        const item = msg.data
+        const existingItem = list.find(x => x.id === item.id)
+        if (existingItem && !isSameTransferSnapshot(existingItem, item)) {
+          return list
+        }
+        const mergedItem = mergeTransferPreservingText(existingItem, item)
+        const exists = Boolean(existingItem)
+        const fits = matchesActiveFilter(mergedItem, cNav, cKind, cQ)
+        if (!fits) return exists ? list.filter(x => !isSameTransferSnapshot(x, mergedItem)) : list
+        if (cursorBound && compareTransferOrder(mergedItem, cursorBound) > 0) {
+          return exists ? list.filter(x => !isSameTransferSnapshot(x, mergedItem)) : list
+        }
+        const next = exists
+          ? list.map(x => (isSameTransferSnapshot(x, mergedItem) ? mergedItem : x))
+          : [mergedItem, ...list]
+        return next.sort(compareTransferOrder)
+      }
+      if (msg.event === 'transfer_deleted') {
+        return list.filter(x => !matchesDeletedEvent(x, msg.data))
+      }
+      return list
+    },
+    [],
+  )
   const statusInFlightRef = useRef<Promise<void> | null>(null)
   const statusQueuedRef = useRef(false)
 
@@ -207,16 +394,19 @@ export function DesktopApp() {
     if (!scroller) return null
     const scrollerTop = scroller.getBoundingClientRect().top
     const nodes = scroller.querySelectorAll<HTMLElement>('[data-transfer-id]')
+    let best: { id: string; prevViewportOffset: number; top: number } | null = null
     for (const node of nodes) {
       const rect = node.getBoundingClientRect()
       if (rect.bottom > scrollerTop + 4) {
-        const id = node.getAttribute('data-transfer-id')
-        if (id) {
-          return { id, prevViewportOffset: rect.top - scrollerTop }
+        if (!best || rect.top < best.top) {
+          const id = node.getAttribute('data-transfer-id')
+          if (id) {
+            best = { id, prevViewportOffset: rect.top - scrollerTop, top: rect.top }
+          }
         }
       }
     }
-    return null
+    return best ? { id: best.id, prevViewportOffset: best.prevViewportOffset } : null
   }, [])
 
   const navigateTo = useCallback((target: NavTab, pulsePairing = false) => {
@@ -436,8 +626,14 @@ export function DesktopApp() {
     [acceptServerVersionedResponse, notify, syncUiAndTrayLang],
   )
 
+  const bootPrefetchRef = useRef<DesktopBootstrapPrefetch | null | undefined>(undefined)
+  if (bootPrefetchRef.current === undefined) {
+    bootPrefetchRef.current = consumeDesktopBootstrap()
+  }
+
   const loadStatusAndSettings = useCallback(async () => {
-    const info = await getRuntimeInfo()
+    const pre = bootPrefetchRef.current
+    const info = await (pre ? pre.runtime : getRuntimeInfo())
     setBaseUrl(info.backend_url)
     if (!didSeedRuntimeLangRef.current && info.language) {
       didSeedRuntimeLangRef.current = true
@@ -447,8 +643,8 @@ export function DesktopApp() {
       setLang(prev => (prev === earlyLang ? prev : earlyLang))
     }
     const [st, versioned] = await Promise.all([
-      apiFetch<ServerStatus>('/api/status'),
-      fetchSettingsWithRev(),
+      pre ? pre.status : apiFetch<ServerStatus>('/api/status'),
+      pre ? pre.settings : fetchSettingsWithRev(),
     ])
     setStatus(st)
     applyVersionedSettings(versioned)
@@ -460,13 +656,24 @@ export function DesktopApp() {
       targetKind: KindFilter,
       targetQ: string,
       desiredMinCount = PAGE_SIZE,
-    ) => {
-      if (targetNav === 'settings') return
+    ): Promise<'committed' | 'superseded' | 'failed'> => {
+      if (targetNav === 'settings') return 'committed'
       const myGen = ++queryGenRef.current
+      const startSseSeq = deskSseSeqRef.current
+      activeDeskQueryCountRef.current += 1
       const scopeKey = makeScopeKey(targetNav, targetKind, targetQ)
       const archived = targetNav === 'archived' ? 1 : 0
       const direction =
         targetNav === 'inbound' || targetNav === 'outbound' ? targetNav : 'all'
+      const useBootTransfers =
+        bootPrefetchRef.current &&
+        targetNav === 'all' &&
+        targetKind === 'all' &&
+        !targetQ &&
+        desiredMinCount === PAGE_SIZE
+          ? bootPrefetchRef.current.initialTransfers
+          : null
+      bootPrefetchRef.current = null
       try {
         const accumulated: TransferItem[] = []
         const seen = new Set<string>()
@@ -475,22 +682,25 @@ export function DesktopApp() {
         const maxPages = Math.max(1, Math.ceil(desiredMinCount / PAGE_SIZE))
 
         for (let p = 0; p < maxPages; p++) {
-          const page = await fetchTransfers({
-            archived,
-            direction,
-            kind: targetKind,
-            q: targetQ || undefined,
-            limit: PAGE_SIZE,
-            summary: 1,
-            ...(cursor
-              ? {
-                  after_pinned: cursor.pinned,
-                  after_created: cursor.created_at,
-                  after_id: cursor.id,
-                }
-              : {}),
-          })
-          if (myGen !== queryGenRef.current) return
+          const page: TransferItem[] =
+            p === 0 && useBootTransfers
+              ? await useBootTransfers
+              : await fetchTransfers({
+                  archived,
+                  direction,
+                  kind: targetKind,
+                  q: targetQ || undefined,
+                  limit: PAGE_SIZE,
+                  summary: 1,
+                  ...(cursor
+                    ? {
+                        after_pinned: cursor.pinned,
+                        after_created: cursor.created_at,
+                        after_id: cursor.id,
+                      }
+                    : {}),
+                })
+          if (myGen !== queryGenRef.current) return 'superseded'
           for (const row of page) {
             if (!seen.has(row.id)) {
               seen.add(row.id)
@@ -509,8 +719,11 @@ export function DesktopApp() {
           if (!moreAvailable || accumulated.length >= desiredMinCount) break
         }
 
-        if (myGen !== queryGenRef.current) return
-        pageCursorRef.current = cursor
+        if (myGen !== queryGenRef.current) return 'superseded'
+        if (deskEvictedSseSeqRef.current > startSseSeq) {
+          return await fetchServerQuery(targetNav, targetKind, targetQ, desiredMinCount)
+        }
+        const nextCursorObj: PageCursor | null = cursor
           ? {
               scopeKey,
               pinned: cursor.pinned === 1,
@@ -518,20 +731,37 @@ export function DesktopApp() {
               id: cursor.id,
             }
           : null
-        setItems(accumulated)
+        pageCursorRef.current = nextCursorObj
+        const prevById = new Map(itemsRef.current.map(x => [x.id, x]))
+        let merged = accumulated.map(x => mergeTransferPreservingText(prevById.get(x.id), x))
+        const replayOps = deskSseJournalRef.current
+          .filter(e => e.seq > startSseSeq)
+          .map(e => e.msg)
+        const bound = moreAvailable ? nextCursorObj : null
+        for (const op of replayOps) {
+          merged = applyDesktopRealtimeOp(merged, op, targetNav, targetKind, targetQ, bound)
+        }
+        hasMoreRef.current = moreAvailable
+        commitItems(merged)
         setCommittedScopeKey(scopeKey)
         setHasMore(moreAvailable)
+        return 'committed'
       } catch (e) {
         if (myGen === queryGenRef.current) {
           notify(formatError(e))
         }
+        return 'failed'
       } finally {
+        activeDeskQueryCountRef.current = Math.max(0, activeDeskQueryCountRef.current - 1)
+        if (activeDeskQueryCountRef.current === 0) {
+          deskSseJournalRef.current.length = 0
+        }
         if (myGen === queryGenRef.current) {
           setInitialLoading(false)
         }
       }
     },
-    [notify],
+    [applyDesktopRealtimeOp, commitItems, notify],
   )
 
   useEffect(() => {
@@ -556,6 +786,8 @@ export function DesktopApp() {
     if (!cursorSource) return
 
     const genAtStart = queryGenRef.current
+    const startSseSeq = deskSseSeqRef.current
+    activeDeskQueryCountRef.current += 1
     setLoadingMore(true)
     try {
       const archived = nav === 'archived' ? 1 : 0
@@ -572,6 +804,11 @@ export function DesktopApp() {
         after_id: cursorSource.id,
       })
       if (genAtStart !== queryGenRef.current) return
+      if (deskEvictedSseSeqRef.current > startSseSeq) {
+        void fetchServerQuery(nav, kindFilter, debouncedQuery, Math.max(PAGE_SIZE, itemsRef.current.length + PAGE_SIZE))
+        return
+      }
+      const moreAvail = more.length >= PAGE_SIZE
       if (more.length > 0) {
         const last = more[more.length - 1]
         pageCursorRef.current = {
@@ -581,28 +818,77 @@ export function DesktopApp() {
           id: last.id,
         }
       }
-      setItems(prev => {
+      const replayOps = deskSseJournalRef.current
+        .filter(e => e.seq > startSseSeq)
+        .map(e => e.msg)
+      const bound = moreAvail ? pageCursorRef.current : null
+      hasMoreRef.current = moreAvail
+      commitItems(prev => {
         const seen = new Set(prev.map(x => x.id))
-        return [...prev, ...more.filter(x => !seen.has(x.id))]
+        let merged = [...prev, ...more.filter(x => !seen.has(x.id))]
+        for (const op of replayOps) {
+          merged = applyDesktopRealtimeOp(merged, op, nav, kindFilter, debouncedQuery, bound)
+        }
+        return merged
       })
-      setHasMore(more.length >= PAGE_SIZE)
+      setHasMore(moreAvail)
     } catch (e) {
       notify(formatError(e))
     } finally {
+      activeDeskQueryCountRef.current = Math.max(0, activeDeskQueryCountRef.current - 1)
+      if (activeDeskQueryCountRef.current === 0) {
+        deskSseJournalRef.current.length = 0
+      }
       setLoadingMore(false)
     }
-  }, [debouncedQuery, hasMore, items, kindFilter, loadingMore, nav, notify])
+  }, [applyDesktopRealtimeOp, commitItems, debouncedQuery, fetchServerQuery, hasMore, items, kindFilter, loadingMore, nav, notify])
 
-  const reconcileCurrentViewAndCounts = useCallback(async () => {
+  const reconcileCurrentViewAndCounts = useCallback((): Promise<void> => {
+    const batchEpochAtStart = desktopBatchEpochRef.current
     const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
     const keepLen = Math.max(PAGE_SIZE, itemsRef.current.length)
     if (cNav !== 'settings' && scrollPaneRef.current && scrollPaneRef.current.scrollTop > 16) {
       pendingScrollAnchorRef.current = captureFirstVisibleAnchor()
     }
-    await Promise.all([
-      refreshStatusOnly().catch(() => {}),
-      cNav !== 'settings' ? fetchServerQuery(cNav, cKind, cQ, keepLen) : Promise.resolve(),
-    ])
+    let selfP: Promise<void> | null = null
+    const runP = (async () => {
+      try {
+        const [, queryStatus] = await Promise.all([
+          refreshStatusOnly().catch(() => {}),
+          cNav !== 'settings'
+            ? fetchServerQuery(cNav, cKind, cQ, keepLen)
+            : Promise.resolve<'committed'>('committed'),
+        ])
+        if (queryStatus === 'committed') {
+          if (batchEpochAtStart > reconciledDesktopBatchEpochRef.current) {
+            reconciledDesktopBatchEpochRef.current = batchEpochAtStart
+          }
+          const op = inFlightDesktopCopyRef.current
+          if (op && !itemsRef.current.some(x => isSameTransferSnapshot(x, op))) {
+            op.invalidated = true
+          }
+        } else if (queryStatus === 'superseded') {
+          if (inFlightDesktopBatchRef.current && inFlightDesktopBatchRef.current !== selfP) {
+            await inFlightDesktopBatchRef.current
+          }
+        } else {
+          if (batchEpochAtStart > failedDesktopBatchEpochRef.current) {
+            failedDesktopBatchEpochRef.current = batchEpochAtStart
+          }
+        }
+      } catch {
+        if (batchEpochAtStart > failedDesktopBatchEpochRef.current) {
+          failedDesktopBatchEpochRef.current = batchEpochAtStart
+        }
+      } finally {
+        if (selfP && inFlightDesktopBatchRef.current === selfP) {
+          inFlightDesktopBatchRef.current = null
+        }
+      }
+    })()
+    selfP = runP
+    inFlightDesktopBatchRef.current = runP
+    return runP
   }, [captureFirstVisibleAnchor, fetchServerQuery, refreshStatusOnly])
 
   // Subscribe to SSE real-time stream
@@ -625,51 +911,172 @@ export function DesktopApp() {
       es.onmessage = ev => {
         try {
           const msg = JSON.parse(ev.data) as RealtimeMessage
+          if (
+            msg.event === 'transfer_added' ||
+            msg.event === 'transfer_updated' ||
+            msg.event === 'transfer_deleted'
+          ) {
+            const seq = ++deskSseSeqRef.current
+            if (activeDeskQueryCountRef.current > 0) {
+              deskSseJournalRef.current.push({ seq, msg })
+              if (deskSseJournalRef.current.length > 512) {
+                const dropped = deskSseJournalRef.current.splice(
+                  0,
+                  deskSseJournalRef.current.length - 512,
+                )
+                if (dropped.length > 0) {
+                  const lastEv = dropped[dropped.length - 1].seq
+                  if (lastEv > deskEvictedSseSeqRef.current) {
+                    deskEvictedSseSeqRef.current = lastEv
+                  }
+                }
+              }
+            }
+          }
           if (msg.event === 'transfer_added') {
+            if (
+              inFlightDesktopCopyRef.current &&
+              inFlightDesktopCopyRef.current.id === msg.data.id &&
+              !isSameTransferSnapshot(inFlightDesktopCopyRef.current, msg.data)
+            ) {
+              inFlightDesktopCopyRef.current.invalidated = true
+            }
+            if (
+              qlSessionRef.current?.id === msg.data.id &&
+              qlSessionRef.current.sha256 &&
+              qlSessionRef.current.created_at &&
+              !isSameTransferSnapshot(
+                {
+                  id: qlSessionRef.current.id,
+                  sha256: qlSessionRef.current.sha256,
+                  created_at: qlSessionRef.current.created_at,
+                },
+                msg.data,
+              )
+            ) {
+              closeQuickLook({ openSeq: qlSessionRef.current.openSeq })
+              commitFetchedQlItem(prev =>
+                prev?.id === msg.data.id && !isSameTransferSnapshot(prev, msg.data) ? null : prev,
+              )
+            }
             void refreshStatusOnly().catch(() => {})
             const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
+            const activeScope = makeScopeKey(cNav, cKind, cQ)
+            const cur =
+              hasMoreRef.current && pageCursorRef.current?.scopeKey === activeScope
+                ? pageCursorRef.current
+                : null
             if (matchesActiveFilter(msg.data, cNav, cKind, cQ)) {
               const scroller = scrollPaneRef.current
               if (scroller && scroller.scrollTop > 24 && !itemsRef.current.some(x => x.id === msg.data.id)) {
                 pendingScrollAnchorRef.current = captureFirstVisibleAnchor()
               }
-              setItems(prev => [msg.data, ...prev.filter(x => x.id !== msg.data.id)])
             }
+            commitItems(prev => applyDesktopRealtimeOp(prev, msg, cNav, cKind, cQ, cur))
           } else if (msg.event === 'transfer_updated') {
-            void refreshStatusOnly().catch(() => {})
             const item = msg.data
-            setFetchedQlItem(prev => (prev?.id === item.id ? item : prev))
+            if (
+              inFlightDesktopCopyRef.current &&
+              inFlightDesktopCopyRef.current.id === item.id &&
+              (!isSameTransferSnapshot(inFlightDesktopCopyRef.current, item) ||
+                (activeCriteriaRef.current.nav !== 'archived' && item.archived_at !== null))
+            ) {
+              inFlightDesktopCopyRef.current.invalidated = true
+            }
+            const prevExisting = itemsRef.current.find(x => x.id === item.id)
+            if (
+              !prevExisting ||
+              prevExisting.direction !== item.direction ||
+              Boolean(prevExisting.acknowledged_at) !== Boolean(item.acknowledged_at) ||
+              Boolean(prevExisting.archived_at) !== Boolean(item.archived_at)
+            ) {
+              void refreshStatusOnly().catch(() => {})
+            }
+            commitFetchedQlItem(prev =>
+              prev?.id === item.id
+                ? isSameTransferSnapshot(prev, item)
+                  ? mergeTransferPreservingText(prev, item)
+                  : prev
+                : prev,
+            )
             const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
             const activeScope = makeScopeKey(cNav, cKind, cQ)
-            const fits = matchesActiveFilter(item, cNav, cKind, cQ)
-            setItems(prev => {
-              const exists = prev.some(x => x.id === item.id)
-              if (!fits) return exists ? prev.filter(x => x.id !== item.id) : prev
-              const cur =
-                hasMoreRef.current && pageCursorRef.current?.scopeKey === activeScope
-                  ? pageCursorRef.current
-                  : null
-              // Never insert or retain an item older than the loaded pagination cursor while `hasMore` is true!
-              if (cur && compareTransferOrder(item, cur) > 0) {
-                return exists ? prev.filter(x => x.id !== item.id) : prev
-              }
-              const next = exists ? prev.map(x => (x.id === item.id ? item : x)) : [item, ...prev]
-              return next.sort(compareTransferOrder)
-            })
+            const cur =
+              hasMoreRef.current && pageCursorRef.current?.scopeKey === activeScope
+                ? pageCursorRef.current
+                : null
+            commitItems(prev => applyDesktopRealtimeOp(prev, msg, cNav, cKind, cQ, cur))
           } else if (msg.event === 'transfer_deleted') {
-            void refreshStatusOnly().catch(() => {})
-            if (quickLookIdRef.current === msg.data.id) {
-              setQuickLookId(null)
+            if (
+              inFlightDesktopCopyRef.current &&
+              matchesDeletedEvent(inFlightDesktopCopyRef.current, msg.data)
+            ) {
+              inFlightDesktopCopyRef.current.invalidated = true
             }
-            setFetchedQlItem(prev => (prev?.id === msg.data.id ? null : prev))
-            setItems(prev => prev.filter(x => x.id !== msg.data.id))
-            setSelectedIds(prev => {
-              if (!prev.has(msg.data.id)) return prev
-              const next = new Set(prev)
-              next.delete(msg.data.id)
-              return next
-            })
+            void refreshStatusOnly().catch(() => {})
+            const del = msg.data
+            const pendingQl = inFlightQlFetchRef.current
+            if (pendingQl && pendingQl.id === del.id) {
+              if (
+                pendingQl.sha256 &&
+                pendingQl.created_at &&
+                matchesDeletedEvent(
+                  {
+                    id: pendingQl.id,
+                    sha256: pendingQl.sha256,
+                    created_at: pendingQl.created_at,
+                  },
+                  del,
+                )
+              ) {
+                pendingQl.invalidated = true
+              } else {
+                pendingQl.deletedSnaps.push({
+                  sha256: del.sha256,
+                  created_at: del.created_at,
+                })
+              }
+            }
+            const liveItem = itemsRef.current.find(x => x.id === del.id) ?? null
+            const knownQlItem =
+              liveItem ??
+              (fetchedQlItemRef.current?.id === del.id ? fetchedQlItemRef.current : null)
+            const sess = qlSessionRef.current
+            if (sess && sess.id === del.id) {
+              if (sess.sha256 && sess.created_at) {
+                if (
+                  matchesDeletedEvent(
+                    { id: sess.id, sha256: sess.sha256, created_at: sess.created_at },
+                    del,
+                  )
+                ) {
+                  closeQuickLook({ openSeq: sess.openSeq })
+                }
+              } else if (knownQlItem) {
+                if (matchesDeletedEvent(knownQlItem, del)) {
+                  closeQuickLook({ openSeq: sess.openSeq })
+                }
+              } else if (!del.sha256 && !del.created_at) {
+                closeQuickLook({ openSeq: sess.openSeq })
+              }
+            }
+            commitFetchedQlItem(prev =>
+              prev && matchesDeletedEvent(prev, del) ? null : prev,
+            )
+            commitItems(prev => prev.filter(x => !matchesDeletedEvent(x, del)))
+            const shouldClearSelection = liveItem
+              ? matchesDeletedEvent(liveItem, del)
+              : !knownQlItem || matchesDeletedEvent(knownQlItem, del)
+            if (shouldClearSelection) {
+              setSelectedIds(prev => {
+                if (!prev.has(del.id)) return prev
+                const next = new Set(prev)
+                next.delete(del.id)
+                return next
+              })
+            }
           } else if (msg.event === 'transfers_batch_changed') {
+            desktopBatchEpochRef.current += 1
             void reconcileCurrentViewAndCounts()
             void reloadSettingsMonotonic().catch(() => {})
           } else if (msg.event === 'device_changed') {
@@ -718,7 +1125,7 @@ export function DesktopApp() {
             const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
             const matching = created.filter(c => matchesActiveFilter(c, cNav, cKind, cQ))
             if (matching.length) {
-              setItems(prev => {
+              commitItems(prev => {
                 const ids = new Set(matching.map(c => c.id))
                 return [...matching, ...prev.filter(x => !ids.has(x.id))]
               })
@@ -735,11 +1142,16 @@ export function DesktopApp() {
         .catch(e => notify(formatError(e)))
     }).then(u => unsubs.push(u))
 
-    void onTauriEvent<string>('focus-transfer', tid => {
+    void onTauriEvent<
+      string | { id: string; sha256?: string | null; created_at?: string | null }
+    >('focus-transfer', payload => {
+      const tid = typeof payload === 'string' ? payload : payload.id
+      const tsha = typeof payload === 'string' ? undefined : payload.sha256
+      const tcreated = typeof payload === 'string' ? undefined : payload.created_at
       navigateTo('all')
       setSelectedIds(new Set([tid]))
       setAnchorId(tid)
-      setQuickLookId(tid)
+      openQuickLookTarget(tid, tsha, tcreated)
     }).then(u => unsubs.push(u))
 
     return () => {
@@ -747,7 +1159,7 @@ export function DesktopApp() {
       if (maxRaf !== null) window.cancelAnimationFrame(maxRaf)
       unsubs.forEach(u => u())
     }
-  }, [navigateTo, notify, refreshStatusOnly])
+  }, [commitItems, navigateTo, notify, openQuickLookTarget, refreshStatusOnly])
 
   // Scope-verified client filter: O(1) zero-allocation pass-through when server scope is settled & search box is empty,
   // while still filtering immediately during tab transitions or live typing!
@@ -807,13 +1219,13 @@ export function DesktopApp() {
   const outboundPendingCount = status?.outbound_pending_count ?? 0
   const displayArchivedCount = status?.archived_count ?? 0
 
-  const archivableVisibleIds = useMemo(
+  const archivableVisibleItems = useMemo(
     () =>
       !isScopeSettled || nav === 'archived' || nav === 'settings'
-        ? []
-        : filteredItems
-            .filter(i => !i.pinned && (i.direction === 'inbound' || Boolean(i.acknowledged_at)))
-            .map(i => i.id),
+        ? EMPTY_ITEMS
+        : filteredItems.filter(
+            i => !i.pinned && (i.direction === 'inbound' || Boolean(i.acknowledged_at)),
+          ),
     [filteredItems, isScopeSettled, nav],
   )
 
@@ -846,18 +1258,29 @@ export function DesktopApp() {
   const batchDockPresence = useAnimatedPresence(showBatchDock, 115)
   const toastPresence = useAnimatedPresence(Boolean(toast), 115)
 
-  const liveQuickLookItem = useMemo(
-    () => (quickLookId ? items.find(i => i.id === quickLookId) || null : null),
-    [items, quickLookId],
-  )
+  const liveQuickLookItem = useMemo(() => {
+    if (!qlSession) return null
+    const found = items.find(i => i.id === qlSession.id) || null
+    if (!found) return null
+    if (qlSession.sha256 && found.sha256 !== qlSession.sha256) return null
+    if (qlSession.created_at && found.created_at !== qlSession.created_at) return null
+    return found
+  }, [items, qlSession])
 
-  // Strictly match `id === quickLookId` so opening notification B can NEVER display or archive cached item A!
+  // Strictly match `(id, sha256, created_at)` of `qlSession` so opening notification A can NEVER display or archive replacement B!
   const resolvedQlItem = useMemo(() => {
-    if (!quickLookId) return null
-    if (liveQuickLookItem?.id === quickLookId) return liveQuickLookItem
-    if (fetchedQlItem?.id === quickLookId) return fetchedQlItem
+    if (!qlSession) return null
+    if (liveQuickLookItem) return liveQuickLookItem
+    if (
+      fetchedQlItem &&
+      fetchedQlItem.id === qlSession.id &&
+      (!qlSession.sha256 || fetchedQlItem.sha256 === qlSession.sha256) &&
+      (!qlSession.created_at || fetchedQlItem.created_at === qlSession.created_at)
+    ) {
+      return fetchedQlItem
+    }
     return null
-  }, [fetchedQlItem, liveQuickLookItem, quickLookId])
+  }, [fetchedQlItem, liveQuickLookItem, qlSession])
 
   useEffect(() => {
     if (resolvedQlItem) {
@@ -866,19 +1289,42 @@ export function DesktopApp() {
   }, [resolvedQlItem])
 
   useEffect(() => {
-    if (!quickLookId || liveQuickLookItem?.id === quickLookId || fetchedQlItem?.id === quickLookId) {
+    if (!qlSession || resolvedQlItem) {
       return
     }
-    const targetId = quickLookId
-    void fetchTransferById(targetId)
+    const reqState = {
+      openSeq: qlSession.openSeq,
+      id: qlSession.id,
+      sha256: qlSession.sha256,
+      created_at: qlSession.created_at,
+      invalidated: false,
+      deletedSnaps: [] as Array<{ sha256?: string; created_at?: string }>,
+    }
+    inFlightQlFetchRef.current = reqState
+    void fetchTransferById(reqState.id)
       .then(res => {
-        if (quickLookIdRef.current === targetId && res.id === targetId) {
-          setFetchedQlItem(res)
+        if (qlSessionRef.current?.openSeq !== reqState.openSeq) return
+        if (
+          reqState.invalidated ||
+          res.id !== reqState.id ||
+          (reqState.sha256 && res.sha256 !== reqState.sha256) ||
+          (reqState.created_at && res.created_at !== reqState.created_at) ||
+          reqState.deletedSnaps.some(d =>
+            matchesDeletedEvent(res, {
+              id: reqState.id,
+              sha256: d.sha256,
+              created_at: d.created_at,
+            }),
+          )
+        ) {
+          closeQuickLook({ openSeq: reqState.openSeq })
+          return
         }
+        commitFetchedQlItem(res)
       })
       .catch(err => {
-        if (quickLookIdRef.current === targetId) {
-          setQuickLookId(null)
+        if (qlSessionRef.current?.openSeq === reqState.openSeq) {
+          closeQuickLook({ openSeq: reqState.openSeq })
           notify(
             err instanceof ApiError && err.status === 404
               ? getActiveUiLang() === 'en'
@@ -888,7 +1334,12 @@ export function DesktopApp() {
           )
         }
       })
-  }, [fetchedQlItem?.id, liveQuickLookItem?.id, notify, quickLookId])
+      .finally(() => {
+        if (inFlightQlFetchRef.current === reqState) {
+          inFlightQlFetchRef.current = null
+        }
+      })
+  }, [closeQuickLook, commitFetchedQlItem, notify, qlSession, resolvedQlItem])
 
   const qlPresence = useAnimatedPresence(Boolean(quickLookId && resolvedQlItem), 95)
   const activeQlItem = quickLookId ? resolvedQlItem : closingQlItem
@@ -991,32 +1442,114 @@ export function DesktopApp() {
       try {
         const isTextLike = item.kind === 'text' || item.kind === 'code'
         if (isTauriDesktop()) {
-          const msg = await copyTransferToClipboard(item.id, isTextLike ? 'text' : 'auto')
+          const msg = await copyTransferToClipboard(item.id, isTextLike ? 'text' : 'auto', {
+            sha256: item.sha256,
+            created_at: item.created_at,
+          })
           notify(msg)
         } else if (isTextLike) {
-          const full = item.text_content ?? (await fetchTransferFullText(item.id))
-          const ok = await copyTextCrossContext(full)
-          const dt = getDict(getActiveUiLang())
-          notify(ok ? dt.toastCopied : dt.toastCopyFailed)
+          const copyOp = {
+            id: item.id,
+            sha256: item.sha256,
+            created_at: item.created_at,
+            invalidated: false,
+            startBatchEpoch: desktopBatchEpochRef.current,
+          }
+          inFlightDesktopCopyRef.current = copyOp
+          const hasUnreconciledBatch = () =>
+            reconciledDesktopBatchEpochRef.current < desktopBatchEpochRef.current
+          const isStillActive = () =>
+            !copyOp.invalidated &&
+            !hasUnreconciledBatch() &&
+            inFlightDesktopCopyRef.current === copyOp &&
+            itemsRef.current.some(x => isSameTransferSnapshot(x, copyOp))
+          const ensureValidAsync = async (): Promise<boolean> => {
+            while (!copyOp.invalidated && inFlightDesktopCopyRef.current === copyOp && hasUnreconciledBatch()) {
+              if (
+                !inFlightDesktopBatchRef.current &&
+                failedDesktopBatchEpochRef.current > copyOp.startBatchEpoch
+              ) {
+                copyOp.invalidated = true
+                return false
+              }
+              const pending = inFlightDesktopBatchRef.current ?? reconcileCurrentViewAndCounts()
+              await pending
+              if (hasUnreconciledBatch() && !inFlightDesktopBatchRef.current) {
+                copyOp.invalidated = true
+                return false
+              }
+            }
+            return isStillActive()
+          }
+          try {
+            if (item.text_content !== null) {
+              if (hasUnreconciledBatch() && !(await ensureValidAsync())) return
+              const ok = await copyTextCrossContext(item.text_content, isStillActive)
+              if (!ok || !(await ensureValidAsync())) return
+              const dt = getDict(getActiveUiLang())
+              notify(dt.toastCopied)
+            } else {
+              const full = await fetchTransferFullText(copyOp.id, copyOp)
+              if (!(await ensureValidAsync())) return
+              const ok = await copyTextCrossContext(full, isStillActive)
+              if (!ok || !(await ensureValidAsync())) return
+              const dt = getDict(getActiveUiLang())
+              notify(dt.toastCopied)
+            }
+          } finally {
+            if (inFlightDesktopCopyRef.current === copyOp) {
+              inFlightDesktopCopyRef.current = null
+            }
+          }
         }
       } catch (e) {
         notify(formatError(e))
       }
     },
-    [notify],
+    [notify, reconcileCurrentViewAndCounts],
   )
 
   const handleDeleteItem = useCallback(
     async (item: TransferItem) => {
+      const focusWasInRecords = Boolean(
+        (document.activeElement as HTMLElement | null)?.closest('.transfer-views-root'),
+      )
+      const prevIdx = filteredItems.findIndex(x => isSameTransferSnapshot(x, item))
+      const neighbor =
+        prevIdx >= 0
+          ? (filteredItems[prevIdx + 1] ?? filteredItems[prevIdx - 1] ?? null)
+          : null
       try {
-        await apiFetch(`/api/transfers/${encodeURIComponent(item.id)}`, { method: 'DELETE' })
-        if (quickLookId === item.id) setQuickLookId(null)
-        setItems(prev => prev.filter(x => x.id !== item.id))
-        setSelectedIds(prev => {
-          const next = new Set(prev)
-          next.delete(item.id)
-          return next
-        })
+        await deleteTransferSnapshot(item)
+        closeQuickLook(item)
+        commitFetchedQlItem(prev => (isSameTransferSnapshot(prev, item) ? null : prev))
+        commitItems(prev => prev.filter(x => !isSameTransferSnapshot(x, item)))
+        const replacedByOther = itemsRef.current.some(
+          x => x.id === item.id && !isSameTransferSnapshot(x, item),
+        )
+        if (!replacedByOther) {
+          setSelectedIds(prev => {
+            const next = new Set(prev)
+            const wasOnlySelected = next.size <= 1 && next.has(item.id)
+            next.delete(item.id)
+            if (wasOnlySelected && neighbor) {
+              next.add(neighbor.id)
+            }
+            return next
+          })
+          if (neighbor && (anchorId === item.id || focusWasInRecords)) {
+            setAnchorId(neighbor.id)
+            if (focusWasInRecords) {
+              window.requestAnimationFrame(() => {
+                document
+                  .querySelector<HTMLElement>(
+                    `.transfer-views-root [data-transfer-id="${CSS.escape(neighbor.id)}"]`,
+                  )
+                  ?.focus({ preventScroll: true })
+              })
+            }
+          }
+        }
         void refreshStatusOnly().catch(() => {})
         notify(
           getActiveUiLang() === 'en' ? `Deleted "${item.name}"` : `已删除「${item.name}」`,
@@ -1025,16 +1558,21 @@ export function DesktopApp() {
         notify(formatError(e))
       }
     },
-    [notify, quickLookId, refreshStatusOnly],
+    [anchorId, filteredItems, notify, refreshStatusOnly],
   )
 
   const handleTogglePin = useCallback(
     async (item: TransferItem) => {
       try {
-        const updated = await updateTransfer(item.id, { pinned: !item.pinned })
-        setItems(prev =>
+        const updated = await updateTransfer(item.id, { pinned: !item.pinned }, item)
+        commitFetchedQlItem(prev =>
+          isSameTransferSnapshot(prev, updated) ? mergeTransferPreservingText(prev, updated) : prev,
+        )
+        commitItems(prev =>
           prev
-            .map(x => (x.id === updated.id ? updated : x))
+            .map(x =>
+              isSameTransferSnapshot(x, updated) ? mergeTransferPreservingText(x, updated) : x,
+            )
             .sort((a, b) => {
               if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
               if (a.created_at !== b.created_at) return b.created_at.localeCompare(a.created_at)
@@ -1047,25 +1585,43 @@ export function DesktopApp() {
         notify(formatError(e))
       }
     },
-    [notify],
+    [commitFetchedQlItem, commitItems, notify],
   )
 
   const handleToggleArchive = useCallback(
     async (item: TransferItem): Promise<boolean> => {
       const nextArchived = !item.archived_at
       try {
-        const updated = await updateTransfer(item.id, { archived: nextArchived })
+        const updated = await updateTransfer(item.id, { archived: nextArchived }, item)
+        const merged = mergeTransferPreservingText(item, updated)
+        commitFetchedQlItem(prev =>
+          isSameTransferSnapshot(prev, merged) ? mergeTransferPreservingText(prev, merged) : prev,
+        )
         const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
-        if (!matchesActiveFilter(updated, cNav, cKind, cQ)) {
-          setItems(prev => prev.filter(x => x.id !== updated.id))
+        if (!matchesActiveFilter(merged, cNav, cKind, cQ)) {
+          commitItems(prev => prev.filter(x => !isSameTransferSnapshot(x, merged)))
         } else {
-          setItems(prev => [updated, ...prev.filter(x => x.id !== updated.id)])
+          commitItems(prev => {
+            const existing = prev.find(x => x.id === merged.id)
+            if (existing && !isSameTransferSnapshot(existing, merged)) {
+              return prev
+            }
+            return [
+              mergeTransferPreservingText(existing, merged),
+              ...prev.filter(x => x.id !== merged.id),
+            ]
+          })
         }
-        setSelectedIds(prev => {
-          const next = new Set(prev)
-          next.delete(item.id)
-          return next
-        })
+        const replacedByOther = itemsRef.current.some(
+          x => x.id === item.id && !isSameTransferSnapshot(x, item),
+        )
+        if (!replacedByOther) {
+          setSelectedIds(prev => {
+            const next = new Set(prev)
+            next.delete(item.id)
+            return next
+          })
+        }
         void refreshStatusOnly().catch(() => {})
         const dt = getDict(getActiveUiLang())
         notify(nextArchived ? dt.toastArchived : dt.toastUnarchived)
@@ -1080,10 +1636,14 @@ export function DesktopApp() {
 
   const handleBatchArchive = useCallback(
     async (archive: boolean) => {
-      const ids = visibleSelectedItems.map(i => i.id)
-      if (!ids.length) return
+      const snaps = visibleSelectedItems.map(i => ({
+        id: i.id,
+        sha256: i.sha256,
+        created_at: i.created_at,
+      }))
+      if (!snaps.length) return
       try {
-        const res = await batchTransfers(archive ? 'archive' : 'unarchive', ids)
+        const res = await batchTransfers(archive ? 'archive' : 'unarchive', snaps)
         setSelectedIds(new Set())
         setSelectionMode(false)
         const isEnNow = getActiveUiLang() === 'en'
@@ -1104,13 +1664,69 @@ export function DesktopApp() {
   )
 
   const handleBatchDelete = useCallback(async () => {
-    const ids = visibleSelectedItems.map(i => i.id)
-    if (!ids.length) return
+    const snaps = visibleSelectedItems.map(i => ({
+      id: i.id,
+      sha256: i.sha256,
+      created_at: i.created_at,
+    }))
+    if (!snaps.length) return
+    const idSet = new Set(snaps.map(s => s.id))
+    const focusWasInRecords = Boolean(
+      (document.activeElement as HTMLElement | null)?.closest('.transfer-views-root'),
+    )
+    const firstDelIdx = filteredItems.findIndex(x => idSet.has(x.id))
+    let neighbor: TransferItem | null = null
+    if (firstDelIdx >= 0) {
+      for (let i = firstDelIdx + 1; i < filteredItems.length; i++) {
+        if (!idSet.has(filteredItems[i].id)) {
+          neighbor = filteredItems[i]
+          break
+        }
+      }
+      if (!neighbor) {
+        for (let i = firstDelIdx - 1; i >= 0; i--) {
+          if (!idSet.has(filteredItems[i].id)) {
+            neighbor = filteredItems[i]
+            break
+          }
+        }
+      }
+    }
     try {
-      const res = await batchTransfers('delete', ids)
-      if (quickLookId && ids.includes(quickLookId)) setQuickLookId(null)
-      setSelectedIds(new Set())
+      const res = await batchTransfers('delete', snaps)
+      const currSess = qlSessionRef.current
+      if (currSess) {
+        const matchingSnap = snaps.find(s => s.id === currSess.id)
+        if (matchingSnap) {
+          closeQuickLook(matchingSnap)
+        }
+      }
+      const survivingReplacedIds = new Set(
+        itemsRef.current
+          .filter(x => idSet.has(x.id) && !snaps.some(s => isSameTransferSnapshot(x, s)))
+          .map(x => x.id),
+      )
+      setSelectedIds(prev => {
+        if (survivingReplacedIds.size === 0) return new Set()
+        const kept = new Set<string>()
+        for (const sid of prev) {
+          if (survivingReplacedIds.has(sid)) kept.add(sid)
+        }
+        return kept
+      })
       setSelectionMode(false)
+      if (neighbor && survivingReplacedIds.size === 0) {
+        setAnchorId(neighbor.id)
+        if (focusWasInRecords) {
+          window.requestAnimationFrame(() => {
+            document
+              .querySelector<HTMLElement>(
+                `.transfer-views-root [data-transfer-id="${CSS.escape(neighbor.id)}"]`,
+              )
+              ?.focus({ preventScroll: true })
+          })
+        }
+      }
       notify(
         getActiveUiLang() === 'en'
           ? `Deleted ${res.changed} item(s)`
@@ -1119,28 +1735,33 @@ export function DesktopApp() {
     } catch (e) {
       notify(formatError(e))
     }
-  }, [notify, quickLookId, visibleSelectedItems])
+  }, [closeQuickLook, filteredItems, notify, visibleSelectedItems])
 
   const handleArchiveVisibleProcessed = useCallback(async () => {
     const isEnNow = getActiveUiLang() === 'en'
-    if (!archivableVisibleIds.length) {
+    if (!archivableVisibleItems.length) {
       notify(getDict(getActiveUiLang()).toastNoProcessed)
       return
     }
+    const snaps = archivableVisibleItems.map(i => ({
+      id: i.id,
+      sha256: i.sha256,
+      created_at: i.created_at,
+    }))
     try {
-      const res = await batchTransfers('archive', archivableVisibleIds)
+      const res = await batchTransfers('archive', snaps)
       notify(isEnNow ? `Archived ${res.changed} item(s)` : `已归档当前视图 ${res.changed} 项`)
     } catch (e) {
       notify(formatError(e))
     }
-  }, [archivableVisibleIds, notify])
+  }, [archivableVisibleItems, notify])
 
   const handleInlineTextSent = useCallback(
     (created: TransferItem) => {
       void refreshStatusOnly().catch(() => {})
       const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
       if (matchesActiveFilter(created, cNav, cKind, cQ)) {
-        setItems(prev => [created, ...prev.filter(x => x.id !== created.id)])
+        commitItems(prev => [created, ...prev.filter(x => x.id !== created.id)])
         setSelectedIds(new Set([created.id]))
         setAnchorId(created.id)
       }
@@ -1148,22 +1769,31 @@ export function DesktopApp() {
     [refreshStatusOnly],
   )
 
-  const handleQuickLookOpen = useCallback((item: TransferItem) => {
-    setSelectedIds(prev => (prev.size > 1 && prev.has(item.id) ? prev : new Set([item.id])))
-    setAnchorId(item.id)
-    setQuickLookId(item.id)
-  }, [])
+  const handleQuickLookOpen = useCallback(
+    (item: TransferItem) => {
+      setSelectedIds(prev => (prev.size > 1 && prev.has(item.id) ? prev : new Set([item.id])))
+      setAnchorId(item.id)
+      openQuickLookForItem(item)
+    },
+    [openQuickLookForItem],
+  )
 
   const handleRevealItem = useCallback(
     (item: TransferItem) => {
-      void revealTransferInExplorer(item.id).catch(e => notify(formatError(e)))
+      void revealTransferInExplorer(item.id, {
+        sha256: item.sha256,
+        created_at: item.created_at,
+      }).catch(e => notify(formatError(e)))
     },
     [notify],
   )
 
   const handleOpenDefaultItem = useCallback(
     (item: TransferItem) => {
-      void openTransferDefault(item.id).catch(e => notify(formatError(e)))
+      void openTransferDefault(item.id, {
+        sha256: item.sha256,
+        created_at: item.created_at,
+      }).catch(e => notify(formatError(e)))
     },
     [notify],
   )
@@ -1180,7 +1810,7 @@ export function DesktopApp() {
           } else {
             const matching = created.filter(c => matchesActiveFilter(c, cNav, cKind, cQ))
             if (matching.length) {
-              setItems(prev => {
+              commitItems(prev => {
                 const ids = new Set(matching.map(c => c.id))
                 return [...matching, ...prev.filter(x => !ids.has(x.id))]
               })
@@ -1212,7 +1842,7 @@ export function DesktopApp() {
           const t = e.target as HTMLElement | null
           if (!t?.closest('button, a, input, textarea, video, audio')) {
             e.preventDefault()
-            setQuickLookId(null)
+            closeQuickLook()
           }
         }
         return
@@ -1274,7 +1904,7 @@ export function DesktopApp() {
             setSelectedIds(new Set([current.id]))
           }
           setAnchorId(current.id)
-          setQuickLookId(current.id)
+          openQuickLookForItem(current)
         }
         return
       }
@@ -1359,7 +1989,7 @@ export function DesktopApp() {
               const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
               const matching = created.filter(c => matchesActiveFilter(c, cNav, cKind, cQ))
               if (matching.length) {
-                setItems(prev => {
+                commitItems(prev => {
                   const ids = new Set(matching.map(c => c.id))
                   return [...matching, ...prev.filter(x => !ids.has(x.id))]
                 })
@@ -1388,7 +2018,7 @@ export function DesktopApp() {
             void refreshStatusOnly().catch(() => {})
             const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
             if (matchesActiveFilter(created, cNav, cKind, cQ)) {
-              setItems(prev => [created, ...prev.filter(x => x.id !== created.id)])
+              commitItems(prev => [created, ...prev.filter(x => x.id !== created.id)])
             }
             setSelectedIds(new Set([created.id]))
             setAnchorId(created.id)
@@ -1405,6 +2035,7 @@ export function DesktopApp() {
       window.removeEventListener('paste', onPaste)
     }
   }, [
+    commitItems,
     filteredItems,
     handleBatchArchive,
     handleBatchDelete,
@@ -1439,7 +2070,7 @@ export function DesktopApp() {
         } else {
           const matching = created.filter(c => matchesActiveFilter(c, cNav, cKind, cQ))
           if (matching.length) {
-            setItems(prev => {
+            commitItems(prev => {
               const ids = new Set(matching.map(c => c.id))
               return [...matching, ...prev.filter(x => !ids.has(x.id))]
             })
@@ -1484,7 +2115,10 @@ export function DesktopApp() {
   }
 
   const qlIndex = useMemo(
-    () => (qlPresence.mounted && activeQlItem ? filteredItems.findIndex(i => i.id === activeQlItem.id) : -1),
+    () =>
+      qlPresence.mounted && activeQlItem
+        ? filteredItems.findIndex(i => isSameTransferSnapshot(i, activeQlItem))
+        : -1,
     [activeQlItem, filteredItems, qlPresence.mounted],
   )
   const networkReachable = Boolean(status?.listening_lan || settings?.tailscale_domain.trim())
@@ -1551,7 +2185,7 @@ export function DesktopApp() {
                 const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
                 const matching = created.filter(c => matchesActiveFilter(c, cNav, cKind, cQ))
                 if (matching.length) {
-                  setItems(prev => {
+                  commitItems(prev => {
                     const ids = new Set(matching.map(c => c.id))
                     return [...matching, ...prev.filter(x => !ids.has(x.id))]
                   })
@@ -1762,15 +2396,15 @@ export function DesktopApp() {
                   ]}
                 />
 
-                {nav !== 'archived' && archivableVisibleIds.length > 0 && (
+                {nav !== 'archived' && archivableVisibleItems.length > 0 && (
                   <>
                     <button
                       type="button"
                       className="subtle-action-btn hide-narrow"
                       title={
                         isEn
-                          ? `Archive ${archivableVisibleIds.length} processed item(s) in this view`
-                          : `将当前列表 ${archivableVisibleIds.length} 项已处理记录移入已归档`
+                          ? `Archive ${archivableVisibleItems.length} processed item(s) in this view`
+                          : `将当前列表 ${archivableVisibleItems.length} 项已处理记录移入已归档`
                       }
                       onClick={() => void handleArchiveVisibleProcessed()}
                     >
@@ -1781,8 +2415,8 @@ export function DesktopApp() {
                       className="icon-btn compact show-narrow-inline"
                       title={
                         isEn
-                          ? `Archive processed (${archivableVisibleIds.length})`
-                          : `归档当前列表已处理项 (${archivableVisibleIds.length})`
+                          ? `Archive processed (${archivableVisibleItems.length})`
+                          : `归档当前列表已处理项 (${archivableVisibleItems.length})`
                       }
                       aria-label={t.cleanProcessedBtn}
                       onClick={() => void handleArchiveVisibleProcessed()}
@@ -2056,7 +2690,7 @@ export function DesktopApp() {
               const prev = filteredItems[qlIndex - 1]
               setSelectedIds(new Set([prev.id]))
               setAnchorId(prev.id)
-              setQuickLookId(prev.id)
+              openQuickLookForItem(prev)
             }
           }}
           onNext={() => {
@@ -2064,13 +2698,21 @@ export function DesktopApp() {
               const next = filteredItems[qlIndex + 1]
               setSelectedIds(new Set([next.id]))
               setAnchorId(next.id)
-              setQuickLookId(next.id)
+              openQuickLookForItem(next)
             }
           }}
-          onClose={() => setQuickLookId(null)}
+          onClose={expectedSnap => closeQuickLook(expectedSnap)}
           onUpdated={updated => {
-            setFetchedQlItem(prev => (prev?.id === updated.id ? updated : prev))
-            setItems(prev => prev.map(x => (x.id === updated.id ? updated : x)))
+            commitFetchedQlItem(prev =>
+              isSameTransferSnapshot(prev, updated)
+                ? mergeTransferPreservingText(prev, updated)
+                : prev,
+            )
+            commitItems(prev =>
+              prev.map(x =>
+                isSameTransferSnapshot(x, updated) ? mergeTransferPreservingText(x, updated) : x,
+              ),
+            )
           }}
           onToggleArchive={handleToggleArchive}
           notify={notify}

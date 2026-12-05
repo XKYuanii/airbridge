@@ -30,7 +30,7 @@
       {
         "label": "capsule",
         "title": "隔空快传通知",
-        "url": "index.html?window=capsule",
+        "url": "capsule.html?window=capsule",
         "decorations": false,
         "transparent": false,
         "shadow": true,

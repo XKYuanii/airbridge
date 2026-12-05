@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { apiFetch, formatBytes, mediaUrl, type AppSettings, type CapsulePayload, type TraditionalPalette } from '../api'
+import { apiFetch, formatBytes, mediaUrl, previewVersionTag, type AppSettings, type CapsulePayload, type TraditionalPalette } from '../api'
 import {
+  cancelPendingNativeDrag,
   dismissCapsule,
   getRuntimeInfo,
   isTauriDesktop,
@@ -81,7 +82,9 @@ export function CapsuleApp() {
     }
 
     let disposed = false
-    let unlisten: (() => void) | null = null
+    let unlistenShow: (() => void) | null = null
+    let unlistenUpdate: (() => void) | null = null
+    let unlistenDismiss: (() => void) | null = null
     void onTauriEvent<CapsulePayload>('capsule-show', incoming => {
       setHovered(false)
       applyThemeImmediate(incoming.theme_mode, incoming.palette)
@@ -93,12 +96,55 @@ export function CapsuleApp() {
       setPayload(incoming)
     }).then(fn => {
       if (disposed) fn()
-      else unlisten = fn
+      else unlistenShow = fn
+    })
+
+    void onTauriEvent<{ notice_id: number; item: CapsulePayload }>('capsule-item-updated', incoming => {
+      setPayload(curr => {
+        if (
+          !curr ||
+          curr.notice_id !== incoming.notice_id ||
+          curr.id !== incoming.item.id ||
+          curr.sha256 !== incoming.item.sha256 ||
+          curr.created_at !== incoming.item.created_at
+        ) {
+          return curr
+        }
+        return {
+          ...curr,
+          has_preview: incoming.item.has_preview,
+          image_width: incoming.item.image_width,
+          image_height: incoming.item.image_height,
+          name: incoming.item.name,
+          rotation_deg: incoming.item.rotation_deg,
+        }
+      })
+    }).then(fn => {
+      if (disposed) fn()
+      else unlistenUpdate = fn
+    })
+
+    void onTauriEvent<number | null>('capsule-dismiss', noticeId => {
+      setHovered(false)
+      dragStart.current = null
+      cancelPendingNativeDrag()
+      setPayload(curr => {
+        if (!curr) return null
+        if (noticeId !== null && noticeId !== undefined && curr.notice_id !== noticeId) {
+          return curr
+        }
+        return null
+      })
+    }).then(fn => {
+      if (disposed) fn()
+      else unlistenDismiss = fn
     })
 
     return () => {
       disposed = true
-      if (unlisten) unlisten()
+      if (unlistenShow) unlistenShow()
+      if (unlistenUpdate) unlistenUpdate()
+      if (unlistenDismiss) unlistenDismiss()
     }
   }, [])
 
@@ -157,7 +203,10 @@ export function CapsuleApp() {
           if (e.buttons === 1 && dragStart.current && payload.kind !== 'text') {
             if (Math.hypot(e.clientX - dragStart.current.x, e.clientY - dragStart.current.y) >= 5) {
               dragStart.current = null
-              void startNativeFileDrag(payload.id)
+              void startNativeFileDrag(payload.id, {
+                sha256: payload.sha256,
+                created_at: payload.created_at,
+              })
             }
           }
         }}
@@ -166,7 +215,7 @@ export function CapsuleApp() {
         }}
       >
         {payload.kind === 'image' && payload.has_preview && baseUrl ? (
-          <img src={mediaUrl(baseUrl, payload.id, 'thumb')} alt="" />
+          <img src={mediaUrl(baseUrl, payload.id, 'thumb', false, previewVersionTag(payload), payload)} alt="" />
         ) : (
           <Icon name={kindIconName(payload.kind)} size={20} />
         )}
@@ -191,7 +240,10 @@ export function CapsuleApp() {
             const nid = payload.notice_id
             setHovered(false)
             if (isTauriDesktop()) {
-              void showMainWindow(tid, nid).finally(() =>
+              void showMainWindow(tid, nid, {
+                sha256: payload.sha256,
+                created_at: payload.created_at,
+              }).finally(() =>
                 setPayload(curr => (nid === undefined || curr?.notice_id === nid ? null : curr)),
               )
             }

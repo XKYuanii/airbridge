@@ -1,33 +1,19 @@
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import './styles.css'
-import { CapsuleApp } from './components/CapsuleApp'
+import { prefetchDesktopBootstrap } from './api'
 import { DesktopApp } from './components/DesktopApp'
-import { MobileDropApp } from './components/MobileDropApp'
 import { isTauriDesktop } from './desktop'
 
-function RootRouter() {
-  const params = new URLSearchParams(window.location.search)
-  const windowKind = params.get('window')
-  const forceMobile =
-    params.get('mode') === 'mobile' ||
-    window.location.pathname === '/drop' ||
-    window.location.pathname.startsWith('/drop/')
-
-  if (windowKind === 'capsule') {
-    return <CapsuleApp />
+const params = new URLSearchParams(window.location.search)
+if (!isTauriDesktop() && params.get('window') === 'capsule') {
+  window.location.replace(`/capsule.html${window.location.search}`)
+} else if (!isTauriDesktop() && params.get('mode') !== 'desktop') {
+  window.location.replace(`/drop${window.location.search}`)
+} else {
+  prefetchDesktopBootstrap()
+  const container = document.getElementById('root')
+  if (container) {
+    createRoot(container).render(<DesktopApp />)
   }
-  if (forceMobile || (!isTauriDesktop() && params.get('mode') !== 'desktop')) {
-    return <MobileDropApp />
-  }
-  return <DesktopApp />
-}
-
-const container = document.getElementById('root')
-if (container) {
-  createRoot(container).render(
-    <React.StrictMode>
-      <RootRouter />
-    </React.StrictMode>,
-  )
 }

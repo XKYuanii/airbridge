@@ -1206,6 +1206,41 @@ button:disabled {
   contain: layout style;
 }
 
+.finder-table.virtual-body-table,
+.finder-table.virtual-body-table > tbody {
+  display: block;
+  width: 100%;
+  position: relative;
+}
+
+.finder-table.virtual-body-table tr.finder-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 82px 76px 96px;
+  align-items: center;
+  height: 48px;
+  box-sizing: border-box;
+  border-bottom: 1px solid var(--hairline);
+  contain: strict;
+}
+
+.finder-table.virtual-body-table.has-check tr.finder-row {
+  grid-template-columns: 34px minmax(0, 1fr) 82px 76px 96px;
+}
+
+.finder-table.virtual-body-table tr.finder-row.last-row {
+  border-bottom: 0;
+}
+
+.finder-table.virtual-body-table td {
+  display: block;
+  min-width: 0;
+  border-bottom: 0;
+}
+
 .finder-row:hover {
   background: var(--bg-hover);
 }

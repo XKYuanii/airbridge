@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ApiError,
+  acknowledgeTransferSnapshot,
   apiFetch,
   copyTextCrossContext,
   fetchMyShortcutUrls,
@@ -9,7 +10,10 @@ import {
   formatError,
   formatRelativeTime,
   logoutMobileSession,
+  matchesDeletedEvent,
   mediaUrl,
+  mergeTransferPreservingText,
+  previewVersionTag,
   setMobileToken,
   uploadFilesWithProgress,
   type RealtimeMessage,
@@ -19,6 +23,97 @@ import {
 import { Icon, kindIconName } from '../icons'
 import { getInitialMobileLang, setMobileUiLang, type UiLang } from '../i18n'
 import { SlidingSegmented, useAnimatedPresence } from '../motion'
+
+const OUTBOUND_PAGE_SIZE = 30
+
+interface OutboundPageCursor {
+  pinned: boolean
+  created_at: string
+  id: string
+}
+
+function compareOutboundOrder(
+  a: Pick<TransferItem, 'pinned' | 'created_at' | 'id'>,
+  b: Pick<TransferItem, 'pinned' | 'created_at' | 'id'>,
+): number {
+  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+  if (a.created_at !== b.created_at) return b.created_at.localeCompare(a.created_at)
+  return b.id.localeCompare(a.id)
+}
+
+function applyOutboundRealtimeOp(
+  list: TransferItem[],
+  msg: RealtimeMessage,
+  cursorBound: OutboundPageCursor | null,
+): TransferItem[] {
+  if (msg.event === 'transfer_added') {
+    if (msg.data.direction !== 'outbound' || msg.data.archived_at) return list
+    if (cursorBound && compareOutboundOrder(msg.data, cursorBound) > 0) {
+      return list.filter(x => x.id !== msg.data.id)
+    }
+    const existing = list.find(x => x.id === msg.data.id)
+    const mergedItem = mergeTransferPreservingText(existing, msg.data)
+    return [mergedItem, ...list.filter(x => x.id !== msg.data.id)].sort(compareOutboundOrder)
+  }
+  if (msg.event === 'transfer_updated') {
+    const existing = list.find(x => x.id === msg.data.id)
+    if (
+      existing &&
+      (existing.sha256 !== msg.data.sha256 || existing.created_at !== msg.data.created_at)
+    ) {
+      return list
+    }
+    if (msg.data.archived_at || msg.data.direction !== 'outbound') {
+      return existing ? list.filter(x => x.id !== msg.data.id) : list
+    }
+    const exists = Boolean(existing)
+    if (cursorBound && compareOutboundOrder(msg.data, cursorBound) > 0) {
+      return exists ? list.filter(x => x.id !== msg.data.id) : list
+    }
+    const next = exists
+      ? list.map(x => (x.id === msg.data.id ? mergeTransferPreservingText(x, msg.data) : x))
+      : [msg.data, ...list]
+    return next.sort(compareOutboundOrder)
+  }
+  if (msg.event === 'transfer_deleted') {
+    return list.filter(x => !matchesDeletedEvent(x, msg.data))
+  }
+  return list
+}
+
+function applyInboundRealtimeOp(list: TransferItem[], msg: RealtimeMessage): TransferItem[] {
+  if (msg.event === 'transfer_added') {
+    if (msg.data.direction !== 'inbound' || msg.data.archived_at) return list
+    const existing = list.find(x => x.id === msg.data.id)
+    const mergedItem = mergeTransferPreservingText(existing, msg.data)
+    return [mergedItem, ...list.filter(x => x.id !== msg.data.id)]
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+      .slice(0, 20)
+  }
+  if (msg.event === 'transfer_updated') {
+    const existing = list.find(x => x.id === msg.data.id)
+    if (
+      existing &&
+      (existing.sha256 !== msg.data.sha256 || existing.created_at !== msg.data.created_at)
+    ) {
+      return list
+    }
+    if (msg.data.archived_at || msg.data.direction !== 'inbound') {
+      return existing ? list.filter(x => x.id !== msg.data.id) : list
+    }
+    const exists = Boolean(existing)
+    const next = exists
+      ? list.map(x => (x.id === msg.data.id ? mergeTransferPreservingText(x, msg.data) : x))
+      : [msg.data, ...list]
+    return next
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+      .slice(0, 20)
+  }
+  if (msg.event === 'transfer_deleted') {
+    return list.filter(x => !matchesDeletedEvent(x, msg.data))
+  }
+  return list
+}
 
 export function MobileDropApp() {
   const [lang, setLang] = useState<UiLang>(() => getInitialMobileLang())
@@ -30,6 +125,30 @@ export function MobileDropApp() {
   const [authBusy, setAuthBusy] = useState(false)
   const [tab, setTab] = useState<'send' | 'receive' | 'shortcut'>('send')
   const [outboundItems, setOutboundItems] = useState<TransferItem[]>([])
+  const outboundItemsRef = useRef<TransferItem[]>(outboundItems)
+  outboundItemsRef.current = outboundItems
+  const commitOutboundItems = useCallback(
+    (nextOrUpdater: TransferItem[] | ((prev: TransferItem[]) => TransferItem[])) => {
+      const next =
+        typeof nextOrUpdater === 'function'
+          ? nextOrUpdater(outboundItemsRef.current)
+          : nextOrUpdater
+      outboundItemsRef.current = next
+      setOutboundItems(next)
+    },
+    [],
+  )
+  const pendingCopyOpRef = useRef<{
+    id: string
+    sha256: string
+    created_at: string
+    invalidated: boolean
+    startBatchEpoch: number
+  } | null>(null)
+  const inFlightRefreshPromiseRef = useRef<Promise<void> | null>(null)
+  const lastBatchChangedEpochRef = useRef(0)
+  const reconciledBatchEpochRef = useRef(0)
+  const lastFailedBatchEpochRef = useRef(0)
   const [recentSent, setRecentSent] = useState<TransferItem[]>([])
   const [shortcutUrls, setShortcutUrls] = useState<ShortcutUrls | null>(null)
   const [shortcutFailed, setShortcutFailed] = useState(false)
@@ -43,6 +162,23 @@ export function MobileDropApp() {
   const toastPresence = useAnimatedPresence(Boolean(toast), 130)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const textRevRef = useRef(0)
+  const nextReqIdRef = useRef(0)
+  const activeRefreshIdRef = useRef(0)
+  const activePageReqIdRef = useRef(0)
+  const sseSeqRef = useRef(0)
+  const evictedSseSeqRef = useRef(0)
+  const overflowRefreshScheduledRef = useRef(false)
+  const loadDataRef = useRef<(() => Promise<void>) | null>(null)
+  const sseJournalRef = useRef<Array<{ seq: number; msg: RealtimeMessage }>>([])
+  const committedOutboundRef = useRef<{
+    hasMore: boolean
+    cursor: OutboundPageCursor | null
+  }>({
+    hasMore: false,
+    cursor: null,
+  })
+  const [outboundHasMore, setOutboundHasMore] = useState(false)
+  const [loadingMoreOutbound, setLoadingMoreOutbound] = useState(false)
   const unackedCount = useMemo(
     () => outboundItems.reduce((acc, i) => (i.acknowledged_at ? acc : acc + 1), 0),
     [outboundItems],
@@ -78,15 +214,194 @@ export function MobileDropApp() {
     }
   }, [])
 
-  const loadData = useCallback(async () => {
-    const [outList, inList] = await Promise.all([
-      apiFetch<TransferItem[]>('/api/transfers?direction=outbound&limit=80'),
-      apiFetch<TransferItem[]>('/api/transfers?direction=inbound&limit=20'),
-    ])
-    setOutboundItems(outList)
-    setRecentSent(inList)
-    void loadShortcutUrls()
-  }, [loadShortcutUrls])
+  const pruneSseJournalIfIdle = useCallback(() => {
+    if (activeRefreshIdRef.current === 0 && activePageReqIdRef.current === 0) {
+      sseJournalRef.current.length = 0
+    }
+  }, [])
+
+  const scheduleOverflowRefresh = useCallback(() => {
+    if (overflowRefreshScheduledRef.current) return
+    overflowRefreshScheduledRef.current = true
+    queueMicrotask(() => {
+      overflowRefreshScheduledRef.current = false
+      if (activeRefreshIdRef.current === 0) {
+        void loadDataRef.current?.().catch(() => {})
+      }
+    })
+  }, [])
+
+  const loadData = useCallback((): Promise<void> => {
+    const reqId = ++nextReqIdRef.current
+    activeRefreshIdRef.current = reqId
+    // Permanently invalidate any in-flight `loadMoreOutbound` (even if this refresh later fails!)
+    activePageReqIdRef.current = 0
+    setLoadingMoreOutbound(false)
+    sseJournalRef.current.length = 0
+    const startSseSeq = sseSeqRef.current
+    const batchEpochAtStart = lastBatchChangedEpochRef.current
+    let selfPromise: Promise<void> | null = null
+    const runPromise = (async () => {
+      try {
+        const [outList, inList] = await Promise.all([
+          apiFetch<TransferItem[]>(`/api/transfers?direction=outbound&limit=${OUTBOUND_PAGE_SIZE}`),
+          apiFetch<TransferItem[]>('/api/transfers?direction=inbound&limit=20&summary=1'),
+        ])
+        if (activeRefreshIdRef.current !== reqId) {
+          if (inFlightRefreshPromiseRef.current && inFlightRefreshPromiseRef.current !== selfPromise) {
+            await inFlightRefreshPromiseRef.current
+          }
+          return
+        }
+        activeRefreshIdRef.current = 0
+        if (evictedSseSeqRef.current > startSseSeq) {
+          pruneSseJournalIfIdle()
+          await Promise.resolve()
+          if (activeRefreshIdRef.current === 0) {
+            await loadDataRef.current?.()
+          } else if (inFlightRefreshPromiseRef.current) {
+            await inFlightRefreshPromiseRef.current
+          }
+          return
+        }
+        const more = outList.length >= OUTBOUND_PAGE_SIZE
+        const tail = outList[outList.length - 1]
+        const nextCursor = tail
+          ? { pinned: tail.pinned, created_at: tail.created_at, id: tail.id }
+          : null
+        const replayOps = sseJournalRef.current
+          .filter(e => e.seq > startSseSeq)
+          .map(e => e.msg)
+        committedOutboundRef.current = {
+          hasMore: more,
+          cursor: nextCursor,
+        }
+        pruneSseJournalIfIdle()
+        const bound = more ? nextCursor : null
+        let mergedOut = outList
+        let mergedIn = inList
+        for (const op of replayOps) {
+          mergedOut = applyOutboundRealtimeOp(mergedOut, op, bound)
+          mergedIn = applyInboundRealtimeOp(mergedIn, op)
+        }
+        const inFlightCopy = pendingCopyOpRef.current
+        if (
+          inFlightCopy &&
+          !mergedOut.some(
+            x =>
+              x.id === inFlightCopy.id &&
+              x.sha256 === inFlightCopy.sha256 &&
+              x.created_at === inFlightCopy.created_at &&
+              !x.archived_at,
+          )
+        ) {
+          inFlightCopy.invalidated = true
+        }
+        if (batchEpochAtStart > reconciledBatchEpochRef.current) {
+          reconciledBatchEpochRef.current = batchEpochAtStart
+        }
+        setOutboundHasMore(more)
+        commitOutboundItems(prev => {
+          if (prev.length === 0) return mergedOut
+          const prevById = new Map(prev.map(x => [x.id, x]))
+          return mergedOut.map(x => mergeTransferPreservingText(prevById.get(x.id), x))
+        })
+        setRecentSent(prev => {
+          if (prev.length === 0) return mergedIn
+          const prevById = new Map(prev.map(x => [x.id, x]))
+          return mergedIn.map(x => mergeTransferPreservingText(prevById.get(x.id), x))
+        })
+        void loadShortcutUrls()
+      } catch (e) {
+        if (activeRefreshIdRef.current === reqId) {
+          activeRefreshIdRef.current = 0
+          if (batchEpochAtStart > lastFailedBatchEpochRef.current) {
+            lastFailedBatchEpochRef.current = batchEpochAtStart
+          }
+          pruneSseJournalIfIdle()
+        }
+        throw e
+      } finally {
+        if (selfPromise && inFlightRefreshPromiseRef.current === selfPromise) {
+          inFlightRefreshPromiseRef.current = null
+        }
+      }
+    })()
+    selfPromise = runPromise
+    inFlightRefreshPromiseRef.current = runPromise
+    return runPromise
+  }, [loadShortcutUrls, pruneSseJournalIfIdle])
+  loadDataRef.current = loadData
+
+  const loadMoreOutbound = useCallback(async () => {
+    const snap = committedOutboundRef.current
+    if (
+      activeRefreshIdRef.current !== 0 ||
+      activePageReqIdRef.current !== 0 ||
+      !snap.hasMore ||
+      !snap.cursor
+    ) {
+      return
+    }
+    const cur = snap.cursor
+    const myPageReqId = ++nextReqIdRef.current
+    activePageReqIdRef.current = myPageReqId
+    const startSseSeq = sseSeqRef.current
+    setLoadingMoreOutbound(true)
+    try {
+      const qs = new URLSearchParams({
+        direction: 'outbound',
+        limit: String(OUTBOUND_PAGE_SIZE),
+        after_pinned: cur.pinned ? '1' : '0',
+        after_created: cur.created_at,
+        after_id: cur.id,
+      })
+      const nextPage = await apiFetch<TransferItem[]>(`/api/transfers?${qs.toString()}`)
+      if (activeRefreshIdRef.current !== 0 || activePageReqIdRef.current !== myPageReqId) {
+        return
+      }
+      activePageReqIdRef.current = 0
+      if (evictedSseSeqRef.current > startSseSeq) {
+        pruneSseJournalIfIdle()
+        setLoadingMoreOutbound(false)
+        scheduleOverflowRefresh()
+        return
+      }
+      const more = nextPage.length >= OUTBOUND_PAGE_SIZE
+      const tail = nextPage[nextPage.length - 1]
+      const nextCursor = tail
+        ? { pinned: tail.pinned, created_at: tail.created_at, id: tail.id }
+        : committedOutboundRef.current.cursor
+      const replayOps = sseJournalRef.current
+        .filter(e => e.seq > startSseSeq)
+        .map(e => e.msg)
+      committedOutboundRef.current = {
+        hasMore: more,
+        cursor: nextCursor,
+      }
+      pruneSseJournalIfIdle()
+      setLoadingMoreOutbound(false)
+      setOutboundHasMore(more)
+      if (nextPage.length > 0 || replayOps.length > 0) {
+        const bound = more ? nextCursor : null
+        commitOutboundItems(prev => {
+          const seen = new Set(prev.map(x => x.id))
+          let merged = [...prev, ...nextPage.filter(x => !seen.has(x.id))]
+          for (const op of replayOps) {
+            merged = applyOutboundRealtimeOp(merged, op, bound)
+          }
+          return merged
+        })
+      }
+    } catch (e) {
+      if (activeRefreshIdRef.current === 0 && activePageReqIdRef.current === myPageReqId) {
+        activePageReqIdRef.current = 0
+        pruneSseJournalIfIdle()
+        setLoadingMoreOutbound(false)
+        notify(formatError(e))
+      }
+    }
+  }, [notify, pruneSseJournalIfIdle, scheduleOverflowRefresh])
 
   useEffect(() => {
     async function bootstrap() {
@@ -139,51 +454,53 @@ export function MobileDropApp() {
     const es = new EventSource('/api/events')
     es.onopen = () => {
       if (connectedOnce) {
-        void loadData()
+        void loadData().catch(() => {})
       }
       connectedOnce = true
     }
     es.onmessage = ev => {
       try {
         const msg = JSON.parse(ev.data) as RealtimeMessage
-        if (msg.event === 'transfer_added') {
-          if (msg.data.direction === 'outbound') {
-            setOutboundItems(prev => [msg.data, ...prev.filter(x => x.id !== msg.data.id)])
-          } else {
-            setRecentSent(prev => [msg.data, ...prev.filter(x => x.id !== msg.data.id)].slice(0, 20))
+        if (
+          msg.event === 'transfer_added' ||
+          msg.event === 'transfer_updated' ||
+          msg.event === 'transfer_deleted'
+        ) {
+          const seq = ++sseSeqRef.current
+          if (activeRefreshIdRef.current !== 0 || activePageReqIdRef.current !== 0) {
+            sseJournalRef.current.push({ seq, msg })
+            if (sseJournalRef.current.length > 512) {
+              const dropped = sseJournalRef.current.splice(0, sseJournalRef.current.length - 512)
+              if (dropped.length > 0) {
+                const lastEvicted = dropped[dropped.length - 1].seq
+                if (lastEvicted > evictedSseSeqRef.current) {
+                  evictedSseSeqRef.current = lastEvicted
+                }
+              }
+            }
           }
-        } else if (msg.event === 'transfer_updated') {
-          if (msg.data.archived_at) {
-            setOutboundItems(prev => prev.filter(x => x.id !== msg.data.id))
-            setRecentSent(prev => prev.filter(x => x.id !== msg.data.id))
-          } else if (msg.data.direction === 'outbound') {
-            setOutboundItems(prev => {
-              const exists = prev.some(x => x.id === msg.data.id)
-              const next = exists
-                ? prev.map(x => (x.id === msg.data.id ? msg.data : x))
-                : [msg.data, ...prev]
-              return next.sort((a, b) => {
-                if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
-                if (a.created_at !== b.created_at) return b.created_at.localeCompare(a.created_at)
-                return b.id.localeCompare(a.id)
-              })
-            })
-          } else {
-            setRecentSent(prev => {
-              const exists = prev.some(x => x.id === msg.data.id)
-              const next = exists
-                ? prev.map(x => (x.id === msg.data.id ? msg.data : x))
-                : [msg.data, ...prev]
-              return next
-                .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
-                .slice(0, 20)
-            })
+          const inFlightCopy = pendingCopyOpRef.current
+          if (inFlightCopy && msg.data.id === inFlightCopy.id) {
+            if (msg.event === 'transfer_deleted') {
+              if (matchesDeletedEvent(inFlightCopy, msg.data)) {
+                inFlightCopy.invalidated = true
+              }
+            } else if (
+              msg.data.archived_at !== null ||
+              msg.data.direction !== 'outbound' ||
+              msg.data.sha256 !== inFlightCopy.sha256 ||
+              msg.data.created_at !== inFlightCopy.created_at
+            ) {
+              inFlightCopy.invalidated = true
+            }
           }
-        } else if (msg.event === 'transfer_deleted') {
-          setOutboundItems(prev => prev.filter(x => x.id !== msg.data.id))
-          setRecentSent(prev => prev.filter(x => x.id !== msg.data.id))
+          const st = committedOutboundRef.current
+          const bound = st.hasMore ? st.cursor : null
+          commitOutboundItems(prev => applyOutboundRealtimeOp(prev, msg, bound))
+          setRecentSent(prev => applyInboundRealtimeOp(prev, msg))
         } else if (msg.event === 'transfers_batch_changed') {
-          void loadData()
+          lastBatchChangedEpochRef.current += 1
+          void loadData().catch(() => {})
         }
       } catch {
         // ignore heartbeat
@@ -280,34 +597,112 @@ export function MobileDropApp() {
   }
 
   async function handleCopyOutboundText(item: TransferItem) {
-    // If full text is inline, copy synchronously inside tap gesture; if >64 KiB, fetch full text first!
-    if (item.text_content !== null) {
-      const ok = await copyTextCrossContext(item.text_content)
-      if (!ok) {
-        notify(isEn ? 'Long-press the text above to copy manually' : '请长按上方文字手动复制')
-        return
+    const copyOp = {
+      id: item.id,
+      sha256: item.sha256,
+      created_at: item.created_at,
+      invalidated: false,
+      startBatchEpoch: lastBatchChangedEpochRef.current,
+    }
+    pendingCopyOpRef.current = copyOp
+    const hasUnreconciledBatch = () =>
+      reconciledBatchEpochRef.current < lastBatchChangedEpochRef.current
+    const isSameLiveSnapshot = (x: TransferItem) =>
+      x.id === copyOp.id &&
+      x.sha256 === copyOp.sha256 &&
+      x.created_at === copyOp.created_at &&
+      !x.archived_at
+    const isCopyStillValidSync = () =>
+      !copyOp.invalidated &&
+      !hasUnreconciledBatch() &&
+      pendingCopyOpRef.current === copyOp &&
+      outboundItemsRef.current.some(isSameLiveSnapshot)
+    const ensureCopyValidAsync = async (): Promise<boolean> => {
+      while (!copyOp.invalidated && pendingCopyOpRef.current === copyOp && hasUnreconciledBatch()) {
+        // If a batch refresh arrived DURING this copy and already failed before we got here, fail closed with zero extra fetches!
+        if (
+          !inFlightRefreshPromiseRef.current &&
+          lastFailedBatchEpochRef.current > copyOp.startBatchEpoch
+        ) {
+          copyOp.invalidated = true
+          return false
+        }
+        const pendingRefresh = inFlightRefreshPromiseRef.current ?? loadData()
+        try {
+          await pendingRefresh
+        } catch {
+          copyOp.invalidated = true
+          return false
+        }
+        if (hasUnreconciledBatch() && !inFlightRefreshPromiseRef.current) {
+          copyOp.invalidated = true
+          return false
+        }
       }
-      notify(isEn ? 'Copied to clipboard' : '已复制到剪贴板')
-      void apiFetch(`/api/transfers/${encodeURIComponent(item.id)}/ack`, { method: 'POST' }).catch(() => {})
+      return isCopyStillValidSync()
+    }
+
+    // If full text is inline AND no batch change is unreconciled, copy synchronously inside tap gesture;
+    // if a batch change is currently unreconciled, reconcile first so stale cached text is NEVER copied!
+    if (item.text_content !== null) {
+      try {
+        if (hasUnreconciledBatch()) {
+          if (!(await ensureCopyValidAsync())) {
+            return
+          }
+        }
+        const ok = await copyTextCrossContext(item.text_content, isCopyStillValidSync)
+        if (!ok) {
+          if (!copyOp.invalidated && !hasUnreconciledBatch()) {
+            notify(isEn ? 'Long-press the text above to copy manually' : '请长按上方文字手动复制')
+          }
+          return
+        }
+        if (!(await ensureCopyValidAsync())) {
+          return
+        }
+        notify(isEn ? 'Copied to clipboard' : '已复制到剪贴板')
+        void acknowledgeTransferSnapshot(copyOp).catch(() => {})
+      } finally {
+        if (pendingCopyOpRef.current === copyOp) {
+          pendingCopyOpRef.current = null
+        }
+      }
       return
     }
 
-    setCopyingId(item.id)
+    setCopyingId(copyOp.id)
     try {
-      const full = await fetchTransferFullText(item.id)
-      // Cache fetched text_content on item so second tap (if Safari requires sync gesture) succeeds immediately!
-      setOutboundItems(prev => prev.map(x => (x.id === item.id ? { ...x, text_content: full } : x)))
-      const ok = await copyTextCrossContext(full)
+      const full = await fetchTransferFullText(copyOp.id, copyOp)
+      // Wait for any concurrent `transfers_batch_changed` refresh AND verify snapshot before caching or copying!
+      if (!(await ensureCopyValidAsync())) {
+        return
+      }
+      // Cache fetched text_content strictly on matching snapshot so second tap succeeds synchronously!
+      commitOutboundItems(prev =>
+        prev.map(x => (isSameLiveSnapshot(x) ? { ...x, text_content: full } : x)),
+      )
+      const ok = await copyTextCrossContext(full, isCopyStillValidSync)
       if (!ok) {
-        notify(isEn ? 'Full text loaded — tap Copy once more' : '完整正文已加载，请再点一次「复制」')
+        if (await ensureCopyValidAsync()) {
+          notify(isEn ? 'Full text loaded — tap Copy once more' : '完整正文已加载，请再点一次「复制」')
+        }
+        return
+      }
+      if (!(await ensureCopyValidAsync())) {
         return
       }
       notify(isEn ? 'Copied full text' : '已复制完整文本')
-      void apiFetch(`/api/transfers/${encodeURIComponent(item.id)}/ack`, { method: 'POST' }).catch(() => {})
+      void acknowledgeTransferSnapshot(copyOp).catch(() => {})
     } catch (err) {
-      notify(formatError(err))
+      if (!copyOp.invalidated) {
+        notify(formatError(err))
+      }
     } finally {
-      setCopyingId(null)
+      if (pendingCopyOpRef.current === copyOp) {
+        pendingCopyOpRef.current = null
+      }
+      setCopyingId(curr => (curr === copyOp.id ? null : curr))
     }
   }
 
@@ -587,7 +982,8 @@ export function MobileDropApp() {
                   : '电脑上发送文件或文字后，这里会实时显示。'}
               </p>
             ) : (
-              outboundItems.map(item => {
+              <>
+              {outboundItems.map(item => {
                 const isTextLike = item.kind === 'text' || item.kind === 'code'
                 const previewSnippet = item.text_content ?? item.text_preview
                 return (
@@ -597,7 +993,12 @@ export function MobileDropApp() {
                       style={{ width: 38, height: 38, borderRadius: 8, marginTop: 2 }}
                     >
                       {item.kind === 'image' && item.has_preview ? (
-                        <img src={mediaUrl('', item.id, 'thumb')} alt="" loading="lazy" decoding="async" />
+                        <img
+                          src={mediaUrl('', item.id, 'thumb', false, previewVersionTag(item), item)}
+                          alt=""
+                          loading="lazy"
+                          decoding="async"
+                        />
                       ) : (
                         <Icon name={kindIconName(item.kind)} size={18} />
                       )}
@@ -628,7 +1029,7 @@ export function MobileDropApp() {
                       </button>
                     ) : (
                       <a
-                        href={mediaUrl('', item.id, 'raw', true)}
+                        href={mediaUrl('', item.id, 'raw', true, undefined, item)}
                         download={item.name}
                         className="btn btn-primary"
                         style={{ height: 40, padding: '0 14px', borderRadius: 9, textDecoration: 'none', flexShrink: 0 }}
@@ -639,7 +1040,27 @@ export function MobileDropApp() {
                     )}
                   </div>
                 )
-              })
+              })}
+              {outboundHasMore && (
+                <div style={{ textAlign: 'center', paddingTop: 10 }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={loadingMoreOutbound}
+                    style={{ height: 36, padding: '0 16px', fontSize: 13 }}
+                    onClick={() => void loadMoreOutbound()}
+                  >
+                    {loadingMoreOutbound
+                      ? isEn
+                        ? 'Loading…'
+                        : '加载中…'
+                      : isEn
+                        ? 'Show More'
+                        : '展开更多'}
+                  </button>
+                </div>
+              )}
+              </>
             )}
           </section>
         )}

@@ -10,7 +10,7 @@ pub mod webdav;
 pub mod win_shell;
 
 use db::{sha256_hex, Database};
-use models::{CapsulePayload, RuntimeInfo, TransferItem};
+use models::{CapsulePayload, RealtimeEvent, RuntimeInfo, TransferItem};
 use server::{AppState, AssetLookup, ServerController};
 use std::env;
 use std::path::{Path, PathBuf};
@@ -37,10 +37,36 @@ use winreg::RegKey;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_ENTRY: &str = "AirBridgeDesktop";
 
+#[derive(Default, Clone, Copy)]
+struct WindowDragGate {
+    doc_gen: u64,
+    max_seen_seq: u64,
+    canceled_up_to: u64,
+}
+
+static NEXT_DRAG_DOC_GEN: AtomicU64 = AtomicU64::new(1);
+
+type ActiveCapsuleNotice = Arc<std::sync::Mutex<Option<(u64, String, String, String)>>>;
+
+#[derive(serde::Serialize, Clone)]
+struct FocusTransferPayload {
+    id: String,
+    sha256: Option<String>,
+    created_at: Option<String>,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct CapsuleItemUpdatedPayload {
+    notice_id: u64,
+    item: TransferItem,
+}
+
 struct DesktopState {
     info: RuntimeInfo,
     app_state: AppState,
     capsule_seq: Arc<AtomicU64>,
+    active_capsule_notice: ActiveCapsuleNotice,
+    active_drags: Arc<std::sync::Mutex<std::collections::HashMap<String, WindowDragGate>>>,
     _instance_mutex: SendHandle,
 }
 
@@ -223,14 +249,14 @@ fn acquire_single_instance(
     }
 }
 
-fn focus_main_window(app: &AppHandle, open_transfer_id: Option<String>) {
+fn focus_main_window(app: &AppHandle, open_target: Option<FocusTransferPayload>) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
         let _ = w.emit("window-visibility", true);
-        if let Some(tid) = open_transfer_id {
-            let _ = w.emit("focus-transfer", tid);
+        if let Some(target) = open_target {
+            let _ = w.emit("focus-transfer", target);
         }
     }
 }
@@ -281,24 +307,86 @@ fn hide_to_tray(window: WebviewWindow) -> tauri::Result<()> {
     window.emit("window-visibility", false)
 }
 
+fn verify_expected_snapshot(
+    item: &TransferItem,
+    expected_sha256: Option<&str>,
+    expected_created_at: Option<&str>,
+) -> bool {
+    let clean_sha = expected_sha256.map(str::trim).filter(|s| !s.is_empty());
+    let clean_created = expected_created_at.map(str::trim).filter(|s| !s.is_empty());
+    match (clean_sha, clean_created) {
+        (None, None) => true,
+        (Some(exp_sha), Some(exp_created)) => {
+            db::constant_time_eq(&item.sha256, exp_sha) && item.created_at == exp_created
+        }
+        _ => false,
+    }
+}
+
 #[tauri::command]
 fn show_main_window(
     transfer_id: Option<String>,
     notice_id: Option<u64>,
+    expected_sha256: Option<String>,
+    expected_created_at: Option<String>,
     app: AppHandle,
     state: State<DesktopState>,
 ) {
-    hide_capsule_for_seq(&app, state.capsule_seq.clone(), notice_id);
-    focus_main_window(&app, transfer_id);
+    hide_capsule_for_seq(
+        &app,
+        state.capsule_seq.clone(),
+        state.active_capsule_notice.clone(),
+        notice_id,
+    );
+    let verified_target = transfer_id.and_then(|tid| {
+        let clean_sha = expected_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let clean_created = expected_created_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if clean_sha.is_none() && clean_created.is_none() {
+            return Some(FocusTransferPayload {
+                id: tid,
+                sha256: None,
+                created_at: None,
+            });
+        }
+        let Ok(Some(row)) = state.app_state.db.get_transfer_row_only(&tid) else {
+            return None;
+        };
+        if !verify_expected_snapshot(&row, expected_sha256.as_deref(), expected_created_at.as_deref()) {
+            return None;
+        }
+        Some(FocusTransferPayload {
+            id: tid,
+            sha256: Some(row.sha256),
+            created_at: Some(row.created_at),
+        })
+    });
+    focus_main_window(&app, verified_target);
 }
 
-fn hide_capsule_for_seq(app: &AppHandle, seq: Arc<AtomicU64>, notice_id: Option<u64>) {
+fn hide_capsule_for_seq(
+    app: &AppHandle,
+    seq: Arc<AtomicU64>,
+    active_notice: ActiveCapsuleNotice,
+    notice_id: Option<u64>,
+) {
     if let Some(id) = notice_id {
         if seq.load(Ordering::SeqCst) != id {
             return;
         }
     }
+    if let Ok(mut slot) = active_notice.lock() {
+        if slot
+            .as_ref()
+            .is_some_and(|(nid, _, _, _)| notice_id.is_none() || Some(*nid) == notice_id)
+        {
+            *slot = None;
+        }
+    }
     if let Some(cap) = app.get_webview_window("capsule") {
+        let _ = cap.emit("capsule-dismiss", notice_id);
         let _ = app.run_on_main_thread(move || {
             if let Some(id) = notice_id {
                 if seq.load(Ordering::SeqCst) != id {
@@ -320,7 +408,19 @@ fn present_capsule(notice_id: Option<u64>, app: AppHandle, state: State<DesktopS
             return;
         }
     }
+    let active_ok = state
+        .active_capsule_notice
+        .lock()
+        .ok()
+        .is_some_and(|g| match notice_id {
+            Some(id) => g.as_ref().is_some_and(|(nid, _, _, _)| *nid == id),
+            None => g.is_some(),
+        });
+    if !active_ok {
+        return;
+    }
     let seq = state.capsule_seq.clone();
+    let active_notice = state.active_capsule_notice.clone();
     let pos = state
         .app_state
         .db
@@ -334,6 +434,16 @@ fn present_capsule(notice_id: Option<u64>, app: AppHandle, state: State<DesktopS
                     return;
                 }
             }
+            let still_active = active_notice
+                .lock()
+                .ok()
+                .is_some_and(|g| match notice_id {
+                    Some(id) => g.as_ref().is_some_and(|(nid, _, _, _)| *nid == id),
+                    None => g.is_some(),
+                });
+            if !still_active {
+                return;
+            }
             if let Ok(hwnd) = cap.hwnd() {
                 win_shell::show_capsule_no_activate(hwnd.0 as isize, &pos);
             }
@@ -343,7 +453,12 @@ fn present_capsule(notice_id: Option<u64>, app: AppHandle, state: State<DesktopS
 
 #[tauri::command]
 fn dismiss_capsule(notice_id: Option<u64>, app: AppHandle, state: State<DesktopState>) {
-    hide_capsule_for_seq(&app, state.capsule_seq.clone(), notice_id);
+    hide_capsule_for_seq(
+        &app,
+        state.capsule_seq.clone(),
+        state.active_capsule_notice.clone(),
+        notice_id,
+    );
 }
 
 #[tauri::command]
@@ -357,30 +472,150 @@ fn start_window_drag(window: WebviewWindow) -> tauri::Result<()> {
 }
 
 #[tauri::command]
-fn start_native_file_drag(
+fn register_drag_session(window: WebviewWindow, state: State<DesktopState>) -> u64 {
+    let doc_gen = NEXT_DRAG_DOC_GEN.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut map) = state.active_drags.lock() {
+        let gate = map.entry(window.label().to_string()).or_default();
+        gate.doc_gen = doc_gen;
+        gate.max_seen_seq = 0;
+        gate.canceled_up_to = 0;
+    }
+    doc_gen
+}
+
+#[tauri::command]
+fn cancel_native_file_drag(
+    doc_gen: Option<u64>,
+    drag_seq: Option<u64>,
+    window: WebviewWindow,
+    state: State<DesktopState>,
+) {
+    let label = window.label();
+    if let Ok(mut map) = state.active_drags.lock() {
+        let gate = map.entry(label.to_string()).or_default();
+        let Some(dg) = doc_gen.filter(|&g| g > 0) else {
+            return;
+        };
+        if dg < gate.doc_gen {
+            return;
+        }
+        if dg > gate.doc_gen {
+            gate.doc_gen = dg;
+            gate.max_seen_seq = 0;
+            gate.canceled_up_to = 0;
+        }
+        match drag_seq {
+            Some(seq) => {
+                gate.max_seen_seq = gate.max_seen_seq.max(seq);
+                gate.canceled_up_to = gate.canceled_up_to.max(seq);
+            }
+            None => {
+                gate.canceled_up_to = gate.max_seen_seq;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn start_native_file_drag(
     transfer_id: String,
+    doc_gen: Option<u64>,
+    drag_seq: Option<u64>,
+    expected_sha256: Option<String>,
+    expected_created_at: Option<String>,
     window: WebviewWindow,
     app: AppHandle,
-    state: State<DesktopState>,
+    state: State<'_, DesktopState>,
 ) -> Result<(), String> {
+    let Some(dg) = doc_gen.filter(|&g| g > 0) else {
+        return Err("无效的拖拽会话代次".to_string());
+    };
+    let Some(seq) = drag_seq.filter(|&s| s > 0) else {
+        return Err("无效的拖拽手势序号".to_string());
+    };
+    let label = window.label().to_string();
+    {
+        let mut map = state.active_drags.lock().map_err(|_| "拖拽状态锁异常".to_string())?;
+        let gate = map.entry(label.clone()).or_default();
+        if dg < gate.doc_gen {
+            return Ok(());
+        }
+        if dg > gate.doc_gen {
+            gate.doc_gen = dg;
+            gate.max_seen_seq = seq;
+            gate.canceled_up_to = 0;
+        } else {
+            if seq <= gate.canceled_up_to || seq < gate.max_seen_seq {
+                return Ok(());
+            }
+            gate.max_seen_seq = seq;
+        }
+    }
+
     let item = state
         .app_state
         .db
-        .get_transfer(&transfer_id)?
+        .get_transfer_row_only(&transfer_id)?
         .ok_or_else(|| "文件记录不存在".to_string())?;
-    let drag_file = win_shell::ensure_clean_named_file(&item, &state.app_state.engine.staging_dir())?;
-    let hwnd = window_hwnd_isize(&window);
-
-    app.run_on_main_thread(move || {
-        let _ = win_shell::perform_native_file_drag(hwnd, &drag_file);
+    if !verify_expected_snapshot(&item, expected_sha256.as_deref(), expected_created_at.as_deref()) {
+        return Ok(());
+    }
+    let staging = state.app_state.engine.staging_dir();
+    let drag_file = tokio::task::spawn_blocking(move || {
+        win_shell::ensure_clean_named_file(&item, &staging)
     })
-    .map_err(|e| format!("启动原生拖拽失败：{e}"))
+    .await
+    .map_err(|e| format!("准备拖拽文件任务异常：{e}"))??;
+
+    let hwnd = window_hwnd_isize(&window);
+    let still_this_gesture = state
+        .active_drags
+        .lock()
+        .map(|map| {
+            map.get(&label)
+                .is_some_and(|g| g.doc_gen == dg && g.max_seen_seq == seq && g.canceled_up_to < seq)
+        })
+        .unwrap_or(false);
+    if !still_this_gesture || !win_shell::is_primary_mouse_drag_active(hwnd) {
+        return Ok(());
+    }
+
+    let active_drags = state.active_drags.clone();
+    let (decided_tx, decided_rx) = tokio::sync::oneshot::channel::<()>();
+    app.run_on_main_thread(move || {
+        let valid = active_drags
+            .lock()
+            .ok()
+            .is_some_and(|mut map| {
+                if let Some(gate) = map.get_mut(&label) {
+                    if gate.doc_gen == dg && gate.max_seen_seq == seq && gate.canceled_up_to < seq {
+                        gate.canceled_up_to = seq;
+                        return true;
+                    }
+                }
+                false
+            });
+        let should_enter_ole = valid && win_shell::is_primary_mouse_drag_active(hwnd);
+        // Signal IPC completion ONLY after the UI thread has atomically claimed or rejected the gesture
+        // so frontend `finally` never unhooks `pointerup` before this decision!
+        let _ = decided_tx.send(());
+        if should_enter_ole {
+            let _ = win_shell::perform_native_file_drag(hwnd, &drag_file);
+        }
+    })
+    .map_err(|e| format!("启动原生拖拽失败：{e}"))?;
+
+    let _ = decided_rx.await;
+    Ok(())
 }
 
 #[tauri::command]
 async fn copy_transfer_to_clipboard(
     transfer_id: String,
     mode: Option<String>,
+    expected_sha256: Option<String>,
+    expected_created_at: Option<String>,
     window: WebviewWindow,
     state: State<'_, DesktopState>,
 ) -> Result<String, String> {
@@ -401,6 +636,13 @@ async fn copy_transfer_to_clipboard(
                 "文件记录不存在".to_string()
             }
         })?;
+    if !verify_expected_snapshot(&item, expected_sha256.as_deref(), expected_created_at.as_deref()) {
+        return Err(if is_en {
+            "Transfer content changed — please retry copy".to_string()
+        } else {
+            "记录内容已更新，请重新复制".to_string()
+        });
+    }
     let preview_png = state.app_state.engine.preview_path_for(&item.sha256);
     let staging = state.app_state.engine.staging_dir();
     let hwnd = window_hwnd_isize(&window);
@@ -426,12 +668,20 @@ async fn copy_transfer_to_clipboard(
 }
 
 #[tauri::command]
-fn reveal_transfer_in_explorer(transfer_id: String, state: State<DesktopState>) -> Result<(), String> {
+fn reveal_transfer_in_explorer(
+    transfer_id: String,
+    expected_sha256: Option<String>,
+    expected_created_at: Option<String>,
+    state: State<DesktopState>,
+) -> Result<(), String> {
     let item = state
         .app_state
         .db
-        .get_transfer(&transfer_id)?
+        .get_transfer_row_only(&transfer_id)?
         .ok_or_else(|| "文件记录不存在".to_string())?;
+    if !verify_expected_snapshot(&item, expected_sha256.as_deref(), expected_created_at.as_deref()) {
+        return Err("记录内容已更新，请刷新后重试".to_string());
+    }
     let target = item
         .exported_path
         .as_deref()
@@ -442,14 +692,27 @@ fn reveal_transfer_in_explorer(transfer_id: String, state: State<DesktopState>) 
 }
 
 #[tauri::command]
-fn open_transfer_default(transfer_id: String, state: State<DesktopState>) -> Result<(), String> {
+async fn open_transfer_default(
+    transfer_id: String,
+    expected_sha256: Option<String>,
+    expected_created_at: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
     let item = state
         .app_state
         .db
-        .get_transfer(&transfer_id)?
+        .get_transfer_row_only(&transfer_id)?
         .ok_or_else(|| "文件记录不存在".to_string())?;
-    let target = win_shell::ensure_clean_named_file(&item, &state.app_state.engine.staging_dir())?;
-    win_shell::open_with_default_app(&target)
+    if !verify_expected_snapshot(&item, expected_sha256.as_deref(), expected_created_at.as_deref()) {
+        return Err("记录内容已更新，请刷新后重试".to_string());
+    }
+    let staging = state.app_state.engine.staging_dir();
+    tokio::task::spawn_blocking(move || {
+        let target = win_shell::ensure_clean_named_file(&item, &staging)?;
+        win_shell::open_with_default_app(&target)
+    })
+    .await
+    .map_err(|e| format!("打开文件任务异常：{e}"))?
 }
 
 #[tauri::command]
@@ -661,28 +924,199 @@ pub fn run() {
         Database::open(&data_dir, &default_save_dir).expect("无法初始化本地 AirBridge 数据库"),
     );
     let initial_settings = db.get_settings().expect("无法读取应用设置");
-    let _ = std::fs::create_dir_all(&initial_settings.save_dir);
+    if initial_settings.auto_save_files && !initial_settings.save_dir.trim().is_empty() {
+        let save_dir_bg = initial_settings.save_dir.clone();
+        std::thread::spawn(move || {
+            let _ = std::fs::create_dir_all(save_dir_bg);
+        });
+    }
 
     let (events_tx, _) = broadcast::channel(256);
     let instance_token = Uuid::new_v4().to_string();
     let mdns_host = mdns::default_mdns_hostname();
     let controller = Arc::new(ServerController::new());
     let capsule_seq = Arc::new(AtomicU64::new(0));
+    let active_capsule_notice: ActiveCapsuleNotice = Arc::new(std::sync::Mutex::new(None));
 
     tauri::Builder::default()
         .setup(move |app| {
             let handle = app.handle().clone();
+
+            // Forward late `TransferUpdated` (e.g. trailing/repaired sidecar `has_preview: false -> true`)
+            // to the visible capsule notification ONLY when `(id, sha256, created_at)` matches the active notice!
+            let mut cap_events_rx = events_tx.subscribe();
+            let handle_for_cap_events = handle.clone();
+            let active_for_cap_events = active_capsule_notice.clone();
+            let seq_for_cap_events = capsule_seq.clone();
+            let db_for_cap_events = db.clone();
+            tokio_rt().spawn(async move {
+                loop {
+                    match cap_events_rx.recv().await {
+                        Ok(RealtimeEvent::TransferUpdated(updated)) => {
+                            let matched_nid = {
+                                let guard = active_for_cap_events
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                match *guard {
+                                    Some((nid, ref cid, ref csha, ref ccreated))
+                                        if cid == &updated.id
+                                            && csha == &updated.sha256
+                                            && ccreated == &updated.created_at =>
+                                    {
+                                        Some(nid)
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some(nid) = matched_nid {
+                                if updated.archived_at.is_some() {
+                                    hide_capsule_for_seq(
+                                        &handle_for_cap_events,
+                                        seq_for_cap_events.clone(),
+                                        active_for_cap_events.clone(),
+                                        Some(nid),
+                                    );
+                                } else if let Some(cap) =
+                                    handle_for_cap_events.get_webview_window("capsule")
+                                {
+                                    let _ = cap.emit(
+                                        "capsule-item-updated",
+                                        CapsuleItemUpdatedPayload {
+                                            notice_id: nid,
+                                            item: updated,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        Ok(RealtimeEvent::TransferDeleted {
+                            id,
+                            sha256,
+                            created_at,
+                        }) => {
+                            let matched_nid = {
+                                let guard = active_for_cap_events
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                match *guard {
+                                    Some((nid, ref cid, ref csha, ref ccreated))
+                                        if cid == &id
+                                            && csha == &sha256
+                                            && ccreated == &created_at =>
+                                    {
+                                        Some(nid)
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some(nid) = matched_nid {
+                                hide_capsule_for_seq(
+                                    &handle_for_cap_events,
+                                    seq_for_cap_events.clone(),
+                                    active_for_cap_events.clone(),
+                                    Some(nid),
+                                );
+                            }
+                        }
+                        Ok(RealtimeEvent::TransfersBatchChanged) => {
+                            let stale_nid = {
+                                let guard = active_for_cap_events
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                guard.clone().and_then(|(nid, cid, csha, ccreated)| {
+                                    (!db_for_cap_events.is_transfer_snapshot_active(
+                                        &cid, &csha, &ccreated, "inbound",
+                                    ))
+                                    .then_some(nid)
+                                })
+                            };
+                            if let Some(nid) = stale_nid {
+                                hide_capsule_for_seq(
+                                    &handle_for_cap_events,
+                                    seq_for_cap_events.clone(),
+                                    active_for_cap_events.clone(),
+                                    Some(nid),
+                                );
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            // Reconcile active capsule notice once from SQLite after broadcast lag!
+                            let snap = active_for_cap_events
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some((nid, cid, csha, ccreated)) = snap {
+                                match db_for_cap_events.get_transfer_row_only(&cid) {
+                                    Ok(Some(row))
+                                        if row.sha256 == csha
+                                            && row.created_at == ccreated
+                                            && row.archived_at.is_none() =>
+                                    {
+                                        if let Some(cap) =
+                                            handle_for_cap_events.get_webview_window("capsule")
+                                        {
+                                            let _ = cap.emit(
+                                                "capsule-item-updated",
+                                                CapsuleItemUpdatedPayload {
+                                                    notice_id: nid,
+                                                    item: row,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    Ok(_) => {
+                                        hide_capsule_for_seq(
+                                            &handle_for_cap_events,
+                                            seq_for_cap_events.clone(),
+                                            active_for_cap_events.clone(),
+                                            Some(nid),
+                                        );
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
 
             // Build inbound hook (serialized HWND clipboard + accurate Capsule notification!)
             let db_for_hook = db.clone();
             let handle_for_hook = handle.clone();
             let data_for_hook = data_dir.clone();
             let seq_for_hook = capsule_seq.clone();
+            let active_for_hook = active_capsule_notice.clone();
             let inbound_hook = Arc::new(move |item: TransferItem| {
+                if !db_for_hook.is_transfer_snapshot_active(
+                    &item.id,
+                    &item.sha256,
+                    &item.created_at,
+                    "inbound",
+                ) {
+                    return;
+                }
                 let Ok(settings) = db_for_hook.get_settings() else {
                     return;
                 };
                 let _ = handle_for_hook.emit("inbound-arrived", item.clone());
+
+                let reserved_notice_id = if settings.capsule_banner {
+                    // Allocate monotonic `notice_id` AND update `active_capsule_notice` atomically under the SAME mutex
+                    // so two concurrent arrivals can NEVER write an older `notice_id` over a newer one!
+                    let mut guard = active_for_hook.lock().unwrap_or_else(|e| e.into_inner());
+                    let nid = seq_for_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                    *guard = Some((
+                        nid,
+                        item.id.clone(),
+                        item.sha256.clone(),
+                        item.created_at.clone(),
+                    ));
+                    Some(nid)
+                } else {
+                    None
+                };
 
                 let preview_png = data_for_hook
                     .join("previews")
@@ -690,8 +1124,24 @@ pub fn run() {
                 let staging = data_for_hook.join("staging");
                 let h_inner = handle_for_hook.clone();
                 let seq_inner = seq_for_hook.clone();
+                let db_inner = db_for_hook.clone();
+                let active_inner = active_for_hook.clone();
 
                 std::thread::spawn(move || {
+                    if !db_inner.is_transfer_snapshot_active(
+                        &item.id,
+                        &item.sha256,
+                        &item.created_at,
+                        "inbound",
+                    ) {
+                        if let Some(notice_id) = reserved_notice_id {
+                            let mut guard = active_inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.as_ref().map(|(nid, _, _, _)| *nid) == Some(notice_id) {
+                                *guard = None;
+                            }
+                        }
+                        return;
+                    }
                     let main_hwnd = h_inner
                         .get_webview_window("main")
                         .and_then(|w| w.hwnd().ok())
@@ -712,12 +1162,41 @@ pub fn run() {
                         false
                     };
 
-                    if settings.capsule_banner {
+                    if let Some(notice_id) = reserved_notice_id {
+                        if seq_inner.load(Ordering::SeqCst) != notice_id {
+                            return;
+                        }
                         if let Some(cap) = h_inner.get_webview_window("capsule") {
-                            let notice_id = seq_inner.fetch_add(1, Ordering::SeqCst) + 1;
+                            // Serialize DB freshness check + `capsule-show` emit under `active_capsule_notice`
+                            // so a concurrent `TransferUpdated` either lands in SQLite BEFORE `capsule-show`
+                            // OR emits `capsule-item-updated` strictly AFTER `capsule-show`, and a concurrent delete
+                            // suppresses `capsule-show` cleanly!
+                            let mut guard = active_inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.as_ref().map(|(nid, _, _, _)| *nid) != Some(notice_id) {
+                                return;
+                            }
+                            let mut fresh_item = item;
+                            match db_inner.get_transfer_row_only(&fresh_item.id) {
+                                Ok(Some(row))
+                                    if row.sha256 == fresh_item.sha256
+                                        && row.created_at == fresh_item.created_at
+                                        && row.archived_at.is_none() =>
+                                {
+                                    fresh_item.has_preview = row.has_preview;
+                                    fresh_item.image_width = row.image_width;
+                                    fresh_item.image_height = row.image_height;
+                                    fresh_item.name = row.name;
+                                    fresh_item.rotation_deg = row.rotation_deg;
+                                }
+                                Ok(_) => {
+                                    *guard = None;
+                                    return;
+                                }
+                                Err(_) => {}
+                            }
                             let payload = CapsulePayload {
                                 notice_id,
-                                item,
+                                item: fresh_item,
                                 theme_mode: settings.theme_mode,
                                 palette: settings.palette,
                                 language: settings.language,
@@ -730,25 +1209,56 @@ pub fn run() {
                 });
             });
 
-            let engine = Arc::new(TransferEngine::new(
+            let engine = Arc::new(TransferEngine::new_with_runtime(
                 db.clone(),
                 events_tx.clone(),
                 Some(inbound_hook),
+                Some(tokio_rt().handle().clone()),
             ));
             let engine_for_boot = engine.clone();
             tokio_rt().spawn(async move {
                 engine_for_boot.sync_outbound_mirrors().await;
             });
 
-            // Wire Tauri embedded asset resolver so packaged .exe serves /drop PWA with zero external files!
+            // Wire Tauri embedded asset resolver using exact key membership (`AssetResolver::iter`)
+            // so missing `.gz` or missing `/assets/chunk-*.js` NEVER trigger Tauri's `index.html` SPA fallback,
+            // and `cargo tauri dev` (empty embedded set) falls through cleanly to `frontend_dist`.
             let resolver_handle = handle.clone();
-            let asset_lookup: AssetLookup = Arc::new(move |key: &str| {
-                let clean = key.trim_start_matches('/');
+            let exact_asset_keys: Arc<std::collections::HashSet<String>> = Arc::new(
                 resolver_handle
                     .asset_resolver()
-                    .get(clean.to_string())
-                    .map(|asset| (asset.bytes, asset.mime_type))
-            });
+                    .iter()
+                    .map(|(k, _)| k.trim_start_matches('/').to_string())
+                    .collect(),
+            );
+            let asset_lookup: Option<AssetLookup> = if exact_asset_keys.is_empty() {
+                None
+            } else {
+                Some(Arc::new(move |key: &str| {
+                    let clean = key.trim_start_matches('/');
+                    if !exact_asset_keys.contains(clean) {
+                        return None;
+                    }
+                    resolver_handle
+                        .asset_resolver()
+                        .get(clean.to_string())
+                        .map(|asset| {
+                            let mime = if clean.ends_with(".webmanifest") {
+                                "application/manifest+json".to_string()
+                            } else if !clean.ends_with(".html")
+                                && asset.mime_type.starts_with("text/html")
+                            {
+                                mime_guess::from_path(clean)
+                                    .first_or_octet_stream()
+                                    .essence_str()
+                                    .to_string()
+                            } else {
+                                asset.mime_type
+                            };
+                            (asset.bytes, mime)
+                        })
+                }))
+            };
 
             let logger = Arc::new(reqlog::RequestLogger::new(&data_dir));
             let app_state = AppState {
@@ -758,7 +1268,7 @@ pub fn run() {
                 instance_token: instance_token.clone(),
                 mdns_host: mdns_host.clone(),
                 frontend_dist,
-                asset_lookup: Some(asset_lookup),
+                asset_lookup,
                 controller: controller.clone(),
                 logger,
             };
@@ -793,6 +1303,8 @@ pub fn run() {
                 info: runtime_info,
                 app_state,
                 capsule_seq,
+                active_capsule_notice,
+                active_drags: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 _instance_mutex: instance_mutex,
             });
 
@@ -882,6 +1394,15 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
+                if let Some(st) = window.app_handle().try_state::<DesktopState>() {
+                    if let Ok(mut map) = st.active_drags.lock() {
+                        if let Some(gate) = map.get_mut(window.label()) {
+                            gate.canceled_up_to = gate.max_seen_seq;
+                        }
+                    }
+                }
+            }
             if window.label() == "main" {
                 match event {
                     WindowEvent::CloseRequested { api, .. } => {
@@ -921,7 +1442,9 @@ pub fn run() {
             dismiss_capsule,
             quit_app,
             start_window_drag,
+            register_drag_session,
             start_native_file_drag,
+            cancel_native_file_drag,
             copy_transfer_to_clipboard,
             reveal_transfer_in_explorer,
             open_transfer_default,

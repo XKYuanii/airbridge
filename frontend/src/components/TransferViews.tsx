@@ -3,6 +3,7 @@ import {
   formatBytes,
   formatRelativeTime,
   mediaUrl,
+  previewVersionTag,
   type TransferItem,
 } from '../api'
 import { isTauriDesktop, startNativeFileDrag } from '../desktop'
@@ -164,7 +165,7 @@ const GridTileCard = memo(function GridTileCard({
 
         {showImg ? (
           <img
-            src={mediaUrl(baseUrl, item.id, 'thumb')}
+            src={mediaUrl(baseUrl, item.id, 'thumb', false, previewVersionTag(item), item)}
             alt={item.name}
             loading="lazy"
             decoding="async"
@@ -238,6 +239,9 @@ interface ListRowItemProps {
   selected: boolean
   isTabStop: boolean
   isLastRow: boolean
+  id?: string
+  offsetY?: number
+  ariaRowIndex?: number
   kbdFocused: boolean
   multiActive: boolean
   showListCheckColumn: boolean
@@ -251,6 +255,9 @@ const ListRowItem = memo(function ListRowItem({
   selected,
   isTabStop,
   isLastRow,
+  id,
+  offsetY,
+  ariaRowIndex,
   kbdFocused,
   multiActive,
   showListCheckColumn,
@@ -266,10 +273,13 @@ const ListRowItem = memo(function ListRowItem({
 
   return (
     <tr
+      id={id}
       data-transfer-id={item.id}
       tabIndex={isTabStop ? 0 : -1}
       aria-selected={selected}
+      aria-rowindex={ariaRowIndex}
       className={`finder-row${selected ? ' selected' : ''}${isLastRow ? ' last-row' : ''}`}
+      style={offsetY !== undefined ? { transform: `translate3d(0, ${offsetY}px, 0)` } : undefined}
       onPointerEnter={() => setHoveredItemId(item.id)}
       onPointerLeave={() => setHoveredItemId(curr => (curr === item.id ? null : curr))}
       onFocus={() => handlers.onItemFocus(item.id)}
@@ -296,7 +306,7 @@ const ListRowItem = memo(function ListRowItem({
           <div className="row-mini-thumb">
             {showImg ? (
               <img
-                src={mediaUrl(baseUrl, item.id, 'thumb')}
+                src={mediaUrl(baseUrl, item.id, 'thumb', false, previewVersionTag(item), item)}
                 alt=""
                 width={30}
                 height={30}
@@ -434,9 +444,19 @@ export const TransferViews = memo(function TransferViews({
   const ctxMenuRef = useRef<HTMLDivElement | null>(null)
   const ctxTriggerIdRef = useRef<string | null>(null)
   const pointerFocusGuardRef = useRef(false)
+  const suppressBlurClearRef = useRef(false)
+  const parkedOffscreenFocusRef = useRef(false)
+  const logicalFocusedIdRef = useRef<string | null>(null)
   const measuredStateRef = useRef({ listDone: false, gridDone: false, lastWidth: 0 })
   const ctxPresence = useAnimatedPresence(ctxOpen, 95)
-  const dragRef = useRef<{ id: string; kind: string; x: number; y: number } | null>(null)
+  const dragRef = useRef<{
+    id: string
+    sha256: string
+    created_at: string
+    kind: string
+    x: number
+    y: number
+  } | null>(null)
 
   const latestPropsRef = useRef({
     selectionMode,
@@ -474,12 +494,13 @@ export const TransferViews = memo(function TransferViews({
     if (!scroller) return
 
     let rafId: number | null = null
+    let cachedHeight = scroller.clientHeight || 600
     const stride = viewMode === 'grid' ? Math.max(140, gridPitch * 2) : Math.max(192, listPitch * 6)
 
     const updateViewport = () => {
       rafId = null
       const nextTop = scroller.scrollTop
-      const nextH = scroller.clientHeight || 600
+      const nextH = cachedHeight
       setViewport(prev => {
         if (prev.height !== nextH) return { scrollTop: nextTop, height: nextH }
         if ((nextTop <= 2) !== (prev.scrollTop <= 2)) return { scrollTop: nextTop, height: nextH }
@@ -499,7 +520,11 @@ export const TransferViews = memo(function TransferViews({
 
     let ro: ResizeObserver | null = null
     if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(updateViewport)
+      ro = new ResizeObserver(entries => {
+        const cr = entries[0]?.contentRect
+        cachedHeight = (cr && cr.height > 0 ? Math.round(cr.height) : scroller.clientHeight) || 600
+        updateViewport()
+      })
       ro.observe(scroller)
     }
     return () => {
@@ -531,13 +556,7 @@ export const TransferViews = memo(function TransferViews({
         (!measuredStateRef.current.listDone || forceByResize || widthChanged)
       ) {
         const rows = tbodyRef.current.querySelectorAll<HTMLElement>('tr.finder-row')
-        if (rows.length >= 2) {
-          const diff = rows[1].getBoundingClientRect().top - rows[0].getBoundingClientRect().top
-          if (diff >= 32 && diff <= 96) {
-            nextList = Math.round(diff)
-            measuredStateRef.current.listDone = true
-          }
-        } else if (rows.length === 1) {
+        if (rows.length >= 1) {
           const h = rows[0].getBoundingClientRect().height
           if (h >= 32 && h <= 96) {
             nextList = Math.round(h)
@@ -642,12 +661,20 @@ export const TransferViews = memo(function TransferViews({
         selectFn(item.id, { toggle, range })
 
         pointerFocusGuardRef.current = true
+        logicalFocusedIdRef.current = item.id
         setKbdFocusedId(prev => (prev === null ? null : null))
         e.currentTarget.focus({ preventScroll: true })
         pointerFocusGuardRef.current = false
 
         if (!selMode && !toggle && !range && isTauriDesktop()) {
-          dragRef.current = { id: item.id, kind: item.kind, x: e.clientX, y: e.clientY }
+          dragRef.current = {
+            id: item.id,
+            sha256: item.sha256,
+            created_at: item.created_at,
+            kind: item.kind,
+            x: e.clientX,
+            y: e.clientY,
+          }
           const onWinMove = (ev: PointerEvent) => {
             if ((ev.buttons & 1) === 0 || !dragRef.current) {
               cleanupDrag()
@@ -655,8 +682,12 @@ export const TransferViews = memo(function TransferViews({
             }
             if (Math.hypot(ev.clientX - dragRef.current.x, ev.clientY - dragRef.current.y) >= 6) {
               const targetId = dragRef.current.id
+              const targetSnap = {
+                sha256: dragRef.current.sha256,
+                created_at: dragRef.current.created_at,
+              }
               cleanupDrag()
-              void startNativeFileDrag(targetId)
+              void startNativeFileDrag(targetId, targetSnap)
             }
           }
           const cleanupDrag = () => {
@@ -687,6 +718,8 @@ export const TransferViews = memo(function TransferViews({
         setCtxOpen(true)
       },
       onItemFocus: id => {
+        logicalFocusedIdRef.current = id
+        parkedOffscreenFocusRef.current = false
         if (!pointerFocusGuardRef.current) {
           setKbdFocusedId(id)
         }
@@ -694,6 +727,17 @@ export const TransferViews = memo(function TransferViews({
       onItemBlur: (e, id) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
           setKbdFocusedId(curr => (curr === id ? null : curr))
+          if (!suppressBlurClearRef.current) {
+            const rel = e.relatedTarget as HTMLElement | null
+            if (!rel || !rel.closest('[data-transfer-id]')) {
+              // Moving focus to context menu, load-more button, outside views, or body clears row-focus ownership
+              // so slot pooling NEVER steals focus back from menus or buttons!
+              parkedOffscreenFocusRef.current = false
+              if (!rel?.closest('.ctx-menu')) {
+                logicalFocusedIdRef.current = null
+              }
+            }
+          }
         }
       },
       onCheckToggle: (e, id) => {
@@ -767,7 +811,7 @@ export const TransferViews = memo(function TransferViews({
   let visEndIdx = items.length
 
   if (useWindowing && viewMode === 'list') {
-    const overscan = 12
+    const overscan = 10
     const totalHeight = items.length * listPitch
     const clampedTop = Math.min(viewport.scrollTop, Math.max(0, totalHeight - viewport.height))
     visFirstIdx = Math.min(
@@ -778,14 +822,12 @@ export const TransferViews = memo(function TransferViews({
       visFirstIdx + 1,
       Math.min(items.length, Math.ceil((clampedTop + viewport.height - 4) / listPitch)),
     )
-    listEnd = Math.max(
-      1,
-      Math.min(items.length, Math.ceil((clampedTop + viewport.height) / listPitch) + overscan),
-    )
+    const winLen = Math.min(items.length, Math.ceil(viewport.height / listPitch) + overscan * 2)
     listStart = Math.min(
       Math.max(0, Math.floor(clampedTop / listPitch) - overscan),
-      Math.max(0, listEnd - 1),
+      Math.max(0, items.length - winLen),
     )
+    listEnd = listStart + winLen
     listTopPad = listStart * listPitch
     listBottomPad = Math.max(0, (items.length - listEnd) * listPitch)
   }
@@ -828,6 +870,81 @@ export const TransferViews = memo(function TransferViews({
   const renderedItems =
     viewMode === 'grid' ? items.slice(gridStart, gridEnd) : items.slice(listStart, listEnd)
 
+  // Zero-DOM-churn slot pooling with surgical focus handoff:
+  // - Never touches focus when activeElement is inside `.ctx-menu`, `.load-more-row`, or any non-row control!
+  // - Only intervenes when: (a) a currently focused row/descendant (`activeRowEl !== null`) was just recycled to a
+  //   different `data-transfer-id`, OR (b) this effect previously parked an offscreen row (`parkedOffscreenFocusRef`)
+  //   and `activeElement` is still `document.body`.
+  useLayoutEffect(() => {
+    const active = document.activeElement as HTMLElement | null
+    const activeRowEl = active?.closest<HTMLElement>('.transfer-views-root [data-transfer-id]') ?? null
+    const activeTransferId = activeRowEl?.getAttribute('data-transfer-id') ?? null
+
+    let lid = logicalFocusedIdRef.current
+    if (lid && !items.some(i => i.id === lid)) {
+      const replacement =
+        primarySelectedId && items.some(i => i.id === primarySelectedId) ? primarySelectedId : null
+      lid = replacement
+      logicalFocusedIdRef.current = lid
+      if (!lid) {
+        parkedOffscreenFocusRef.current = false
+        if (activeRowEl) {
+          // Focused row was deleted with no selected replacement: release focus from the recycled pooled slot
+          // without disturbing `.ctx-menu` or non-row controls!
+          suppressBlurClearRef.current = true
+          try {
+            setKbdFocusedId(null)
+            active?.blur()
+          } finally {
+            suppressBlurClearRef.current = false
+          }
+        }
+        return
+      }
+    }
+    if (!lid) return
+
+    if (activeRowEl) {
+      if (activeTransferId === lid) {
+        parkedOffscreenFocusRef.current = false
+        return
+      }
+      // This specific focused row/descendant slot was just recycled to another record!
+      const targetEl = document.querySelector<HTMLElement>(
+        `.transfer-views-root [data-transfer-id="${CSS.escape(lid)}"]`,
+      )
+      suppressBlurClearRef.current = true
+      try {
+        if (targetEl) {
+          parkedOffscreenFocusRef.current = false
+          targetEl.focus({ preventScroll: true })
+        } else {
+          // Blur the actual focused element (whether the row itself or a child action/check button)
+          parkedOffscreenFocusRef.current = true
+          active?.blur()
+        }
+      } finally {
+        suppressBlurClearRef.current = false
+      }
+      return
+    }
+
+    if (parkedOffscreenFocusRef.current && (active === document.body || active === null)) {
+      const targetEl = document.querySelector<HTMLElement>(
+        `.transfer-views-root [data-transfer-id="${CSS.escape(lid)}"]`,
+      )
+      if (targetEl) {
+        suppressBlurClearRef.current = true
+        try {
+          parkedOffscreenFocusRef.current = false
+          targetEl.focus({ preventScroll: true })
+        } finally {
+          suppressBlurClearRef.current = false
+        }
+      }
+    }
+  }, [items, primarySelectedId, renderedItems, viewMode])
+
   // Choose Tab stop strictly from items intersecting the VISIBLE scroll viewport (never offscreen overscan rows!)
   const viewportVisibleSlice = items.slice(visFirstIdx, visEndIdx)
   const effectiveTabStopId = viewportVisibleSlice.some(i => i.id === preferredTabStopId)
@@ -855,9 +972,9 @@ export const TransferViews = memo(function TransferViews({
                 willChange: 'transform',
               }}
             >
-              {renderedItems.map((item, idx) => (
+              {renderedItems.map((item, slotIdx) => (
                 <GridTileCard
-                  key={idx}
+                  key={slotIdx}
                   item={item}
                   lang={lang}
                   selected={selectedIds.has(item.id)}
@@ -923,32 +1040,45 @@ export const TransferViews = memo(function TransferViews({
           </table>
           <div className="virtual-list-stage" style={{ height: totalListHeight }}>
             <table
-              className="finder-table"
+              className={`finder-table virtual-body-table${showListCheckColumn ? ' has-check' : ''}`}
               role="grid"
+              aria-rowcount={items.length}
               aria-label={t.viewList}
-              style={{
-                transform: `translate3d(0, ${listTopPad}px, 0)`,
-                willChange: 'transform',
-              }}
             >
               {colGroup}
-              <tbody ref={tbodyRef}>
-                {renderedItems.map((item, idx) => (
-                  <ListRowItem
-                    key={idx}
-                    item={item}
-                    lang={lang}
-                    selected={selectedIds.has(item.id)}
-                    isTabStop={item.id === effectiveTabStopId}
-                    isLastRow={listStart + idx === lastOverallIdx}
-                    kbdFocused={kbdFocusedId === item.id}
-                    multiActive={multiActive}
-                    showListCheckColumn={showListCheckColumn}
-                    baseUrl={baseUrl}
-                    handlers={rowHandlers}
-                  />
-                ))}
-              </tbody>
+              {(() => {
+                const poolLen = renderedItems.length
+                const slots = new Array<{ item: TransferItem; absIdx: number }>(poolLen)
+                const orderedIds = new Array<string>(poolLen)
+                for (let i = 0; i < poolLen; i++) {
+                  const absIdx = listStart + i
+                  const slotIdx = absIdx % poolLen
+                  slots[slotIdx] = { item: renderedItems[i], absIdx }
+                  orderedIds[i] = `ab-slot-${slotIdx}`
+                }
+                return (
+                  <tbody ref={tbodyRef} aria-owns={orderedIds.join(' ')}>
+                    {slots.map((slot, slotIdx) => (
+                      <ListRowItem
+                        key={slotIdx}
+                        id={`ab-slot-${slotIdx}`}
+                        item={slot.item}
+                        lang={lang}
+                        selected={selectedIds.has(slot.item.id)}
+                        isTabStop={slot.item.id === effectiveTabStopId}
+                        isLastRow={slot.absIdx === lastOverallIdx}
+                        offsetY={slot.absIdx * listPitch}
+                        ariaRowIndex={slot.absIdx + 1}
+                        kbdFocused={kbdFocusedId === slot.item.id}
+                        multiActive={multiActive}
+                        showListCheckColumn={showListCheckColumn}
+                        baseUrl={baseUrl}
+                        handlers={rowHandlers}
+                      />
+                    ))}
+                  </tbody>
+                )
+              })()}
             </table>
           </div>
         </div>

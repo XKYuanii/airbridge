@@ -77,6 +77,13 @@ pub enum BatchAction {
     ArchiveCompleted,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransferSnapshotRef {
+    pub id: String,
+    pub sha256: String,
+    pub created_at: String,
+}
+
 pub fn default_palette() -> String {
     "apple-blue".into()
 }
@@ -140,7 +147,11 @@ pub struct CapsulePayload {
 pub enum RealtimeEvent {
     TransferAdded(TransferItem),
     TransferUpdated(TransferItem),
-    TransferDeleted { id: String },
+    TransferDeleted {
+        id: String,
+        sha256: String,
+        created_at: String,
+    },
     TransfersBatchChanged,
     DeviceChanged,
     SettingsChanged,
