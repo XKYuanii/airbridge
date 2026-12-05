@@ -4023,6 +4023,244 @@ async fn e2e_r7_snapshot_raw_ack_first_sidecar_orig_dims_and_commit_finalizer() 
         rb_plain_eng.abort_background_tasks();
     }
 
+    // 13. R12 P2 #7: SQLite `LIKE` search escapes `_`, `%`, and `\` so literal substring queries
+    //     match frontend `.includes()` 1-to-1 while preserving `idx_transfers_active_cursor`!
+    let (_wild_false_pos, _) = h
+        .engine
+        .ingest_text(
+            "plain_unrelated_body",
+            "outbound",
+            Some("r12_docXinvoice_99.txt"),
+            None,
+            "desktop",
+        )
+        .await
+        .unwrap();
+    let (wild_exact, _) = h
+        .engine
+        .ingest_text(
+            "plain_unrelated_body",
+            "outbound",
+            Some("r12_doc_invoice_99.txt"),
+            None,
+            "desktop",
+        )
+        .await
+        .unwrap();
+    let search_res: Vec<serde_json::Value> = h
+        .client
+        .get(format!(
+            "{}/api/transfers?q=r12_doc_invoice_99&summary=1",
+            h.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search_res.len(), 1);
+    assert_eq!(search_res[0]["id"].as_str(), Some(wild_exact.id.as_str()));
+    let plan_lines = h
+        .db
+        .explain_list_transfers_plan(
+            None,
+            None,
+            Some("r12_doc_invoice_99"),
+            100,
+            0,
+            Some(false),
+            None,
+        )
+        .unwrap();
+    assert!(
+        plan_lines
+            .iter()
+            .any(|l| l.contains("idx_transfers_active_cursor")),
+        "ESCAPEd LIKE query MUST still use idx_transfers_active_cursor, got: {plan_lines:?}"
+    );
+
+    // 14. R12 P2 #8: Explicit empty snapshot parameters (`sha256=`, `sha256=&created_at=`, `expected_sha256: ""`)
+    //     MUST return 400 Bad Request and NEVER downgrade to unconditional execution or auto-ACK!
+    let (empty_snap_item, _) = h
+        .engine
+        .ingest_stream_typed(
+            std::io::Cursor::new(b"R12_EMPTY_SNAP_GUARD_BIN".to_vec()),
+            airbridge::transfer::IngestMeta {
+                requested_id: Some("r12-empty-snap".into()),
+                direction: "outbound".into(),
+                original_name: Some("r12_empty_snap.bin".into()),
+                content_type_hint: Some("application/octet-stream".into()),
+                expected_sha256: None,
+                expected_size: None,
+                device: None,
+                channel: "desktop".into(),
+                preview_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+    for bad_qs in ["download=1&sha256=", "download=1&sha256=&created_at="] {
+        let bad_raw = h
+            .client
+            .get(format!(
+                "{}/api/transfers/{}/raw?{bad_qs}",
+                h.base_url, empty_snap_item.id
+            ))
+            .header("X-Device-Token", &dev_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_raw.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "explicit empty snapshot query `{bad_qs}` must be rejected with 400!"
+        );
+    }
+    assert!(
+        h.db.get_transfer_row_only(&empty_snap_item.id)
+            .unwrap()
+            .unwrap()
+            .acknowledged_at
+            .is_none(),
+        "rejected empty-snapshot download MUST NOT auto-ACK item!"
+    );
+    let bad_del = h
+        .client
+        .delete(format!(
+            "{}/api/transfers/{}?sha256=&created_at=",
+            h.base_url, empty_snap_item.id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_del.status(), reqwest::StatusCode::BAD_REQUEST);
+    let bad_patch = h
+        .client
+        .patch(format!("{}/api/transfers/{}", h.base_url, empty_snap_item.id))
+        .json(&serde_json::json!({
+            "pinned": true,
+            "expected_sha256": "",
+            "expected_created_at": "",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_patch.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 15. R13 P2 #6: Conditional & generation-ordered rollback persistence NEVER clobbers newer generation B (`fidB`) with stale A (`fidA`)!
+    {
+        let rb_dir = h.db.data_dir.join("r13_rb_guard");
+        std::fs::create_dir_all(&rb_dir).unwrap();
+        let rb_db = airbridge::db::Database::open(&rb_dir, &rb_dir).unwrap();
+        let shared_mirror = rb_dir.join("shared_slot.bin").to_string_lossy().into_owned();
+        let parent_str = rb_dir.to_string_lossy().into_owned();
+        rb_db
+            .enqueue_pending_export_rollback_with_parent_seq(
+                &shared_mirror,
+                &parent_str,
+                2048,
+                Some(&"b".repeat(64)),
+                Some("vol1:idxB"),
+                200,
+            )
+            .unwrap();
+        // Stale background retry A (even with higher retry timestamp, different file_id) MUST return Ok(false):
+        let cond_stale_a = rb_db
+            .enqueue_pending_export_rollback_if_absent_or_same(
+                &shared_mirror,
+                &parent_str,
+                1024,
+                Some(&"a".repeat(64)),
+                Some("vol1:idxA"),
+                Some(250),
+            )
+            .unwrap();
+        assert!(!cond_stale_a, "stale retry A must NOT overwrite newer persisted B!");
+        // Paused synchronous path A with older op_seq (150 < 200) MUST ALSO leave B untouched:
+        rb_db
+            .enqueue_pending_export_rollback_with_parent_seq(
+                &shared_mirror,
+                &parent_str,
+                1024,
+                Some(&"a".repeat(64)),
+                Some("vol1:idxA"),
+                150,
+            )
+            .unwrap();
+        // Same-identity refresh on B with op_seq >= 200 MUST return Ok(true):
+        let cond_same_b = rb_db
+            .enqueue_pending_export_rollback_if_absent_or_same(
+                &shared_mirror,
+                &parent_str,
+                2048,
+                Some(&"b".repeat(64)),
+                Some("vol1:idxB"),
+                Some(210),
+            )
+            .unwrap();
+        assert!(cond_same_b, "same-identity B refresh must succeed while B is still intact!");
+        let raw_conn = rusqlite::Connection::open(rb_dir.join("airbridge.sqlite3")).unwrap();
+        let (stored_fid, stored_sha, stored_seq): (String, String, i64) = raw_conn
+            .query_row(
+                "SELECT expected_file_id, expected_sha256, op_seq FROM pending_mirror_deletes WHERE mirror_path = ?1",
+                rusqlite::params![shared_mirror],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_fid, "vol1:idxB");
+        assert_eq!(stored_sha, "b".repeat(64));
+        assert_eq!(stored_seq, 210);
+    }
+
+    // 16. R13 Query Consistency #1: SQLite ASCII case-insensitive LIKE on `name` + `text_preview` (280 chars)
+    let long_body_r13 = format!("{}TAIL_ONLY_NEEDLE_R13", "p".repeat(300));
+    let (accent_item, _) = h
+        .engine
+        .ingest_text(
+            &long_body_r13,
+            "outbound",
+            Some("r13_É_accent.txt"),
+            None,
+            "desktop",
+        )
+        .await
+        .unwrap();
+    let lower_accent_res: Vec<serde_json::Value> = h
+        .client
+        .get(format!("{}/api/transfers?q=r13_%C3%A9_accent&summary=1", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        lower_accent_res.is_empty(),
+        "non-ASCII lowercase `é` must not false-match `É` under SQLite ASCII LIKE!"
+    );
+    let exact_accent_res: Vec<serde_json::Value> = h
+        .client
+        .get(format!("{}/api/transfers?q=r13_%C3%89_accent&summary=1", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(exact_accent_res.len(), 1);
+    assert_eq!(exact_accent_res[0]["id"].as_str(), Some(accent_item.id.as_str()));
+    let tail_res: Vec<serde_json::Value> = h
+        .client
+        .get(format!("{}/api/transfers?q=TAIL_ONLY_NEEDLE_R13&summary=1", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tail_res.is_empty(), ">280-char body suffix outside text_preview must return 0 rows!");
+
     sub_eng.abort_background_tasks();
 }
 

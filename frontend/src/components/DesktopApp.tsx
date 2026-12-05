@@ -5,6 +5,7 @@ import {
   apiFetch,
   batchTransfers,
   bumpSettingsHttpSeq,
+  compareTransferOrder,
   consumeDesktopBootstrap,
   copyTextCrossContext,
   deleteTransferSnapshot,
@@ -18,6 +19,7 @@ import {
   matchesDeletedEvent,
   mergeTransferPreservingText,
   patchSettingsQueuedWithRev,
+  rotateTransfer,
   updateTransfer,
   uploadFilesWithProgress,
   type AppSettings,
@@ -25,6 +27,7 @@ import {
   type RealtimeMessage,
   type ServerStatus,
   type TransferItem,
+  type TransferSnapshotRef,
   type VersionedSettings,
 } from '../api'
 import {
@@ -62,6 +65,10 @@ const EMPTY_ID_SET: Set<string> = new Set()
 
 const KIND_KEYS: ReadonlyArray<KindFilter> = ['all', 'image', 'video', 'pdf', 'text', 'other']
 
+function asciiLower(s: string): string {
+  return s.replace(/[A-Z]/g, ch => String.fromCharCode(ch.charCodeAt(0) | 32))
+}
+
 function matchesActiveFilter(
   item: TransferItem,
   nav: NavTab,
@@ -87,11 +94,11 @@ function matchesActiveFilter(
     }
   }
 
-  const q = query.trim().toLowerCase()
+  const q = asciiLower(query.trim())
   if (q) {
-    const hitName = item.name.toLowerCase().includes(q)
-    const hitText = Boolean((item.text_content ?? item.text_preview)?.toLowerCase().includes(q))
-    if (!hitName && !hitText) return false
+    const hitName = asciiLower(item.name).includes(q)
+    const hitPreview = Boolean(item.text_preview && asciiLower(item.text_preview).includes(q))
+    if (!hitName && !hitPreview) return false
   }
   return true
 }
@@ -100,20 +107,36 @@ function makeScopeKey(nav: NavTab, kindFilter: KindFilter, query: string): strin
   return `${nav}|${kindFilter}|${query.trim()}`
 }
 
-function compareTransferOrder(
-  a: Pick<TransferItem, 'pinned' | 'created_at' | 'id'>,
-  b: Pick<TransferItem, 'pinned' | 'created_at' | 'id'>,
-): number {
-  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
-  if (a.created_at !== b.created_at) return b.created_at.localeCompare(a.created_at)
-  return b.id.localeCompare(a.id)
+function toSnapRef(item: Pick<TransferItem, 'id' | 'sha256' | 'created_at'>): TransferSnapshotRef {
+  return { id: item.id, sha256: item.sha256, created_at: item.created_at }
+}
+
+function singleSnapMap(
+  item: Pick<TransferItem, 'id' | 'sha256' | 'created_at'>,
+): Map<string, TransferSnapshotRef> {
+  return new Map([[item.id, toSnapRef(item)]])
 }
 
 interface PageCursor {
+  gen: number
   scopeKey: string
   pinned: boolean
   created_at: string
   id: string
+}
+
+interface InFlightMutationGuard {
+  id: string
+  sha256: string
+  created_at: string
+  invalidated: boolean
+}
+
+interface InFlightCreateGuard {
+  deletedEvents: Array<{ id: string; sha256?: string; created_at?: string }>
+  updatedSnaps: Set<string>
+  replacedIds: Map<string, { sha256: string; created_at: string }>
+  batchChanged: boolean
 }
 
 export function DesktopApp() {
@@ -131,8 +154,27 @@ export function DesktopApp() {
   const [hasMore, setHasMore] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
 
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
-  const [anchorId, setAnchorId] = useState<string | null>(null)
+  const [selectedSnaps, setSelectedSnapsState] = useState<Map<string, TransferSnapshotRef>>(
+    () => new Map(),
+  )
+  const selectedSnapsRef = useRef<Map<string, TransferSnapshotRef>>(selectedSnaps)
+  selectedSnapsRef.current = selectedSnaps
+  const setSelectedSnaps = useCallback(
+    (
+      nextOrUpdater:
+        | Map<string, TransferSnapshotRef>
+        | ((prev: Map<string, TransferSnapshotRef>) => Map<string, TransferSnapshotRef>),
+    ) => {
+      const next =
+        typeof nextOrUpdater === 'function'
+          ? nextOrUpdater(selectedSnapsRef.current)
+          : nextOrUpdater
+      selectedSnapsRef.current = next
+      setSelectedSnapsState(next)
+    },
+    [],
+  )
+  const [anchorSnap, setAnchorSnap] = useState<TransferSnapshotRef | null>(null)
 
   const [qlSession, setQlSession] = useState<{
     openSeq: number
@@ -164,11 +206,20 @@ export function DesktopApp() {
   const pitchRef = useRef({ list: DEFAULT_LIST_PITCH, grid: DEFAULT_GRID_PITCH })
   const contextMenuOpenRef = useRef(false)
   const queryGenRef = useRef(0)
+  const committedQueryGenRef = useRef(0)
+  const inFlightRefreshCountRef = useRef(0)
+  const loadMoreSeqRef = useRef(0)
+  const activeLoadMoreReqIdRef = useRef(0)
   const itemsRef = useRef<TransferItem[]>([])
   itemsRef.current = items
   const hasMoreRef = useRef(false)
   hasMoreRef.current = hasMore
   const pageCursorRef = useRef<PageCursor | null>(null)
+  const inFlightMutationsRef = useRef<Set<InFlightMutationGuard>>(new Set())
+  const inFlightCreatesRef = useRef<Set<InFlightCreateGuard>>(new Set())
+  const inFlightQlRevalRef = useRef<{
+    deletedEvents: Array<{ id: string; sha256?: string; created_at?: string }>
+  } | null>(null)
   const qlOpenSeqRef = useRef(0)
   const qlSessionRef = useRef<{
     openSeq: number
@@ -228,6 +279,127 @@ export function DesktopApp() {
       setItems(next)
     },
     [],
+  )
+
+  const beginDesktopMutation = useCallback(
+    (target: Pick<TransferItem, 'id' | 'sha256' | 'created_at'>): InFlightMutationGuard => {
+      for (const existing of inFlightMutationsRef.current) {
+        if (isSameTransferSnapshot(existing, target)) {
+          existing.invalidated = true
+        }
+      }
+      const guard: InFlightMutationGuard = {
+        id: target.id,
+        sha256: target.sha256,
+        created_at: target.created_at,
+        invalidated: false,
+      }
+      inFlightMutationsRef.current.add(guard)
+      return guard
+    },
+    [],
+  )
+
+  const beginDesktopCreate = useCallback((): InFlightCreateGuard => {
+    const guard: InFlightCreateGuard = {
+      deletedEvents: [],
+      updatedSnaps: new Set(),
+      replacedIds: new Map(),
+      batchChanged: false,
+    }
+    inFlightCreatesRef.current.add(guard)
+    return guard
+  }, [])
+
+  const releaseDesktopCreate = useCallback((rawToken?: unknown) => {
+    if (rawToken) {
+      inFlightCreatesRef.current.delete(rawToken as InFlightCreateGuard)
+    }
+  }, [])
+
+  const applyCreatedItems = useCallback(
+    (
+      createdList: TransferItem[],
+      guard: InFlightCreateGuard | undefined,
+      cNav: NavTab,
+      cKind: KindFilter,
+      cQ: string,
+    ): TransferItem | null => {
+      const alive = guard
+        ? createdList.filter(c => {
+            if (guard.deletedEvents.some(d => matchesDeletedEvent(c, d))) return false
+            const rep = guard.replacedIds.get(c.id)
+            if (rep && (rep.sha256 !== c.sha256 || rep.created_at !== c.created_at)) return false
+            return true
+          })
+        : createdList
+      if (alive.length === 0) return null
+      if (!guard?.batchChanged) {
+        const activeScope = makeScopeKey(cNav, cKind, cQ)
+        const cur =
+          hasMoreRef.current &&
+          pageCursorRef.current?.gen === committedQueryGenRef.current &&
+          pageCursorRef.current.scopeKey === activeScope
+            ? pageCursorRef.current
+            : null
+        commitItems(prev => {
+          const prevById = new Map(prev.map(x => [x.id, x]))
+          const hydrateTextById = new Map<string, TransferItem>()
+          const idsToRemove = new Set<string>()
+          const rowsToInsert = new Map<string, TransferItem>()
+          let anyChanged = false
+
+          for (const c of alive) {
+            const sk = `${c.id}:${c.sha256}:${c.created_at}`
+            const ex = prevById.get(c.id)
+            if (guard?.updatedSnaps.has(sk)) {
+              if (
+                ex &&
+                isSameTransferSnapshot(ex, c) &&
+                ex.text_content === null &&
+                c.text_content !== null
+              ) {
+                hydrateTextById.set(c.id, c)
+                anyChanged = true
+              }
+              continue
+            }
+            if (ex && !isSameTransferSnapshot(ex, c)) continue
+            if (
+              matchesActiveFilter(c, cNav, cKind, cQ) &&
+              !(cur && compareTransferOrder(c, cur) > 0)
+            ) {
+              idsToRemove.add(c.id)
+              rowsToInsert.set(c.id, mergeTransferPreservingText(ex, c))
+              anyChanged = true
+            } else if (ex) {
+              idsToRemove.add(c.id)
+              anyChanged = true
+            }
+          }
+
+          if (!anyChanged) return prev
+          const kept: TransferItem[] = []
+          for (const x of prev) {
+            if (idsToRemove.has(x.id)) continue
+            const hyd = hydrateTextById.get(x.id)
+            if (hyd && isSameTransferSnapshot(x, hyd)) {
+              kept.push({ ...x, text_content: hyd.text_content })
+            } else {
+              kept.push(x)
+            }
+          }
+          if (rowsToInsert.size === 0) return kept
+          const combined = [...rowsToInsert.values(), ...kept]
+          combined.sort(compareTransferOrder)
+          return combined
+        })
+      }
+      const first = alive[0]
+      const liveFirst = itemsRef.current.find(x => isSameTransferSnapshot(x, first))
+      return liveFirst ?? (!guard?.batchChanged && matchesActiveFilter(first, cNav, cKind, cQ) ? first : null)
+    },
+    [commitItems],
   )
 
   const openQuickLookForItem = useCallback(
@@ -412,8 +584,8 @@ export function DesktopApp() {
   const navigateTo = useCallback((target: NavTab, pulsePairing = false) => {
     setNav(prev => {
       if (prev !== target) {
-        setSelectedIds(new Set())
-        setAnchorId(null)
+        setSelectedSnaps(cur => (cur.size === 0 ? cur : new Map()))
+        setAnchorSnap(null)
         setSelectionMode(false)
       }
       return target
@@ -438,7 +610,7 @@ export function DesktopApp() {
   const handleToggleSelectionMode = useCallback(() => {
     pendingScrollAnchorRef.current = captureFirstVisibleAnchor()
     setSelectionMode(prev => {
-      if (prev) setSelectedIds(new Set())
+      if (prev) setSelectedSnaps(cur => (cur.size === 0 ? cur : new Map()))
       return !prev
     })
   }, [captureFirstVisibleAnchor])
@@ -659,6 +831,9 @@ export function DesktopApp() {
     ): Promise<'committed' | 'superseded' | 'failed'> => {
       if (targetNav === 'settings') return 'committed'
       const myGen = ++queryGenRef.current
+      inFlightRefreshCountRef.current += 1
+      activeLoadMoreReqIdRef.current = 0
+      setLoadingMore(false)
       const startSseSeq = deskSseSeqRef.current
       activeDeskQueryCountRef.current += 1
       const scopeKey = makeScopeKey(targetNav, targetKind, targetQ)
@@ -725,12 +900,14 @@ export function DesktopApp() {
         }
         const nextCursorObj: PageCursor | null = cursor
           ? {
+              gen: myGen,
               scopeKey,
               pinned: cursor.pinned === 1,
               created_at: cursor.created_at,
               id: cursor.id,
             }
           : null
+        committedQueryGenRef.current = myGen
         pageCursorRef.current = nextCursorObj
         const prevById = new Map(itemsRef.current.map(x => [x.id, x]))
         let merged = accumulated.map(x => mergeTransferPreservingText(prevById.get(x.id), x))
@@ -743,6 +920,24 @@ export function DesktopApp() {
         }
         hasMoreRef.current = moreAvailable
         commitItems(merged)
+        setSelectedSnaps(prev => {
+          if (prev.size === 0) return prev
+          const byId = new Map(merged.map(x => [x.id, x]))
+          let changed = false
+          const next = new Map<string, TransferSnapshotRef>()
+          for (const [sid, snap] of prev) {
+            const live = byId.get(sid)
+            if (live) {
+              if (isSameTransferSnapshot(live, snap)) next.set(sid, snap)
+              else changed = true
+            } else if (moreAvailable) {
+              next.set(sid, snap)
+            } else {
+              changed = true
+            }
+          }
+          return changed ? next : prev
+        })
         setCommittedScopeKey(scopeKey)
         setHasMore(moreAvailable)
         return 'committed'
@@ -752,6 +947,7 @@ export function DesktopApp() {
         }
         return 'failed'
       } finally {
+        inFlightRefreshCountRef.current = Math.max(0, inFlightRefreshCountRef.current - 1)
         activeDeskQueryCountRef.current = Math.max(0, activeDeskQueryCountRef.current - 1)
         if (activeDeskQueryCountRef.current === 0) {
           deskSseJournalRef.current.length = 0
@@ -775,17 +971,41 @@ export function DesktopApp() {
     void fetchServerQuery(nav, kindFilter, debouncedQuery, PAGE_SIZE)
   }, [debouncedQuery, fetchServerQuery, kindFilter, nav])
 
-  // Composite cursor pagination strictly anchored to the last SERVER PAGE cursor (immune to SSE updates on #700!)
+  // Composite cursor pagination strictly anchored to the committed SERVER PAGE cursor & query generation!
   const handleLoadMore = useCallback(async () => {
-    if (loadingMore || !hasMore || nav === 'settings') return
+    if (
+      loadingMore ||
+      activeLoadMoreReqIdRef.current !== 0 ||
+      !hasMore ||
+      nav === 'settings' ||
+      inFlightRefreshCountRef.current > 0
+    ) {
+      return
+    }
+    if (
+      committedQueryGenRef.current === 0 ||
+      committedQueryGenRef.current !== queryGenRef.current
+    ) {
+      // Previous refresh failed while no refresh is currently in flight: retry current view refresh!
+      void fetchServerQuery(
+        nav,
+        kindFilter,
+        debouncedQuery,
+        Math.max(PAGE_SIZE, itemsRef.current.length),
+      )
+      return
+    }
+    const genAtStart = committedQueryGenRef.current
     const expectedScope = makeScopeKey(nav, kindFilter, debouncedQuery)
     const srvCursor =
-      pageCursorRef.current?.scopeKey === expectedScope ? pageCursorRef.current : null
-    const fallbackTail = items[items.length - 1]
-    const cursorSource = srvCursor ?? fallbackTail
-    if (!cursorSource) return
+      pageCursorRef.current?.gen === genAtStart &&
+      pageCursorRef.current.scopeKey === expectedScope
+        ? pageCursorRef.current
+        : null
+    if (!srvCursor) return
 
-    const genAtStart = queryGenRef.current
+    const myLoadMoreId = ++loadMoreSeqRef.current
+    activeLoadMoreReqIdRef.current = myLoadMoreId
     const startSseSeq = deskSseSeqRef.current
     activeDeskQueryCountRef.current += 1
     setLoadingMore(true)
@@ -799,12 +1019,20 @@ export function DesktopApp() {
         q: debouncedQuery || undefined,
         limit: PAGE_SIZE,
         summary: 1,
-        after_pinned: cursorSource.pinned ? 1 : 0,
-        after_created: cursorSource.created_at,
-        after_id: cursorSource.id,
+        after_pinned: srvCursor.pinned ? 1 : 0,
+        after_created: srvCursor.created_at,
+        after_id: srvCursor.id,
       })
-      if (genAtStart !== queryGenRef.current) return
+      if (
+        genAtStart !== queryGenRef.current ||
+        committedQueryGenRef.current !== genAtStart ||
+        activeLoadMoreReqIdRef.current !== myLoadMoreId
+      ) {
+        return
+      }
+      activeLoadMoreReqIdRef.current = 0
       if (deskEvictedSseSeqRef.current > startSseSeq) {
+        setLoadingMore(false)
         void fetchServerQuery(nav, kindFilter, debouncedQuery, Math.max(PAGE_SIZE, itemsRef.current.length + PAGE_SIZE))
         return
       }
@@ -812,6 +1040,7 @@ export function DesktopApp() {
       if (more.length > 0) {
         const last = more[more.length - 1]
         pageCursorRef.current = {
+          gen: genAtStart,
           scopeKey: expectedScope,
           pinned: last.pinned,
           created_at: last.created_at,
@@ -833,15 +1062,26 @@ export function DesktopApp() {
       })
       setHasMore(moreAvail)
     } catch (e) {
-      notify(formatError(e))
+      if (
+        genAtStart === queryGenRef.current &&
+        committedQueryGenRef.current === genAtStart &&
+        activeLoadMoreReqIdRef.current === myLoadMoreId
+      ) {
+        notify(formatError(e))
+      }
     } finally {
       activeDeskQueryCountRef.current = Math.max(0, activeDeskQueryCountRef.current - 1)
       if (activeDeskQueryCountRef.current === 0) {
         deskSseJournalRef.current.length = 0
       }
-      setLoadingMore(false)
+      if (activeLoadMoreReqIdRef.current === myLoadMoreId) {
+        activeLoadMoreReqIdRef.current = 0
+        setLoadingMore(false)
+      } else if (activeLoadMoreReqIdRef.current === 0) {
+        setLoadingMore(false)
+      }
     }
-  }, [applyDesktopRealtimeOp, commitItems, debouncedQuery, fetchServerQuery, hasMore, items, kindFilter, loadingMore, nav, notify])
+  }, [applyDesktopRealtimeOp, commitItems, debouncedQuery, fetchServerQuery, hasMore, kindFilter, loadingMore, nav, notify])
 
   const reconcileCurrentViewAndCounts = useCallback((): Promise<void> => {
     const batchEpochAtStart = desktopBatchEpochRef.current
@@ -860,12 +1100,65 @@ export function DesktopApp() {
             : Promise.resolve<'committed'>('committed'),
         ])
         if (queryStatus === 'committed') {
-          if (batchEpochAtStart > reconciledDesktopBatchEpochRef.current) {
-            reconciledDesktopBatchEpochRef.current = batchEpochAtStart
+          let qlRevalOk = true
+          const currSess = qlSessionRef.current
+          const currFetched = fetchedQlItemRef.current
+          if (
+            currSess &&
+            currFetched &&
+            currFetched.id === currSess.id &&
+            (!currSess.sha256 || currFetched.sha256 === currSess.sha256) &&
+            (!currSess.created_at || currFetched.created_at === currSess.created_at) &&
+            !itemsRef.current.some(x => isSameTransferSnapshot(x, currFetched))
+          ) {
+            const revalGuard = {
+              deletedEvents: [] as Array<{ id: string; sha256?: string; created_at?: string }>,
+            }
+            inFlightQlRevalRef.current = revalGuard
+            try {
+              const res = await fetchTransferById(currFetched.id)
+              if (qlSessionRef.current?.openSeq === currSess.openSeq) {
+                const stillValid =
+                  isSameTransferSnapshot(res, currFetched) &&
+                  !revalGuard.deletedEvents.some(d => matchesDeletedEvent(res, d))
+                if (!stillValid) {
+                  commitFetchedQlItem(prev =>
+                    isSameTransferSnapshot(prev, currFetched) ? null : prev,
+                  )
+                  closeQuickLook({ openSeq: currSess.openSeq })
+                } else {
+                  commitFetchedQlItem(prev =>
+                    isSameTransferSnapshot(prev, res) ? mergeTransferPreservingText(prev, res) : prev,
+                  )
+                }
+              }
+            } catch (err) {
+              if (err instanceof ApiError && err.status === 404) {
+                if (qlSessionRef.current?.openSeq === currSess.openSeq) {
+                  commitFetchedQlItem(prev =>
+                    isSameTransferSnapshot(prev, currFetched) ? null : prev,
+                  )
+                  closeQuickLook({ openSeq: currSess.openSeq })
+                }
+              } else {
+                qlRevalOk = false
+              }
+            } finally {
+              if (inFlightQlRevalRef.current === revalGuard) {
+                inFlightQlRevalRef.current = null
+              }
+            }
           }
-          const op = inFlightDesktopCopyRef.current
-          if (op && !itemsRef.current.some(x => isSameTransferSnapshot(x, op))) {
-            op.invalidated = true
+          if (qlRevalOk) {
+            if (batchEpochAtStart > reconciledDesktopBatchEpochRef.current) {
+              reconciledDesktopBatchEpochRef.current = batchEpochAtStart
+            }
+            const op = inFlightDesktopCopyRef.current
+            if (op && !itemsRef.current.some(x => isSameTransferSnapshot(x, op))) {
+              op.invalidated = true
+            }
+          } else if (batchEpochAtStart > failedDesktopBatchEpochRef.current) {
+            failedDesktopBatchEpochRef.current = batchEpochAtStart
           }
         } else if (queryStatus === 'superseded') {
           if (inFlightDesktopBatchRef.current && inFlightDesktopBatchRef.current !== selfP) {
@@ -889,7 +1182,52 @@ export function DesktopApp() {
     selfP = runP
     inFlightDesktopBatchRef.current = runP
     return runP
-  }, [captureFirstVisibleAnchor, fetchServerQuery, refreshStatusOnly])
+  }, [captureFirstVisibleAnchor, closeQuickLook, commitFetchedQlItem, fetchServerQuery, refreshStatusOnly])
+
+  const isQuickLookSessionActive = useCallback(
+    (openSeq: number, snap: Pick<TransferItem, 'id' | 'sha256' | 'created_at'>): boolean => {
+      const sess = qlSessionRef.current
+      if (!sess || sess.openSeq !== openSeq || sess.id !== snap.id) return false
+      if (sess.sha256 && sess.sha256 !== snap.sha256) return false
+      if (sess.created_at && sess.created_at !== snap.created_at) return false
+      if (reconciledDesktopBatchEpochRef.current < desktopBatchEpochRef.current) return false
+      return (
+        itemsRef.current.some(x => isSameTransferSnapshot(x, snap)) ||
+        isSameTransferSnapshot(fetchedQlItemRef.current, snap)
+      )
+    },
+    [],
+  )
+
+  const ensureQuickLookSessionValid = useCallback(
+    async (
+      openSeq: number,
+      snap: Pick<TransferItem, 'id' | 'sha256' | 'created_at'>,
+    ): Promise<boolean> => {
+      const startEpoch = desktopBatchEpochRef.current
+      while (reconciledDesktopBatchEpochRef.current < desktopBatchEpochRef.current) {
+        const sess = qlSessionRef.current
+        if (!sess || sess.openSeq !== openSeq || sess.id !== snap.id) return false
+        if (
+          !inFlightDesktopBatchRef.current &&
+          failedDesktopBatchEpochRef.current >= startEpoch &&
+          failedDesktopBatchEpochRef.current > reconciledDesktopBatchEpochRef.current
+        ) {
+          return false
+        }
+        const pending = inFlightDesktopBatchRef.current ?? reconcileCurrentViewAndCounts()
+        await pending
+        if (
+          reconciledDesktopBatchEpochRef.current < desktopBatchEpochRef.current &&
+          !inFlightDesktopBatchRef.current
+        ) {
+          return false
+        }
+      }
+      return isQuickLookSessionActive(openSeq, snap)
+    },
+    [isQuickLookSessionActive, reconcileCurrentViewAndCounts],
+  )
 
   // Subscribe to SSE real-time stream
   useEffect(() => {
@@ -903,6 +1241,13 @@ export function DesktopApp() {
       es = new EventSource(`${base}/api/events`)
       es.onopen = () => {
         if (connectedOnce) {
+          for (const m of inFlightMutationsRef.current) {
+            m.invalidated = true
+          }
+          for (const g of inFlightCreatesRef.current) {
+            g.batchChanged = true
+          }
+          desktopBatchEpochRef.current += 1
           void reconcileCurrentViewAndCounts()
         }
         connectedOnce = true
@@ -934,6 +1279,17 @@ export function DesktopApp() {
             }
           }
           if (msg.event === 'transfer_added') {
+            for (const m of inFlightMutationsRef.current) {
+              if (m.id === msg.data.id) {
+                m.invalidated = true
+              }
+            }
+            for (const g of inFlightCreatesRef.current) {
+              g.replacedIds.set(msg.data.id, {
+                sha256: msg.data.sha256,
+                created_at: msg.data.created_at,
+              })
+            }
             if (
               inFlightDesktopCopyRef.current &&
               inFlightDesktopCopyRef.current.id === msg.data.id &&
@@ -959,11 +1315,20 @@ export function DesktopApp() {
                 prev?.id === msg.data.id && !isSameTransferSnapshot(prev, msg.data) ? null : prev,
               )
             }
+            setSelectedSnaps(prev => {
+              const curSnap = prev.get(msg.data.id)
+              if (!curSnap || isSameTransferSnapshot(curSnap, msg.data)) return prev
+              const next = new Map(prev)
+              next.delete(msg.data.id)
+              return next
+            })
             void refreshStatusOnly().catch(() => {})
             const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
             const activeScope = makeScopeKey(cNav, cKind, cQ)
             const cur =
-              hasMoreRef.current && pageCursorRef.current?.scopeKey === activeScope
+              hasMoreRef.current &&
+              pageCursorRef.current?.gen === committedQueryGenRef.current &&
+              pageCursorRef.current.scopeKey === activeScope
                 ? pageCursorRef.current
                 : null
             if (matchesActiveFilter(msg.data, cNav, cKind, cQ)) {
@@ -975,6 +1340,14 @@ export function DesktopApp() {
             commitItems(prev => applyDesktopRealtimeOp(prev, msg, cNav, cKind, cQ, cur))
           } else if (msg.event === 'transfer_updated') {
             const item = msg.data
+            for (const m of inFlightMutationsRef.current) {
+              if (isSameTransferSnapshot(m, item)) {
+                m.invalidated = true
+              }
+            }
+            for (const g of inFlightCreatesRef.current) {
+              g.updatedSnaps.add(`${item.id}:${item.sha256}:${item.created_at}`)
+            }
             if (
               inFlightDesktopCopyRef.current &&
               inFlightDesktopCopyRef.current.id === item.id &&
@@ -984,6 +1357,19 @@ export function DesktopApp() {
               inFlightDesktopCopyRef.current.invalidated = true
             }
             const prevExisting = itemsRef.current.find(x => x.id === item.id)
+            if (
+              prevExisting &&
+              isSameTransferSnapshot(prevExisting, item) &&
+              Boolean(prevExisting.archived_at) !== Boolean(item.archived_at)
+            ) {
+              setSelectedSnaps(prev => {
+                const curSnap = prev.get(item.id)
+                if (!curSnap || !isSameTransferSnapshot(curSnap, item)) return prev
+                const next = new Map(prev)
+                next.delete(item.id)
+                return next
+              })
+            }
             if (
               !prevExisting ||
               prevExisting.direction !== item.direction ||
@@ -1002,11 +1388,24 @@ export function DesktopApp() {
             const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
             const activeScope = makeScopeKey(cNav, cKind, cQ)
             const cur =
-              hasMoreRef.current && pageCursorRef.current?.scopeKey === activeScope
+              hasMoreRef.current &&
+              pageCursorRef.current?.gen === committedQueryGenRef.current &&
+              pageCursorRef.current.scopeKey === activeScope
                 ? pageCursorRef.current
                 : null
             commitItems(prev => applyDesktopRealtimeOp(prev, msg, cNav, cKind, cQ, cur))
           } else if (msg.event === 'transfer_deleted') {
+            for (const m of inFlightMutationsRef.current) {
+              if (matchesDeletedEvent(m, msg.data)) {
+                m.invalidated = true
+              }
+            }
+            for (const g of inFlightCreatesRef.current) {
+              g.deletedEvents.push(msg.data)
+            }
+            if (inFlightQlRevalRef.current) {
+              inFlightQlRevalRef.current.deletedEvents.push(msg.data)
+            }
             if (
               inFlightDesktopCopyRef.current &&
               matchesDeletedEvent(inFlightDesktopCopyRef.current, msg.data)
@@ -1064,18 +1463,20 @@ export function DesktopApp() {
               prev && matchesDeletedEvent(prev, del) ? null : prev,
             )
             commitItems(prev => prev.filter(x => !matchesDeletedEvent(x, del)))
-            const shouldClearSelection = liveItem
-              ? matchesDeletedEvent(liveItem, del)
-              : !knownQlItem || matchesDeletedEvent(knownQlItem, del)
-            if (shouldClearSelection) {
-              setSelectedIds(prev => {
-                if (!prev.has(del.id)) return prev
-                const next = new Set(prev)
-                next.delete(del.id)
-                return next
-              })
-            }
+            setSelectedSnaps(prev => {
+              const snap = prev.get(del.id)
+              if (!snap || !matchesDeletedEvent(snap, del)) return prev
+              const next = new Map(prev)
+              next.delete(del.id)
+              return next
+            })
           } else if (msg.event === 'transfers_batch_changed') {
+            for (const m of inFlightMutationsRef.current) {
+              m.invalidated = true
+            }
+            for (const g of inFlightCreatesRef.current) {
+              g.batchChanged = true
+            }
             desktopBatchEpochRef.current += 1
             void reconcileCurrentViewAndCounts()
             void reloadSettingsMonotonic().catch(() => {})
@@ -1118,20 +1519,17 @@ export function DesktopApp() {
     ).then(u => unsubs.push(u))
     void onTauriEvent<string[]>('native-files-dropped', paths => {
       if (!paths.length) return
+      const guard = beginDesktopCreate()
       void importDroppedPaths<TransferItem>(paths)
         .then(created => {
           if (created.length) {
             void refreshStatusOnly().catch(() => {})
             const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
-            const matching = created.filter(c => matchesActiveFilter(c, cNav, cKind, cQ))
-            if (matching.length) {
-              commitItems(prev => {
-                const ids = new Set(matching.map(c => c.id))
-                return [...matching, ...prev.filter(x => !ids.has(x.id))]
-              })
+            const selectedFirst = applyCreatedItems(created, guard, cNav, cKind, cQ)
+            if (selectedFirst) {
+              setSelectedSnaps(singleSnapMap(selectedFirst))
+              setAnchorSnap(toSnapRef(selectedFirst))
             }
-            setSelectedIds(new Set([created[0].id]))
-            setAnchorId(created[0].id)
             notify(
               getActiveUiLang() === 'en'
                 ? `Queued ${created.length} file(s) for iPhone`
@@ -1140,17 +1538,33 @@ export function DesktopApp() {
           }
         })
         .catch(e => notify(formatError(e)))
+        .finally(() => {
+          inFlightCreatesRef.current.delete(guard)
+        })
     }).then(u => unsubs.push(u))
 
     void onTauriEvent<
       string | { id: string; sha256?: string | null; created_at?: string | null }
     >('focus-transfer', payload => {
       const tid = typeof payload === 'string' ? payload : payload.id
-      const tsha = typeof payload === 'string' ? undefined : payload.sha256
-      const tcreated = typeof payload === 'string' ? undefined : payload.created_at
+      const tsha = typeof payload === 'string' ? undefined : payload.sha256?.trim() || undefined
+      const tcreated =
+        typeof payload === 'string' ? undefined : payload.created_at?.trim() || undefined
       navigateTo('all')
-      setSelectedIds(new Set([tid]))
-      setAnchorId(tid)
+      if (tsha && tcreated) {
+        const snap = { id: tid, sha256: tsha, created_at: tcreated }
+        setSelectedSnaps(singleSnapMap(snap))
+        setAnchorSnap(snap)
+      } else {
+        const live = itemsRef.current.find(x => x.id === tid)
+        if (live) {
+          setSelectedSnaps(singleSnapMap(live))
+          setAnchorSnap(toSnapRef(live))
+        } else {
+          setSelectedSnaps(new Map())
+          setAnchorSnap(null)
+        }
+      }
       openQuickLookTarget(tid, tsha, tcreated)
     }).then(u => unsubs.push(u))
 
@@ -1159,7 +1573,7 @@ export function DesktopApp() {
       if (maxRaf !== null) window.cancelAnimationFrame(maxRaf)
       unsubs.forEach(u => u())
     }
-  }, [commitItems, navigateTo, notify, openQuickLookTarget, refreshStatusOnly])
+  }, [applyCreatedItems, beginDesktopCreate, navigateTo, notify, openQuickLookTarget, refreshStatusOnly])
 
   // Scope-verified client filter: O(1) zero-allocation pass-through when server scope is settled & search box is empty,
   // while still filtering immediately during tab transitions or live typing!
@@ -1230,8 +1644,11 @@ export function DesktopApp() {
   )
 
   const visibleSelectedItems = useMemo(
-    () => (selectedIds.size === 0 ? EMPTY_ITEMS : filteredItems.filter(i => selectedIds.has(i.id))),
-    [filteredItems, selectedIds],
+    () =>
+      selectedSnaps.size === 0
+        ? EMPTY_ITEMS
+        : filteredItems.filter(i => isSameTransferSnapshot(i, selectedSnaps.get(i.id))),
+    [filteredItems, selectedSnaps],
   )
 
   const visibleSelectedSet = useMemo(
@@ -1243,15 +1660,20 @@ export function DesktopApp() {
   )
 
   useEffect(() => {
-    if (anchorId && !filteredItems.some(i => i.id === anchorId)) {
-      setAnchorId(visibleSelectedItems[0]?.id ?? null)
+    if (anchorSnap && !filteredItems.some(i => isSameTransferSnapshot(i, anchorSnap))) {
+      setAnchorSnap(visibleSelectedItems[0] ? toSnapRef(visibleSelectedItems[0]) : null)
     }
-  }, [anchorId, filteredItems, visibleSelectedItems])
+  }, [anchorSnap, filteredItems, visibleSelectedItems])
 
-  const primarySelectedId = useMemo(() => {
-    if (anchorId && visibleSelectedSet.has(anchorId)) return anchorId
-    return visibleSelectedItems[0]?.id ?? null
-  }, [anchorId, visibleSelectedItems, visibleSelectedSet])
+  const primarySelectedItem = useMemo(() => {
+    if (anchorSnap) {
+      const anchored = visibleSelectedItems.find(i => isSameTransferSnapshot(i, anchorSnap))
+      if (anchored) return anchored
+    }
+    return visibleSelectedItems[0] ?? null
+  }, [anchorSnap, visibleSelectedItems])
+
+  const primarySelectedId = primarySelectedItem?.id ?? null
 
   const multiActive = selectionMode || visibleSelectedItems.length > 1
   const showBatchDock = nav !== 'settings' && multiActive
@@ -1395,15 +1817,18 @@ export function DesktopApp() {
 
   const handleSelectClick = useCallback(
     (id: string, opts: { toggle: boolean; range: boolean }) => {
-      if (opts.range && anchorId) {
-        const idxA = filteredItems.findIndex(i => i.id === anchorId)
-        const idxB = filteredItems.findIndex(i => i.id === id)
+      const clicked = filteredItems.find(i => i.id === id)
+      if (!clicked) return
+      if (opts.range && anchorSnap) {
+        const idxA = filteredItems.findIndex(i => isSameTransferSnapshot(i, anchorSnap))
+        const idxB = filteredItems.findIndex(i => isSameTransferSnapshot(i, clicked))
         if (idxA !== -1 && idxB !== -1) {
           const [lo, hi] = idxA < idxB ? [idxA, idxB] : [idxB, idxA]
-          setSelectedIds(prev => {
-            const next = opts.toggle ? new Set(prev) : new Set<string>()
+          setSelectedSnaps(prev => {
+            const next = opts.toggle ? new Map(prev) : new Map<string, TransferSnapshotRef>()
             for (let k = lo; k <= hi; k++) {
-              next.add(filteredItems[k].id)
+              const row = filteredItems[k]
+              next.set(row.id, toSnapRef(row))
             }
             return next
           })
@@ -1412,28 +1837,32 @@ export function DesktopApp() {
       }
 
       if (opts.toggle) {
-        setSelectedIds(prev => {
-          const next = new Set(prev)
-          if (next.has(id)) next.delete(id)
-          else next.add(id)
+        setSelectedSnaps(prev => {
+          const next = new Map(prev)
+          if (isSameTransferSnapshot(clicked, next.get(id))) next.delete(id)
+          else next.set(id, toSnapRef(clicked))
           return next
         })
-        setAnchorId(id)
+        setAnchorSnap(toSnapRef(clicked))
       } else {
-        setSelectedIds(new Set([id]))
-        setAnchorId(id)
+        setSelectedSnaps(singleSnapMap(clicked))
+        setAnchorSnap(toSnapRef(clicked))
       }
     },
-    [anchorId, filteredItems],
+    [anchorSnap, filteredItems],
   )
 
   const handleSelectAll = useCallback(() => {
     const allChecked = filteredItems.length > 0 && visibleSelectedItems.length === filteredItems.length
     if (allChecked) {
-      setSelectedIds(new Set())
+      setSelectedSnaps(new Map())
     } else {
-      setSelectedIds(new Set(filteredItems.map(i => i.id)))
-      if (filteredItems[0]) setAnchorId(filteredItems[0].id)
+      const next = new Map<string, TransferSnapshotRef>()
+      for (const row of filteredItems) {
+        next.set(row.id, toSnapRef(row))
+      }
+      setSelectedSnaps(next)
+      if (filteredItems[0]) setAnchorSnap(toSnapRef(filteredItems[0]))
     }
   }, [filteredItems, visibleSelectedItems.length])
 
@@ -1527,27 +1956,34 @@ export function DesktopApp() {
         const replacedByOther = itemsRef.current.some(
           x => x.id === item.id && !isSameTransferSnapshot(x, item),
         )
-        if (!replacedByOther) {
-          setSelectedIds(prev => {
-            const next = new Set(prev)
-            const wasOnlySelected = next.size <= 1 && next.has(item.id)
-            next.delete(item.id)
-            if (wasOnlySelected && neighbor) {
-              next.add(neighbor.id)
-            }
-            return next
-          })
-          if (neighbor && (anchorId === item.id || focusWasInRecords)) {
-            setAnchorId(neighbor.id)
-            if (focusWasInRecords) {
-              window.requestAnimationFrame(() => {
-                document
-                  .querySelector<HTMLElement>(
-                    `.transfer-views-root [data-transfer-id="${CSS.escape(neighbor.id)}"]`,
-                  )
-                  ?.focus({ preventScroll: true })
-              })
-            }
+        const liveNeighbor = neighbor
+          ? itemsRef.current.find(x => isSameTransferSnapshot(x, neighbor)) ?? null
+          : null
+        setSelectedSnaps(prev => {
+          const curSnap = prev.get(item.id)
+          if (!curSnap || !isSameTransferSnapshot(curSnap, item)) return prev
+          const next = new Map(prev)
+          const wasOnlySelected = next.size <= 1
+          next.delete(item.id)
+          if (!replacedByOther && wasOnlySelected && liveNeighbor) {
+            next.set(liveNeighbor.id, toSnapRef(liveNeighbor))
+          }
+          return next
+        })
+        if (
+          !replacedByOther &&
+          liveNeighbor &&
+          (isSameTransferSnapshot(anchorSnap, item) || focusWasInRecords)
+        ) {
+          setAnchorSnap(toSnapRef(liveNeighbor))
+          if (focusWasInRecords) {
+            window.requestAnimationFrame(() => {
+              document
+                .querySelector<HTMLElement>(
+                  `.transfer-views-root [data-transfer-id="${CSS.escape(liveNeighbor.id)}"]`,
+                )
+                ?.focus({ preventScroll: true })
+            })
           }
         }
         void refreshStatusOnly().catch(() => {})
@@ -1558,69 +1994,96 @@ export function DesktopApp() {
         notify(formatError(e))
       }
     },
-    [anchorId, filteredItems, notify, refreshStatusOnly],
+    [anchorSnap, closeQuickLook, commitFetchedQlItem, commitItems, filteredItems, notify, refreshStatusOnly],
   )
 
   const handleTogglePin = useCallback(
     async (item: TransferItem) => {
+      const mutGuard = beginDesktopMutation(item)
       try {
         const updated = await updateTransfer(item.id, { pinned: !item.pinned }, item)
-        commitFetchedQlItem(prev =>
-          isSameTransferSnapshot(prev, updated) ? mergeTransferPreservingText(prev, updated) : prev,
-        )
-        commitItems(prev =>
-          prev
-            .map(x =>
-              isSameTransferSnapshot(x, updated) ? mergeTransferPreservingText(x, updated) : x,
-            )
-            .sort((a, b) => {
-              if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
-              if (a.created_at !== b.created_at) return b.created_at.localeCompare(a.created_at)
-              return b.id.localeCompare(a.id)
-            }),
-        )
+        if (!mutGuard.invalidated && isSameTransferSnapshot(item, updated)) {
+          const merged = mergeTransferPreservingText(item, updated)
+          commitFetchedQlItem(prev =>
+            isSameTransferSnapshot(prev, merged) ? mergeTransferPreservingText(prev, merged) : prev,
+          )
+          const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
+          const activeScope = makeScopeKey(cNav, cKind, cQ)
+          const cur =
+            hasMoreRef.current &&
+            pageCursorRef.current?.gen === committedQueryGenRef.current &&
+            pageCursorRef.current.scopeKey === activeScope
+              ? pageCursorRef.current
+              : null
+          commitItems(prev =>
+            applyDesktopRealtimeOp(prev, { event: 'transfer_updated', data: merged }, cNav, cKind, cQ, cur),
+          )
+        }
         const dt = getDict(getActiveUiLang())
         notify(!item.pinned ? dt.toastPinned : dt.toastUnpinned)
       } catch (e) {
         notify(formatError(e))
+      } finally {
+        inFlightMutationsRef.current.delete(mutGuard)
       }
     },
-    [commitFetchedQlItem, commitItems, notify],
+    [applyDesktopRealtimeOp, beginDesktopMutation, commitFetchedQlItem, commitItems, notify],
+  )
+
+  const handleRotateItem = useCallback(
+    async (item: TransferItem, delta: number) => {
+      const mutGuard = beginDesktopMutation(item)
+      try {
+        const updated = await rotateTransfer(item.id, delta, item)
+        if (!mutGuard.invalidated && isSameTransferSnapshot(item, updated)) {
+          const merged = mergeTransferPreservingText(item, updated)
+          commitFetchedQlItem(prev =>
+            isSameTransferSnapshot(prev, merged) ? mergeTransferPreservingText(prev, merged) : prev,
+          )
+          commitItems(prev =>
+            prev.map(x =>
+              isSameTransferSnapshot(x, merged) ? mergeTransferPreservingText(x, merged) : x,
+            ),
+          )
+        }
+      } finally {
+        inFlightMutationsRef.current.delete(mutGuard)
+      }
+    },
+    [beginDesktopMutation, commitFetchedQlItem, commitItems],
   )
 
   const handleToggleArchive = useCallback(
     async (item: TransferItem): Promise<boolean> => {
       const nextArchived = !item.archived_at
+      const selectedAtStart = selectedSnapsRef.current.get(item.id)
+      const mutGuard = beginDesktopMutation(item)
       try {
         const updated = await updateTransfer(item.id, { archived: nextArchived }, item)
-        const merged = mergeTransferPreservingText(item, updated)
-        commitFetchedQlItem(prev =>
-          isSameTransferSnapshot(prev, merged) ? mergeTransferPreservingText(prev, merged) : prev,
-        )
-        const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
-        if (!matchesActiveFilter(merged, cNav, cKind, cQ)) {
-          commitItems(prev => prev.filter(x => !isSameTransferSnapshot(x, merged)))
-        } else {
-          commitItems(prev => {
-            const existing = prev.find(x => x.id === merged.id)
-            if (existing && !isSameTransferSnapshot(existing, merged)) {
-              return prev
-            }
-            return [
-              mergeTransferPreservingText(existing, merged),
-              ...prev.filter(x => x.id !== merged.id),
-            ]
-          })
-        }
-        const replacedByOther = itemsRef.current.some(
-          x => x.id === item.id && !isSameTransferSnapshot(x, item),
-        )
-        if (!replacedByOther) {
-          setSelectedIds(prev => {
-            const next = new Set(prev)
-            next.delete(item.id)
-            return next
-          })
+        if (!mutGuard.invalidated && isSameTransferSnapshot(item, updated)) {
+          const merged = mergeTransferPreservingText(item, updated)
+          commitFetchedQlItem(prev =>
+            isSameTransferSnapshot(prev, merged) ? mergeTransferPreservingText(prev, merged) : prev,
+          )
+          const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
+          const activeScope = makeScopeKey(cNav, cKind, cQ)
+          const cur =
+            hasMoreRef.current &&
+            pageCursorRef.current?.gen === committedQueryGenRef.current &&
+            pageCursorRef.current.scopeKey === activeScope
+              ? pageCursorRef.current
+              : null
+          commitItems(prev =>
+            applyDesktopRealtimeOp(prev, { event: 'transfer_updated', data: merged }, cNav, cKind, cQ, cur),
+          )
+          if (selectedAtStart && isSameTransferSnapshot(selectedAtStart, item)) {
+            setSelectedSnaps(prev => {
+              if (prev.get(item.id) !== selectedAtStart) return prev
+              const next = new Map(prev)
+              next.delete(item.id)
+              return next
+            })
+          }
         }
         void refreshStatusOnly().catch(() => {})
         const dt = getDict(getActiveUiLang())
@@ -1629,22 +2092,27 @@ export function DesktopApp() {
       } catch (e) {
         notify(formatError(e))
         return false
+      } finally {
+        inFlightMutationsRef.current.delete(mutGuard)
       }
     },
-    [notify, refreshStatusOnly],
+    [applyDesktopRealtimeOp, beginDesktopMutation, commitFetchedQlItem, commitItems, notify, refreshStatusOnly],
   )
 
   const handleBatchArchive = useCallback(
     async (archive: boolean) => {
-      const snaps = visibleSelectedItems.map(i => ({
-        id: i.id,
-        sha256: i.sha256,
-        created_at: i.created_at,
-      }))
+      const snaps = visibleSelectedItems.map(toSnapRef)
       if (!snaps.length) return
       try {
         const res = await batchTransfers(archive ? 'archive' : 'unarchive', snaps)
-        setSelectedIds(new Set())
+        setSelectedSnaps(prev => {
+          if (prev.size === 0) return prev
+          const next = new Map(prev)
+          for (const s of snaps) {
+            if (isSameTransferSnapshot(s, next.get(s.id))) next.delete(s.id)
+          }
+          return next
+        })
         setSelectionMode(false)
         const isEnNow = getActiveUiLang() === 'en'
         notify(
@@ -1664,29 +2132,29 @@ export function DesktopApp() {
   )
 
   const handleBatchDelete = useCallback(async () => {
-    const snaps = visibleSelectedItems.map(i => ({
-      id: i.id,
-      sha256: i.sha256,
-      created_at: i.created_at,
-    }))
+    const snaps = visibleSelectedItems.map(toSnapRef)
     if (!snaps.length) return
-    const idSet = new Set(snaps.map(s => s.id))
+    const snapMap = new Map(snaps.map(s => [s.id, s]))
     const focusWasInRecords = Boolean(
       (document.activeElement as HTMLElement | null)?.closest('.transfer-views-root'),
     )
-    const firstDelIdx = filteredItems.findIndex(x => idSet.has(x.id))
+    const firstDelIdx = filteredItems.findIndex(x =>
+      isSameTransferSnapshot(x, snapMap.get(x.id)),
+    )
     let neighbor: TransferItem | null = null
     if (firstDelIdx >= 0) {
       for (let i = firstDelIdx + 1; i < filteredItems.length; i++) {
-        if (!idSet.has(filteredItems[i].id)) {
-          neighbor = filteredItems[i]
+        const row = filteredItems[i]
+        if (!isSameTransferSnapshot(row, snapMap.get(row.id))) {
+          neighbor = row
           break
         }
       }
       if (!neighbor) {
         for (let i = firstDelIdx - 1; i >= 0; i--) {
-          if (!idSet.has(filteredItems[i].id)) {
-            neighbor = filteredItems[i]
+          const row = filteredItems[i]
+          if (!isSameTransferSnapshot(row, snapMap.get(row.id))) {
+            neighbor = row
             break
           }
         }
@@ -1701,27 +2169,25 @@ export function DesktopApp() {
           closeQuickLook(matchingSnap)
         }
       }
-      const survivingReplacedIds = new Set(
-        itemsRef.current
-          .filter(x => idSet.has(x.id) && !snaps.some(s => isSameTransferSnapshot(x, s)))
-          .map(x => x.id),
-      )
-      setSelectedIds(prev => {
-        if (survivingReplacedIds.size === 0) return new Set()
-        const kept = new Set<string>()
-        for (const sid of prev) {
-          if (survivingReplacedIds.has(sid)) kept.add(sid)
+      setSelectedSnaps(prev => {
+        if (prev.size === 0) return prev
+        const next = new Map(prev)
+        for (const s of snaps) {
+          if (isSameTransferSnapshot(s, next.get(s.id))) next.delete(s.id)
         }
-        return kept
+        return next
       })
       setSelectionMode(false)
-      if (neighbor && survivingReplacedIds.size === 0) {
-        setAnchorId(neighbor.id)
+      const liveNeighbor = neighbor
+        ? itemsRef.current.find(x => isSameTransferSnapshot(x, neighbor)) ?? null
+        : null
+      if (liveNeighbor) {
+        setAnchorSnap(toSnapRef(liveNeighbor))
         if (focusWasInRecords) {
           window.requestAnimationFrame(() => {
             document
               .querySelector<HTMLElement>(
-                `.transfer-views-root [data-transfer-id="${CSS.escape(neighbor.id)}"]`,
+                `.transfer-views-root [data-transfer-id="${CSS.escape(liveNeighbor.id)}"]`,
               )
               ?.focus({ preventScroll: true })
           })
@@ -1757,22 +2223,27 @@ export function DesktopApp() {
   }, [archivableVisibleItems, notify])
 
   const handleInlineTextSent = useCallback(
-    (created: TransferItem) => {
+    (created: TransferItem, rawToken?: unknown) => {
+      const guard = rawToken as InFlightCreateGuard | undefined
       void refreshStatusOnly().catch(() => {})
       const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
-      if (matchesActiveFilter(created, cNav, cKind, cQ)) {
-        commitItems(prev => [created, ...prev.filter(x => x.id !== created.id)])
-        setSelectedIds(new Set([created.id]))
-        setAnchorId(created.id)
+      const selectedFirst = applyCreatedItems([created], guard, cNav, cKind, cQ)
+      if (selectedFirst) {
+        setSelectedSnaps(singleSnapMap(selectedFirst))
+        setAnchorSnap(toSnapRef(selectedFirst))
       }
     },
-    [refreshStatusOnly],
+    [applyCreatedItems, refreshStatusOnly],
   )
 
   const handleQuickLookOpen = useCallback(
     (item: TransferItem) => {
-      setSelectedIds(prev => (prev.size > 1 && prev.has(item.id) ? prev : new Set([item.id])))
-      setAnchorId(item.id)
+      setSelectedSnaps(prev =>
+        prev.size > 1 && isSameTransferSnapshot(item, prev.get(item.id))
+          ? prev
+          : singleSnapMap(item),
+      )
+      setAnchorSnap(toSnapRef(item))
       openQuickLookForItem(item)
     },
     [openQuickLookForItem],
@@ -1799,38 +2270,48 @@ export function DesktopApp() {
   )
 
   const handlePickSendFiles = useCallback(async () => {
+    if (!isTauriDesktop()) {
+      webFileInputRef.current?.click()
+      return
+    }
+    const guard = beginDesktopCreate()
     try {
-      if (isTauriDesktop()) {
-        const created = await pickOutboxFiles<TransferItem>()
-        if (created.length) {
-          void refreshStatusOnly().catch(() => {})
-          const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
-          if (cNav === 'settings' || cNav === 'archived') {
-            navigateTo('outbound')
-          } else {
-            const matching = created.filter(c => matchesActiveFilter(c, cNav, cKind, cQ))
-            if (matching.length) {
-              commitItems(prev => {
-                const ids = new Set(matching.map(c => c.id))
-                return [...matching, ...prev.filter(x => !ids.has(x.id))]
+      const created = await pickOutboxFiles<TransferItem>()
+      if (created.length) {
+        void refreshStatusOnly().catch(() => {})
+        const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
+        if (cNav === 'settings' || cNav === 'archived') {
+          navigateTo('outbound')
+          const firstAlive = !guard.batchChanged
+            ? created.find(c => {
+                if (guard.deletedEvents.some(d => matchesDeletedEvent(c, d))) return false
+                const rep = guard.replacedIds.get(c.id)
+                return !(rep && (rep.sha256 !== c.sha256 || rep.created_at !== c.created_at))
               })
-            }
+            : undefined
+          if (firstAlive) {
+            setSelectedSnaps(singleSnapMap(firstAlive))
+            setAnchorSnap(toSnapRef(firstAlive))
           }
-          setSelectedIds(new Set([created[0].id]))
-          setAnchorId(created[0].id)
-          notify(
-  getActiveUiLang() === 'en'
-    ? `Queued ${created.length} file(s) for iPhone`
-    : `已加入发往手机队列（${created.length} 项）`,
-)
+        } else {
+          const selectedFirst = applyCreatedItems(created, guard, cNav, cKind, cQ)
+          if (selectedFirst) {
+            setSelectedSnaps(singleSnapMap(selectedFirst))
+            setAnchorSnap(toSnapRef(selectedFirst))
+          }
         }
-      } else {
-        webFileInputRef.current?.click()
+        notify(
+          getActiveUiLang() === 'en'
+            ? `Queued ${created.length} file(s) for iPhone`
+            : `已加入发往手机队列（${created.length} 项）`,
+        )
       }
     } catch (e) {
       notify(formatError(e))
+    } finally {
+      inFlightCreatesRef.current.delete(guard)
     }
-  }, [debouncedQuery, kindFilter, nav, navigateTo, notify, refreshStatusOnly])
+  }, [applyCreatedItems, beginDesktopCreate, navigateTo, notify, refreshStatusOnly, setSelectedSnaps])
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -1872,7 +2353,7 @@ export function DesktopApp() {
         if (selectionMode || visibleSelectedItems.length > 1) {
           e.preventDefault()
           setSelectionMode(false)
-          setSelectedIds(new Set())
+          setSelectedSnaps(new Map())
           return
         }
       }
@@ -1881,7 +2362,12 @@ export function DesktopApp() {
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && nav !== 'settings') {
         e.preventDefault()
-        setSelectedIds(new Set(filteredItems.map(i => i.id)))
+        const next = new Map<string, TransferSnapshotRef>()
+        for (const row of filteredItems) {
+          next.set(row.id, toSnapRef(row))
+        }
+        setSelectedSnaps(next)
+        if (filteredItems[0]) setAnchorSnap(toSnapRef(filteredItems[0]))
         return
       }
 
@@ -1891,7 +2377,7 @@ export function DesktopApp() {
         const focusedAttr = target?.closest('[data-transfer-id]')?.getAttribute('data-transfer-id')
         const current =
           (focusedAttr ? filteredItems.find(i => i.id === focusedAttr) : null) ||
-          filteredItems.find(i => i.id === primarySelectedId) ||
+          primarySelectedItem ||
           filteredItems[0] ||
           null
         if (!current) return
@@ -1901,9 +2387,9 @@ export function DesktopApp() {
           handleSelectClick(current.id, { toggle: true, range: false })
         } else {
           if (!multiActive) {
-            setSelectedIds(new Set([current.id]))
+            setSelectedSnaps(singleSnapMap(current))
           }
-          setAnchorId(current.id)
+          setAnchorSnap(toSnapRef(current))
           openQuickLookForItem(current)
         }
         return
@@ -1921,8 +2407,11 @@ export function DesktopApp() {
 
         e.preventDefault()
         const focusedAttr = target?.closest('[data-transfer-id]')?.getAttribute('data-transfer-id')
-        const baseId = focusedAttr || primarySelectedId
-        const idx = filteredItems.findIndex(i => i.id === baseId)
+        const idx = focusedAttr
+          ? filteredItems.findIndex(i => i.id === focusedAttr)
+          : primarySelectedItem
+            ? filteredItems.findIndex(i => isSameTransferSnapshot(i, primarySelectedItem))
+            : -1
         let step = 1
         if (viewMode === 'grid' && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
           step = Math.max(1, gridColsRef.current)
@@ -1932,19 +2421,18 @@ export function DesktopApp() {
         const nextItem = filteredItems[nextIdx]
         if (nextItem) {
           if (!multiActive) {
-            setSelectedIds(new Set([nextItem.id]))
+            setSelectedSnaps(singleSnapMap(nextItem))
           }
-          setAnchorId(nextItem.id)
+          setAnchorSnap(toSnapRef(nextItem))
           scrollItemIntoView(nextItem.id, nextIdx)
         }
         return
       }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && nav !== 'settings') {
-        const current = filteredItems.find(i => i.id === primarySelectedId)
-        if (current) {
+        if (primarySelectedItem) {
           e.preventDefault()
-          void handleCopyItem(current)
+          void handleCopyItem(primarySelectedItem)
         }
         return
       }
@@ -1953,12 +2441,9 @@ export function DesktopApp() {
         if (visibleSelectedItems.length > 1) {
           e.preventDefault()
           void handleBatchArchive(nav !== 'archived')
-        } else if (primarySelectedId) {
-          const current = filteredItems.find(i => i.id === primarySelectedId)
-          if (current) {
-            e.preventDefault()
-            void handleToggleArchive(current)
-          }
+        } else if (primarySelectedItem) {
+          e.preventDefault()
+          void handleToggleArchive(primarySelectedItem)
         }
         return
       }
@@ -1967,12 +2452,9 @@ export function DesktopApp() {
         if (visibleSelectedItems.length > 1) {
           e.preventDefault()
           void handleBatchDelete()
-        } else if (primarySelectedId) {
-          const current = filteredItems.find(i => i.id === primarySelectedId)
-          if (current) {
-            e.preventDefault()
-            void handleDeleteItem(current)
-          }
+        } else if (primarySelectedItem) {
+          e.preventDefault()
+          void handleDeleteItem(primarySelectedItem)
         }
       }
     }
@@ -1982,20 +2464,17 @@ export function DesktopApp() {
       const files = Array.from(e.clipboardData?.files || [])
       if (files.length > 0) {
         e.preventDefault()
+        const guard = beginDesktopCreate()
         void uploadFilesWithProgress(files, 'outbound')
           .then(created => {
             if (created.length) {
               void refreshStatusOnly().catch(() => {})
               const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
-              const matching = created.filter(c => matchesActiveFilter(c, cNav, cKind, cQ))
-              if (matching.length) {
-                commitItems(prev => {
-                  const ids = new Set(matching.map(c => c.id))
-                  return [...matching, ...prev.filter(x => !ids.has(x.id))]
-                })
+              const selectedFirst = applyCreatedItems(created, guard, cNav, cKind, cQ)
+              if (selectedFirst) {
+                setSelectedSnaps(singleSnapMap(selectedFirst))
+                setAnchorSnap(toSnapRef(selectedFirst))
               }
-              setSelectedIds(new Set([created[0].id]))
-              setAnchorId(created[0].id)
               notify(
                 getActiveUiLang() === 'en'
                   ? `Queued ${created.length} clipboard file(s) for iPhone`
@@ -2004,12 +2483,16 @@ export function DesktopApp() {
             }
           })
           .catch(err => notify(formatError(err)))
+          .finally(() => {
+            inFlightCreatesRef.current.delete(guard)
+          })
         return
       }
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return
       const text = e.clipboardData?.getData('text/plain')?.trim()
       if (text) {
         e.preventDefault()
+        const guard = beginDesktopCreate()
         void apiFetch<TransferItem>('/api/transfers/text', {
           method: 'POST',
           body: JSON.stringify({ text, direction: 'outbound', channel: 'desktop' }),
@@ -2017,14 +2500,17 @@ export function DesktopApp() {
           .then(created => {
             void refreshStatusOnly().catch(() => {})
             const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
-            if (matchesActiveFilter(created, cNav, cKind, cQ)) {
-              commitItems(prev => [created, ...prev.filter(x => x.id !== created.id)])
+            const selectedFirst = applyCreatedItems([created], guard, cNav, cKind, cQ)
+            if (selectedFirst) {
+              setSelectedSnaps(singleSnapMap(selectedFirst))
+              setAnchorSnap(toSnapRef(selectedFirst))
             }
-            setSelectedIds(new Set([created.id]))
-            setAnchorId(created.id)
             notify(getDict(getActiveUiLang()).toastClipTextSent)
           })
           .catch(err => notify(formatError(err)))
+          .finally(() => {
+            inFlightCreatesRef.current.delete(guard)
+          })
       }
     }
 
@@ -2035,7 +2521,9 @@ export function DesktopApp() {
       window.removeEventListener('paste', onPaste)
     }
   }, [
-    commitItems,
+    applyCreatedItems,
+    beginDesktopCreate,
+    closeQuickLook,
     filteredItems,
     handleBatchArchive,
     handleBatchDelete,
@@ -2047,7 +2535,8 @@ export function DesktopApp() {
     nav,
     navigateTo,
     notify,
-    primarySelectedId,
+    openQuickLookForItem,
+    primarySelectedItem,
     quickLookId,
     refreshStatusOnly,
     scrollItemIntoView,
@@ -2060,6 +2549,7 @@ export function DesktopApp() {
     const files = Array.from(e.target.files || [])
     e.target.value = ''
     if (!files.length) return
+    const guard = beginDesktopCreate()
     try {
       const created = await uploadFilesWithProgress(files, 'outbound')
       if (created.length) {
@@ -2067,25 +2557,34 @@ export function DesktopApp() {
         const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
         if (cNav === 'settings' || cNav === 'archived') {
           navigateTo('outbound')
+          const firstAlive = !guard.batchChanged
+            ? created.find(c => {
+                if (guard.deletedEvents.some(d => matchesDeletedEvent(c, d))) return false
+                const rep = guard.replacedIds.get(c.id)
+                return !(rep && (rep.sha256 !== c.sha256 || rep.created_at !== c.created_at))
+              })
+            : undefined
+          if (firstAlive) {
+            setSelectedSnaps(singleSnapMap(firstAlive))
+            setAnchorSnap(toSnapRef(firstAlive))
+          }
         } else {
-          const matching = created.filter(c => matchesActiveFilter(c, cNav, cKind, cQ))
-          if (matching.length) {
-            commitItems(prev => {
-              const ids = new Set(matching.map(c => c.id))
-              return [...matching, ...prev.filter(x => !ids.has(x.id))]
-            })
+          const selectedFirst = applyCreatedItems(created, guard, cNav, cKind, cQ)
+          if (selectedFirst) {
+            setSelectedSnaps(singleSnapMap(selectedFirst))
+            setAnchorSnap(toSnapRef(selectedFirst))
           }
         }
-        setSelectedIds(new Set([created[0].id]))
-        setAnchorId(created[0].id)
         notify(
-  getActiveUiLang() === 'en'
-    ? `Queued ${created.length} file(s) for iPhone`
-    : `已加入发往手机队列（${created.length} 项）`,
-)
+          getActiveUiLang() === 'en'
+            ? `Queued ${created.length} file(s) for iPhone`
+            : `已加入发往手机队列（${created.length} 项）`,
+        )
       }
     } catch (err) {
       notify(formatError(err))
+    } finally {
+      inFlightCreatesRef.current.delete(guard)
     }
   }
 
@@ -2179,26 +2678,28 @@ export function DesktopApp() {
           setDragHover(false)
           const files = Array.from(e.dataTransfer.files || [])
           if (files.length) {
-            void uploadFilesWithProgress(files, 'outbound').then(created => {
-              if (created.length) {
-                void refreshStatusOnly().catch(() => {})
-                const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
-                const matching = created.filter(c => matchesActiveFilter(c, cNav, cKind, cQ))
-                if (matching.length) {
-                  commitItems(prev => {
-                    const ids = new Set(matching.map(c => c.id))
-                    return [...matching, ...prev.filter(x => !ids.has(x.id))]
-                  })
+            const guard = beginDesktopCreate()
+            void uploadFilesWithProgress(files, 'outbound')
+              .then(created => {
+                if (created.length) {
+                  void refreshStatusOnly().catch(() => {})
+                  const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
+                  const selectedFirst = applyCreatedItems(created, guard, cNav, cKind, cQ)
+                  if (selectedFirst) {
+                    setSelectedSnaps(singleSnapMap(selectedFirst))
+                    setAnchorSnap(toSnapRef(selectedFirst))
+                  }
+                  notify(
+                    getActiveUiLang() === 'en'
+                      ? `Queued ${created.length} file(s) for iPhone`
+                      : `已加入发往手机队列（${created.length} 项）`,
+                  )
                 }
-                setSelectedIds(new Set([created[0].id]))
-                setAnchorId(created[0].id)
-                notify(
-  getActiveUiLang() === 'en'
-    ? `Queued ${created.length} file(s) for iPhone`
-    : `已加入发往手机队列（${created.length} 项）`,
-)
-              }
-            })
+              })
+              .catch(err => notify(formatError(err)))
+              .finally(() => {
+                inFlightCreatesRef.current.delete(guard)
+              })
           }
         }
       }}
@@ -2475,7 +2976,9 @@ export function DesktopApp() {
         {showQuickSendBar && (
           <QuickSendBar
             lang={lang}
+            onBeforeSend={beginDesktopCreate}
             onSent={handleInlineTextSent}
+            onSendSettled={releaseDesktopCreate}
             onPickFiles={() => void handlePickSendFiles()}
             notify={notify}
           />
@@ -2656,7 +3159,7 @@ export function DesktopApp() {
                 type="button"
                 className="dock-btn"
                 onClick={() => {
-                  setSelectedIds(new Set())
+                  setSelectedSnaps(new Map())
                   setSelectionMode(false)
                 }}
               >
@@ -2680,40 +3183,32 @@ export function DesktopApp() {
       {qlPresence.mounted && activeQlItem && (
         <QuickLook
           item={activeQlItem}
+          openSeq={qlSession?.openSeq ?? 0}
           lang={lang}
           stage={qlPresence.stage}
           baseUrl={baseUrl}
           hasPrev={qlIndex > 0}
           hasNext={qlIndex >= 0 && qlIndex < filteredItems.length - 1}
+          isSessionActive={isQuickLookSessionActive}
+          ensureSessionValid={ensureQuickLookSessionValid}
           onPrev={() => {
             if (qlIndex > 0) {
               const prev = filteredItems[qlIndex - 1]
-              setSelectedIds(new Set([prev.id]))
-              setAnchorId(prev.id)
+              setSelectedSnaps(singleSnapMap(prev))
+              setAnchorSnap(toSnapRef(prev))
               openQuickLookForItem(prev)
             }
           }}
           onNext={() => {
             if (qlIndex >= 0 && qlIndex < filteredItems.length - 1) {
               const next = filteredItems[qlIndex + 1]
-              setSelectedIds(new Set([next.id]))
-              setAnchorId(next.id)
+              setSelectedSnaps(singleSnapMap(next))
+              setAnchorSnap(toSnapRef(next))
               openQuickLookForItem(next)
             }
           }}
           onClose={expectedSnap => closeQuickLook(expectedSnap)}
-          onUpdated={updated => {
-            commitFetchedQlItem(prev =>
-              isSameTransferSnapshot(prev, updated)
-                ? mergeTransferPreservingText(prev, updated)
-                : prev,
-            )
-            commitItems(prev =>
-              prev.map(x =>
-                isSameTransferSnapshot(x, updated) ? mergeTransferPreservingText(x, updated) : x,
-              ),
-            )
-          }}
+          onRotate={handleRotateItem}
           onToggleArchive={handleToggleArchive}
           notify={notify}
         />

@@ -30,8 +30,12 @@ struct RecentTextEntry {
     id: String,
 }
 
+static NEXT_ROLLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone)]
 struct UnpersistedRollbackItem {
+    seq: u64,
+    op_seq: i64,
     export_path: String,
     expected_parent: String,
     expected_size: i64,
@@ -409,12 +413,15 @@ impl TransferEngine {
         let queue_arc = self.unpersisted_rollbacks.clone();
         let db_arc = self.db.clone();
         let mut guard = queue_arc.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard
-            .0
-            .iter_mut()
-            .find(|x| x.export_path == entry.export_path)
-        {
-            *existing = entry;
+        if let Some(existing) = guard.0.iter_mut().find(|x| {
+            x.export_path == entry.export_path
+                && x.expected_file_id == entry.expected_file_id
+                && x.expected_sha256 == entry.expected_sha256
+                && x.expected_size == entry.expected_size
+                && x.expected_parent == entry.expected_parent
+        }) {
+            existing.op_seq = existing.op_seq.max(entry.op_seq);
+            existing.seq = entry.seq;
         } else {
             guard.0.push(entry);
         }
@@ -439,7 +446,7 @@ impl TransferEngine {
                     }
                     continue;
                 }
-                let mut resolved_paths: Vec<String> = Vec::new();
+                let mut resolved_entries: Vec<(String, u64)> = Vec::new();
                 let mut persisted_any = false;
                 for item in snapshot {
                     let p_buf = PathBuf::from(&item.export_path);
@@ -459,19 +466,24 @@ impl TransferEngine {
                     .await
                     .unwrap_or(crate::win_shell::MirrorCleanupResult::RetryLater);
                     if del_res == crate::win_shell::MirrorCleanupResult::Dequeue {
-                        resolved_paths.push(item.export_path);
+                        resolved_entries.push((item.export_path, item.seq));
                         continue;
                     }
-                    match db_arc.enqueue_pending_export_rollback_with_parent(
+                    match db_arc.enqueue_pending_export_rollback_if_absent_or_same(
                         &item.export_path,
                         &item.expected_parent,
                         item.expected_size,
                         Some(&item.expected_sha256),
                         item.expected_file_id.as_deref(),
+                        Some(item.op_seq),
                     ) {
-                        Ok(()) => {
+                        Ok(true) => {
                             persisted_any = true;
-                            resolved_paths.push(item.export_path);
+                            resolved_entries.push((item.export_path, item.seq));
+                        }
+                        Ok(false) => {
+                            // A newer generation B already persisted its own rollback record at `export_path`;
+                            // keep A in memory so the next loop re-verifies disk identity and dequeues A cleanly without clobbering B!
                         }
                         Err(e) => {
                             eprintln!(
@@ -490,8 +502,12 @@ impl TransferEngine {
                 }
                 {
                     let mut g = queue_for_task.lock().unwrap_or_else(|e| e.into_inner());
-                    if !resolved_paths.is_empty() {
-                        g.0.retain(|x| !resolved_paths.contains(&x.export_path));
+                    if !resolved_entries.is_empty() {
+                        g.0.retain(|x| {
+                            !resolved_entries
+                                .iter()
+                                .any(|(p, s)| p == &x.export_path && *s == x.seq)
+                        });
                     }
                     if g.0.is_empty() {
                         g.1 = None;
@@ -864,19 +880,25 @@ impl TransferEngine {
         } else {
             clean_base
         };
-        let Some((created, staged_fid)) = self
-            .export_to_explicit_root(blob_path, &mirror_name, "outbound", Path::new(&target_save_root))
+        let Some((created, staged_fid, export_seq)) = self
+            .export_to_explicit_root_with_seq(
+                blob_path,
+                &mirror_name,
+                "outbound",
+                Path::new(&target_save_root),
+            )
             .await
         else {
             return finish_without_cas(None);
         };
 
-        self.commit_or_rollback_outbound_mirror_announce(
+        self.commit_or_rollback_outbound_mirror_announce_seq(
             item,
             &target_save_root,
             gen_at_start,
             created,
             staged_fid,
+            Some(export_seq),
             announce,
         )
         .await
@@ -934,6 +956,28 @@ impl TransferEngine {
         expected_gen: u64,
         created: String,
         staged_fid: Option<String>,
+        announce: ExportCasAnnounce<'a>,
+    ) -> PostCommitExportOutcome {
+        self.commit_or_rollback_outbound_mirror_announce_seq(
+            item,
+            target_save_root,
+            expected_gen,
+            created,
+            staged_fid,
+            None,
+            announce,
+        )
+        .await
+    }
+
+    async fn commit_or_rollback_outbound_mirror_announce_seq<'a>(
+        &self,
+        item: &TransferItem,
+        target_save_root: &str,
+        expected_gen: u64,
+        created: String,
+        staged_fid: Option<String>,
+        published_seq: Option<i64>,
         announce: ExportCasAnnounce<'a>,
     ) -> PostCommitExportOutcome {
         let fallback_active_check = || match announce {
@@ -995,20 +1039,24 @@ impl TransferEngine {
                 PostCommitExportOutcome::Active(Some(created))
             }
             ExportCasOutcome::OldPathMismatch => {
-                self.db.queue_mirror_cleanup(
+                let op_seq = published_seq.unwrap_or_else(crate::db::next_op_seq);
+                self.db.queue_mirror_cleanup_seq(
                     &created,
                     item.size_bytes,
                     Some(&item.sha256),
                     staged_fid.as_deref(),
+                    op_seq,
                 );
                 PostCommitExportOutcome::Active(None)
             }
             ExportCasOutcome::RecordInvalidated => {
-                self.db.queue_mirror_cleanup(
+                let op_seq = published_seq.unwrap_or_else(crate::db::next_op_seq);
+                self.db.queue_mirror_cleanup_seq(
                     &created,
                     item.size_bytes,
                     Some(&item.sha256),
                     staged_fid.as_deref(),
+                    op_seq,
                 );
                 PostCommitExportOutcome::RecordInvalidated
             }
@@ -1069,8 +1117,13 @@ impl TransferEngine {
         if !blob_path.exists() {
             return finish_without_cas();
         }
-        let Some((created, staged_fid)) = self
-            .export_to_explicit_root(blob_path, &item.name, "inbound", Path::new(&target_save_root))
+        let Some((created, staged_fid, export_seq)) = self
+            .export_to_explicit_root_with_seq(
+                blob_path,
+                &item.name,
+                "inbound",
+                Path::new(&target_save_root),
+            )
             .await
         else {
             return finish_without_cas();
@@ -1080,12 +1133,13 @@ impl TransferEngine {
             barrier().await;
         }
 
-        self.commit_or_rollback_inbound_export_announce(
+        self.commit_or_rollback_inbound_export_announce_seq(
             item,
             &target_save_root,
             gen_at_start,
             created,
             staged_fid,
+            Some(export_seq),
             announce,
         )
         .await
@@ -1140,6 +1194,28 @@ impl TransferEngine {
         expected_gen: u64,
         created: String,
         staged_fid: Option<String>,
+        announce: ExportCasAnnounce<'a>,
+    ) -> PostCommitExportOutcome {
+        self.commit_or_rollback_inbound_export_announce_seq(
+            item,
+            target_save_root,
+            expected_gen,
+            created,
+            staged_fid,
+            None,
+            announce,
+        )
+        .await
+    }
+
+    async fn commit_or_rollback_inbound_export_announce_seq<'a>(
+        &self,
+        item: &TransferItem,
+        target_save_root: &str,
+        expected_gen: u64,
+        created: String,
+        staged_fid: Option<String>,
+        published_seq: Option<i64>,
         announce: ExportCasAnnounce<'a>,
     ) -> PostCommitExportOutcome {
         let fallback_active_check = || match announce {
@@ -1198,6 +1274,7 @@ impl TransferEngine {
             return PostCommitExportOutcome::Active(Some(created));
         }
 
+        let rollback_op_seq = published_seq.unwrap_or_else(crate::db::next_op_seq);
         let root_buf = PathBuf::from(target_save_root);
         let created_buf = PathBuf::from(&created);
         let exp_size = item.size_bytes;
@@ -1216,17 +1293,20 @@ impl TransferEngine {
         .unwrap_or(crate::win_shell::MirrorCleanupResult::RetryLater);
 
         if cleanup_res == crate::win_shell::MirrorCleanupResult::RetryLater {
-            if let Err(persist_err) = self.db.enqueue_pending_export_rollback_with_parent(
+            if let Err(persist_err) = self.db.enqueue_pending_export_rollback_with_parent_seq(
                 &created,
                 target_save_root,
                 item.size_bytes,
                 Some(&item.sha256),
                 staged_fid.as_deref(),
+                rollback_op_seq,
             ) {
                 eprintln!(
                     "[AirBridge] warn: failed to persist pending inbound rollback for {created}: {persist_err}"
                 );
                 self.enqueue_unpersisted_rollback_worker(UnpersistedRollbackItem {
+                    seq: NEXT_ROLLBACK_SEQ.fetch_add(1, Ordering::Relaxed),
+                    op_seq: rollback_op_seq,
                     export_path: created.clone(),
                     expected_parent: target_save_root.to_string(),
                     expected_size: item.size_bytes,
@@ -2390,6 +2470,18 @@ impl TransferEngine {
         direction: &str,
         root_dir: &Path,
     ) -> Option<(String, Option<String>)> {
+        self.export_to_explicit_root_with_seq(blob_path, clean_name, direction, root_dir)
+            .await
+            .map(|(p, fid, _)| (p, fid))
+    }
+
+    async fn export_to_explicit_root_with_seq(
+        &self,
+        blob_path: &Path,
+        clean_name: &str,
+        direction: &str,
+        root_dir: &Path,
+    ) -> Option<(String, Option<String>, i64)> {
         let save_dir = if direction == "outbound" {
             root_dir.join(OUTBOX_MIRROR_SUBDIR)
         } else {
@@ -2445,10 +2537,11 @@ impl TransferEngine {
                 // the fully-written `stage_tmp` to `target` on NTFS, SMB, exFAT, and FAT32 alike — zero partial files!
                 match crate::win_shell::atomic_move_no_overwrite(&stage_tmp, &target) {
                     Ok(()) => {
+                        let export_seq = crate::db::next_op_seq();
                         let final_fid = staged_fid.or_else(|| {
                             crate::win_shell::win32_file_identity(&target).map(|(fid, _)| fid)
                         });
-                        break Some((target.to_string_lossy().into_owned(), final_fid));
+                        break Some((target.to_string_lossy().into_owned(), final_fid, export_seq));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                         idx = match idx.checked_add(1) {

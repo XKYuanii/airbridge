@@ -124,6 +124,19 @@ export type RealtimeMessage =
   | { event: 'device_changed' }
   | { event: 'settings_changed' }
 
+export function compareBinaryDesc(a: string, b: string): number {
+  return a === b ? 0 : a < b ? 1 : -1
+}
+
+export function compareTransferOrder(
+  a: Pick<TransferItem, 'pinned' | 'created_at' | 'id'>,
+  b: Pick<TransferItem, 'pinned' | 'created_at' | 'id'>,
+): number {
+  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+  if (a.created_at !== b.created_at) return compareBinaryDesc(a.created_at, b.created_at)
+  return compareBinaryDesc(a.id, b.id)
+}
+
 export function isSameTransferSnapshot(
   a: Pick<TransferItem, 'id' | 'sha256' | 'created_at'> | null | undefined,
   b: Pick<TransferItem, 'id' | 'sha256' | 'created_at'> | null | undefined,
@@ -358,6 +371,24 @@ export const updateTransfer = (
             expected_created_at: snapshot.created_at,
           }
         : patch,
+    ),
+  })
+
+export const rotateTransfer = (
+  id: string,
+  delta: number,
+  snapshot?: Pick<TransferItem, 'sha256' | 'created_at'>,
+) =>
+  apiFetch<TransferItem>(`/api/transfers/${encodeURIComponent(id)}/rotate`, {
+    method: 'POST',
+    body: JSON.stringify(
+      snapshot
+        ? {
+            delta,
+            expected_sha256: snapshot.sha256,
+            expected_created_at: snapshot.created_at,
+          }
+        : { delta },
     ),
   })
 

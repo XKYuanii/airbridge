@@ -312,12 +312,15 @@ fn verify_expected_snapshot(
     expected_sha256: Option<&str>,
     expected_created_at: Option<&str>,
 ) -> bool {
-    let clean_sha = expected_sha256.map(str::trim).filter(|s| !s.is_empty());
-    let clean_created = expected_created_at.map(str::trim).filter(|s| !s.is_empty());
-    match (clean_sha, clean_created) {
+    match (expected_sha256, expected_created_at) {
         (None, None) => true,
-        (Some(exp_sha), Some(exp_created)) => {
-            db::constant_time_eq(&item.sha256, exp_sha) && item.created_at == exp_created
+        (Some(raw_sha), Some(raw_created)) => {
+            let exp_sha = raw_sha.trim();
+            let exp_created = raw_created.trim();
+            !exp_sha.is_empty()
+                && !exp_created.is_empty()
+                && db::constant_time_eq(&item.sha256, exp_sha)
+                && item.created_at == exp_created
         }
         _ => false,
     }
@@ -339,12 +342,14 @@ fn show_main_window(
         notice_id,
     );
     let verified_target = transfer_id.and_then(|tid| {
-        let clean_sha = expected_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let clean_created = expected_created_at
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if clean_sha.is_none() && clean_created.is_none() {
+        if expected_sha256.is_none() && expected_created_at.is_none() {
+            if let Ok(Some(row)) = state.app_state.db.get_transfer_row_only(&tid) {
+                return Some(FocusTransferPayload {
+                    id: tid,
+                    sha256: Some(row.sha256),
+                    created_at: Some(row.created_at),
+                });
+            }
             return Some(FocusTransferPayload {
                 id: tid,
                 sha256: None,

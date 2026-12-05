@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  apiFetch,
   copyTextCrossContext,
   fetchPdfInfo,
   fetchTransferFullText,
@@ -767,30 +766,44 @@ function PanZoomStage({
 
 interface QuickLookProps {
   item: TransferItem
+  openSeq: number
   lang: UiLang
   stage: PresenceStage
   baseUrl: string
   hasPrev: boolean
   hasNext: boolean
+  isSessionActive: (
+    openSeq: number,
+    snap: Pick<TransferItem, 'id' | 'sha256' | 'created_at'>,
+  ) => boolean
+  ensureSessionValid: (
+    openSeq: number,
+    snap: Pick<TransferItem, 'id' | 'sha256' | 'created_at'>,
+  ) => Promise<boolean>
   onPrev: () => void
   onNext: () => void
-  onClose: (expectedSnapshot?: Pick<TransferItem, 'id' | 'sha256' | 'created_at'>) => void
-  onUpdated: (updated: TransferItem) => void
+  onClose: (
+    expected?: Pick<TransferItem, 'id' | 'sha256' | 'created_at'> | { openSeq: number },
+  ) => void
+  onRotate: (item: TransferItem, delta: number) => Promise<void>
   onToggleArchive: (item: TransferItem) => Promise<boolean>
   notify: (msg: string) => void
 }
 
 export function QuickLook({
   item,
+  openSeq,
   lang,
   stage,
   baseUrl,
   hasPrev,
   hasNext,
+  isSessionActive,
+  ensureSessionValid,
   onPrev,
   onNext,
   onClose,
-  onUpdated,
+  onRotate,
   onToggleArchive,
   notify,
 }: QuickLookProps) {
@@ -812,6 +825,8 @@ export function QuickLook({
   currentItemIdRef.current = item.id
   const currentSnapKeyRef = useRef(currentSnapKey)
   currentSnapKeyRef.current = currentSnapKey
+  const currentOpenSeqRef = useRef(openSeq)
+  currentOpenSeqRef.current = openSeq
 
   const isTextLike = item.kind === 'text' || item.kind === 'code'
   const isPanZoomMedia =
@@ -902,21 +917,18 @@ export function QuickLook({
       created_at: item.created_at,
     }
     const snapKey = `${snap.id}:${snap.sha256}:${snap.created_at}`
+    const startOpenSeq = openSeq
     try {
-      const updated = await apiFetch<TransferItem>(
-        `/api/transfers/${encodeURIComponent(snap.id)}/rotate`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            delta,
-            expected_sha256: snap.sha256,
-            expected_created_at: snap.created_at,
-          }),
-        },
-      )
-      if (mountedRef.current) onUpdated(updated)
+      await onRotate(item, delta)
     } catch (e) {
-      if (mountedRef.current && currentSnapKeyRef.current === snapKey) notify(formatError(e))
+      if (
+        mountedRef.current &&
+        currentOpenSeqRef.current === startOpenSeq &&
+        currentSnapKeyRef.current === snapKey &&
+        isSessionActive(startOpenSeq, snap)
+      ) {
+        notify(formatError(e))
+      }
     }
   }
 
@@ -931,16 +943,21 @@ export function QuickLook({
       created_at: item.created_at,
     }
     const expectedSnapKey = `${snap.id}:${snap.sha256}:${snap.created_at}`
+    const startOpenSeq = openSeq
     const isSameMountedSnap = () =>
-      mountedRef.current && currentSnapKeyRef.current === expectedSnapKey
+      mountedRef.current &&
+      currentOpenSeqRef.current === startOpenSeq &&
+      currentSnapKeyRef.current === expectedSnapKey &&
+      isSessionActive(startOpenSeq, snap)
     try {
+      if (!(await ensureSessionValid(startOpenSeq, snap)) || !isSameMountedSnap()) return
       if (isTauriDesktop()) {
         const mode = isTextLike ? 'text' : 'auto'
         const msg = await copyTransferToClipboard(snap.id, mode, {
           sha256: snap.sha256,
           created_at: snap.created_at,
         })
-        if (mountedRef.current) notify(msg)
+        if (isSameMountedSnap()) notify(msg)
       } else if (isTextLike) {
         let textToCopy = exactFullText
         if (textToCopy === null) {
@@ -948,17 +965,17 @@ export function QuickLook({
             sha256: snap.sha256,
             created_at: snap.created_at,
           })
-          if (!isSameMountedSnap()) return
+          if (!(await ensureSessionValid(startOpenSeq, snap)) || !isSameMountedSnap()) return
           setRemoteTextEntry({ snapKey: expectedSnapKey, text: fetched })
           textToCopy = fetched
         }
         if (!isSameMountedSnap()) return
         const ok = await copyTextCrossContext(textToCopy, isSameMountedSnap)
-        if (!isSameMountedSnap()) return
+        if (!(await ensureSessionValid(startOpenSeq, snap)) || !isSameMountedSnap()) return
         notify(ok ? t.toastCopied : t.toastCopyFailed)
       }
     } catch (e) {
-      if (mountedRef.current) notify(formatError(e))
+      if (isSameMountedSnap()) notify(formatError(e))
     }
   }
 
@@ -972,15 +989,18 @@ export function QuickLook({
     if (e.key.toLowerCase() === 'e' && !e.ctrlKey && !e.metaKey) {
       e.preventDefault()
       e.stopPropagation()
-      const archiveSnap = {
-        id: item.id,
-        sha256: item.sha256,
-        created_at: item.created_at,
-      }
-      const archiveSnapKey = `${archiveSnap.id}:${archiveSnap.sha256}:${archiveSnap.created_at}`
+      const startOpenSeq = openSeq
+      const snap = { id: item.id, sha256: item.sha256, created_at: item.created_at }
+      const archiveSnapKey = `${snap.id}:${snap.sha256}:${snap.created_at}`
       void onToggleArchive(item).then(ok => {
-        if (ok && mountedRef.current && currentSnapKeyRef.current === archiveSnapKey) {
-          onClose(archiveSnap)
+        if (
+          ok &&
+          mountedRef.current &&
+          currentOpenSeqRef.current === startOpenSeq &&
+          currentSnapKeyRef.current === archiveSnapKey &&
+          isSessionActive(startOpenSeq, snap)
+        ) {
+          onClose({ openSeq: startOpenSeq })
         }
       })
       return
@@ -1082,15 +1102,18 @@ export function QuickLook({
               disabled={stage === 'exit'}
               onClick={() => {
                 if (stage === 'exit') return
-                const archiveSnap = {
-                  id: item.id,
-                  sha256: item.sha256,
-                  created_at: item.created_at,
-                }
-                const archiveSnapKey = `${archiveSnap.id}:${archiveSnap.sha256}:${archiveSnap.created_at}`
+                const startOpenSeq = openSeq
+                const snap = { id: item.id, sha256: item.sha256, created_at: item.created_at }
+                const archiveSnapKey = `${snap.id}:${snap.sha256}:${snap.created_at}`
                 void onToggleArchive(item).then(ok => {
-                  if (ok && mountedRef.current && currentSnapKeyRef.current === archiveSnapKey) {
-                    onClose(archiveSnap)
+                  if (
+                    ok &&
+                    mountedRef.current &&
+                    currentOpenSeqRef.current === startOpenSeq &&
+                    currentSnapKeyRef.current === archiveSnapKey &&
+                    isSessionActive(startOpenSeq, snap)
+                  ) {
+                    onClose({ openSeq: startOpenSeq })
                   }
                 })
               }}

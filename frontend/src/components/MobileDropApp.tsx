@@ -3,12 +3,14 @@ import {
   ApiError,
   acknowledgeTransferSnapshot,
   apiFetch,
+  compareTransferOrder,
   copyTextCrossContext,
   fetchMyShortcutUrls,
   fetchTransferFullText,
   formatBytes,
   formatError,
   formatRelativeTime,
+  isSameTransferSnapshot,
   logoutMobileSession,
   matchesDeletedEvent,
   mediaUrl,
@@ -32,14 +34,7 @@ interface OutboundPageCursor {
   id: string
 }
 
-function compareOutboundOrder(
-  a: Pick<TransferItem, 'pinned' | 'created_at' | 'id'>,
-  b: Pick<TransferItem, 'pinned' | 'created_at' | 'id'>,
-): number {
-  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
-  if (a.created_at !== b.created_at) return b.created_at.localeCompare(a.created_at)
-  return b.id.localeCompare(a.id)
-}
+const compareOutboundOrder = compareTransferOrder
 
 function applyOutboundRealtimeOp(
   list: TransferItem[],
@@ -87,7 +82,7 @@ function applyInboundRealtimeOp(list: TransferItem[], msg: RealtimeMessage): Tra
     const existing = list.find(x => x.id === msg.data.id)
     const mergedItem = mergeTransferPreservingText(existing, msg.data)
     return [mergedItem, ...list.filter(x => x.id !== msg.data.id)]
-      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+      .sort(compareTransferOrder)
       .slice(0, 20)
   }
   if (msg.event === 'transfer_updated') {
@@ -106,7 +101,7 @@ function applyInboundRealtimeOp(list: TransferItem[], msg: RealtimeMessage): Tra
       ? list.map(x => (x.id === msg.data.id ? mergeTransferPreservingText(x, msg.data) : x))
       : [msg.data, ...list]
     return next
-      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+      .sort(compareTransferOrder)
       .slice(0, 20)
   }
   if (msg.event === 'transfer_deleted') {
@@ -138,6 +133,14 @@ export function MobileDropApp() {
     },
     [],
   )
+  const inFlightMobileCreatesRef = useRef<
+    Set<{
+      deletedEvents: Array<{ id: string; sha256?: string; created_at?: string }>
+      updatedSnaps: Set<string>
+      replacedIds: Map<string, { sha256: string; created_at: string }>
+      batchChanged: boolean
+    }>
+  >(new Set())
   const pendingCopyOpRef = useRef<{
     id: string
     sha256: string
@@ -343,6 +346,10 @@ export function MobileDropApp() {
     ) {
       return
     }
+    if (reconciledBatchEpochRef.current < lastBatchChangedEpochRef.current) {
+      void loadData().catch(err => notify(formatError(err)))
+      return
+    }
     const cur = snap.cursor
     const myPageReqId = ++nextReqIdRef.current
     activePageReqIdRef.current = myPageReqId
@@ -454,6 +461,10 @@ export function MobileDropApp() {
     const es = new EventSource('/api/events')
     es.onopen = () => {
       if (connectedOnce) {
+        for (const g of inFlightMobileCreatesRef.current) {
+          g.batchChanged = true
+        }
+        lastBatchChangedEpochRef.current += 1
         void loadData().catch(() => {})
       }
       connectedOnce = true
@@ -494,11 +505,26 @@ export function MobileDropApp() {
               inFlightCopy.invalidated = true
             }
           }
+          for (const g of inFlightMobileCreatesRef.current) {
+            if (msg.event === 'transfer_deleted') {
+              g.deletedEvents.push(msg.data)
+            } else if (msg.event === 'transfer_updated') {
+              g.updatedSnaps.add(`${msg.data.id}:${msg.data.sha256}:${msg.data.created_at}`)
+            } else if (msg.event === 'transfer_added') {
+              g.replacedIds.set(msg.data.id, {
+                sha256: msg.data.sha256,
+                created_at: msg.data.created_at,
+              })
+            }
+          }
           const st = committedOutboundRef.current
           const bound = st.hasMore ? st.cursor : null
           commitOutboundItems(prev => applyOutboundRealtimeOp(prev, msg, bound))
           setRecentSent(prev => applyInboundRealtimeOp(prev, msg))
         } else if (msg.event === 'transfers_batch_changed') {
+          for (const g of inFlightMobileCreatesRef.current) {
+            g.batchChanged = true
+          }
           lastBatchChangedEpochRef.current += 1
           void loadData().catch(() => {})
         }
@@ -557,17 +583,52 @@ export function MobileDropApp() {
     const files = Array.from(e.target.files || [])
     e.target.value = ''
     if (!files.length) return
+    const guard = {
+      deletedEvents: [] as Array<{ id: string; sha256?: string; created_at?: string }>,
+      updatedSnaps: new Set<string>(),
+      replacedIds: new Map<string, { sha256: string; created_at: string }>(),
+      batchChanged: false,
+    }
+    inFlightMobileCreatesRef.current.add(guard)
     setUploading(true)
     setProgress(0)
     try {
       const items = await uploadFilesWithProgress(files, 'inbound', (loaded, total) => {
         setProgress(Math.round((loaded / Math.max(1, total)) * 100))
       })
-      setRecentSent(prev => [...items, ...prev].slice(0, 20))
+      if (!guard.batchChanged) {
+        const alive = items.filter(c => {
+          if (guard.deletedEvents.some(d => matchesDeletedEvent(c, d))) return false
+          const rep = guard.replacedIds.get(c.id)
+          if (rep && (rep.sha256 !== c.sha256 || rep.created_at !== c.created_at)) return false
+          return true
+        })
+        if (alive.length > 0) {
+          setRecentSent(prev => {
+            let next = [...prev]
+            for (const c of alive) {
+              const sk = `${c.id}:${c.sha256}:${c.created_at}`
+              const ex = next.find(x => x.id === c.id)
+              if (guard.updatedSnaps.has(sk)) {
+                if (ex && isSameTransferSnapshot(ex, c)) {
+                  next = next.map(x =>
+                    isSameTransferSnapshot(x, c) ? mergeTransferPreservingText(c, x) : x,
+                  )
+                }
+                continue
+              }
+              if (ex && !isSameTransferSnapshot(ex, c)) continue
+              next = [mergeTransferPreservingText(ex, c), ...next.filter(x => x.id !== c.id)]
+            }
+            return next.sort(compareTransferOrder).slice(0, 20)
+          })
+        }
+      }
       notify(isEn ? `Sent ${items.length} item(s) to PC` : `已传回电脑 ${items.length} 项`)
     } catch (err) {
       notify(formatError(err))
     } finally {
+      inFlightMobileCreatesRef.current.delete(guard)
       setUploading(false)
       setProgress(0)
     }
@@ -578,6 +639,13 @@ export function MobileDropApp() {
     const clean = textDraft.trim()
     if (!clean || sendingText) return
     const submittedRev = textRevRef.current
+    const guard = {
+      deletedEvents: [] as Array<{ id: string; sha256?: string; created_at?: string }>,
+      updatedSnaps: new Set<string>(),
+      replacedIds: new Map<string, { sha256: string; created_at: string }>(),
+      batchChanged: false,
+    }
+    inFlightMobileCreatesRef.current.add(guard)
     setSendingText(true)
     try {
       const created = await apiFetch<TransferItem>('/api/transfers/text', {
@@ -587,11 +655,33 @@ export function MobileDropApp() {
       if (textRevRef.current === submittedRev) {
         setTextDraft('')
       }
-      setRecentSent(prev => [created, ...prev.filter(x => x.id !== created.id)].slice(0, 20))
+      const deleted = guard.deletedEvents.some(d => matchesDeletedEvent(created, d))
+      const rep = guard.replacedIds.get(created.id)
+      const replaced = Boolean(
+        rep && (rep.sha256 !== created.sha256 || rep.created_at !== created.created_at),
+      )
+      if (!guard.batchChanged && !deleted && !replaced) {
+        const sk = `${created.id}:${created.sha256}:${created.created_at}`
+        setRecentSent(prev => {
+          const ex = prev.find(x => x.id === created.id)
+          if (guard.updatedSnaps.has(sk)) {
+            return ex && isSameTransferSnapshot(ex, created)
+              ? prev.map(x =>
+                  isSameTransferSnapshot(x, created) ? mergeTransferPreservingText(created, x) : x,
+                )
+              : prev
+          }
+          if (ex && !isSameTransferSnapshot(ex, created)) return prev
+          return [mergeTransferPreservingText(ex, created), ...prev.filter(x => x.id !== created.id)]
+            .sort(compareTransferOrder)
+            .slice(0, 20)
+        })
+      }
       notify(isEn ? 'Sent to PC' : '已发送到电脑')
     } catch (err) {
       notify(formatError(err))
     } finally {
+      inFlightMobileCreatesRef.current.delete(guard)
       setSendingText(false)
     }
   }

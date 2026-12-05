@@ -2991,11 +2991,17 @@ fn parse_optional_snapshot_pair<'a>(
     created: Option<&'a str>,
     err_msg: &str,
 ) -> Result<Option<(&'a str, &'a str)>, (StatusCode, Json<serde_json::Value>)> {
-    let clean_sha = sha.map(str::trim).filter(|s| !s.is_empty());
-    let clean_created = created.map(str::trim).filter(|s| !s.is_empty());
-    match (clean_sha, clean_created) {
+    match (sha, created) {
         (None, None) => Ok(None),
-        (Some(s), Some(c)) => Ok(Some((s, c))),
+        (Some(raw_s), Some(raw_c)) => {
+            let s = raw_s.trim();
+            let c = raw_c.trim();
+            if s.is_empty() || c.is_empty() {
+                Err(json_err(StatusCode::BAD_REQUEST, err_msg))
+            } else {
+                Ok(Some((s, c)))
+            }
+        }
         _ => Err(json_err(StatusCode::BAD_REQUEST, err_msg)),
     }
 }

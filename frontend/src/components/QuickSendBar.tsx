@@ -5,7 +5,9 @@ import { Icon } from '../icons'
 
 interface QuickSendBarProps {
   lang: UiLang
-  onSent: (created: TransferItem) => void
+  onBeforeSend?: () => unknown
+  onSent: (created: TransferItem, token?: unknown) => void
+  onSendSettled?: (token?: unknown) => void
   onPickFiles: () => void
   notify: (msg: string) => void
 }
@@ -20,7 +22,9 @@ const SUPPORTS_FIELD_SIZING =
 
 export const QuickSendBar = memo(function QuickSendBar({
   lang,
+  onBeforeSend,
   onSent,
+  onSendSettled,
   onPickFiles,
   notify,
 }: QuickSendBarProps) {
@@ -53,6 +57,7 @@ export const QuickSendBar = memo(function QuickSendBar({
     const clean = draft.trim()
     if (!clean || sending) return
     const submittedRev = editRevRef.current
+    const token = onBeforeSend?.()
     setSending(true)
     try {
       const created = await apiFetch<TransferItem>('/api/transfers/text', {
@@ -65,14 +70,15 @@ export const QuickSendBar = memo(function QuickSendBar({
           textareaRef.current.style.height = SUPPORTS_FIELD_SIZING ? '' : '26px'
         }
       }
-      onSent(created)
+      onSent(created, token)
       notify(t.quickSentToast)
     } catch (err) {
       notify(formatError(err))
     } finally {
+      onSendSettled?.(token)
       setSending(false)
     }
-  }, [draft, notify, onSent, sending, t.quickSentToast])
+  }, [draft, notify, onBeforeSend, onSendSettled, onSent, sending, t.quickSentToast])
 
   const hasText = draft.trim().length > 0
 

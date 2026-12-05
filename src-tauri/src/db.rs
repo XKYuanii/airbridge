@@ -47,12 +47,23 @@ pub struct StagedBlobBatch {
     pub ready: Vec<(i64, PathBuf)>,
 }
 
-static NEXT_MIRROR_OP_SEQ: AtomicI64 = AtomicI64::new(1);
+static LAST_MIRROR_OP_SEQ: AtomicI64 = AtomicI64::new(0);
 
-fn next_op_seq() -> i64 {
-    let base = Utc::now().timestamp_micros();
-    let seq = NEXT_MIRROR_OP_SEQ.fetch_add(1, Ordering::Relaxed);
-    base.wrapping_add(seq)
+pub(crate) fn next_op_seq() -> i64 {
+    let now_us = Utc::now().timestamp_micros();
+    let mut prev = LAST_MIRROR_OP_SEQ.load(Ordering::Relaxed);
+    loop {
+        let next = now_us.max(prev.saturating_add(1));
+        match LAST_MIRROR_OP_SEQ.compare_exchange_weak(
+            prev,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
 }
 
 struct CachedAuth {
@@ -1026,6 +1037,17 @@ impl Database {
         )
     }
 
+    fn escape_like_literal(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len() + 4);
+        for ch in raw.chars() {
+            if matches!(ch, '\\' | '%' | '_') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out
+    }
+
     fn build_list_transfers_query(
         direction: Option<&str>,
         kind: Option<&str>,
@@ -1067,13 +1089,10 @@ impl Database {
             }
         }
         if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-            let q_lower = q.to_lowercase();
-            let pat = format!("%{q_lower}%");
-            if q_lower.is_ascii() {
-                sql.push_str(" AND (name LIKE ? OR text_preview LIKE ?)");
-            } else {
-                sql.push_str(" AND (LOWER(name) LIKE ? OR LOWER(text_preview) LIKE ?)");
-            }
+            let q_ascii_lower = q.to_ascii_lowercase();
+            let escaped = Self::escape_like_literal(&q_ascii_lower);
+            let pat = format!("%{escaped}%");
+            sql.push_str(" AND (name LIKE ? ESCAPE '\\' OR text_preview LIKE ? ESCAPE '\\')");
             bind_vals.push(pat.clone().into());
             bind_vals.push(pat.into());
         }
@@ -1500,26 +1519,94 @@ impl Database {
         expected_sha256: Option<&str>,
         expected_file_id: Option<&str>,
     ) -> Result<(), String> {
+        self.enqueue_pending_export_rollback_with_parent_seq(
+            export_path,
+            expected_parent,
+            expected_size,
+            expected_sha256,
+            expected_file_id,
+            next_op_seq(),
+        )
+    }
+
+    pub fn enqueue_pending_export_rollback_with_parent_seq(
+        &self,
+        export_path: &str,
+        expected_parent: &str,
+        expected_size: i64,
+        expected_sha256: Option<&str>,
+        expected_file_id: Option<&str>,
+        op_seq: i64,
+    ) -> Result<(), String> {
         if export_path.is_empty() || expected_parent.is_empty() {
             return Ok(());
         }
-        let seq = next_op_seq();
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
         conn.execute(
-            "INSERT OR REPLACE INTO pending_mirror_deletes
+            "INSERT INTO pending_mirror_deletes
                  (mirror_path, expected_size, expected_sha256, expected_file_id, op_seq, expected_parent)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(mirror_path) DO UPDATE SET
+                 expected_size = excluded.expected_size,
+                 expected_sha256 = excluded.expected_sha256,
+                 expected_file_id = excluded.expected_file_id,
+                 op_seq = excluded.op_seq,
+                 expected_parent = excluded.expected_parent
+             WHERE excluded.op_seq >= COALESCE(pending_mirror_deletes.op_seq, 0)",
             params![
                 export_path,
                 expected_size,
                 expected_sha256,
                 expected_file_id,
-                seq,
+                op_seq,
                 expected_parent
             ],
         )
         .map_err(|e| format!("写入待回滚导出记录失败：{e}"))?;
         Ok(())
+    }
+
+    /// Conditional background retry persistence: inserts when absent, or refreshes `op_seq` ONLY when
+    /// `op_seq` is not older and the existing row at `mirror_path` still belongs to the exact same
+    /// `(expected_file_id, expected_sha256, expected_size, expected_parent)`.
+    /// Returns `Ok(false)` without overwriting if a newer file generation `B` has already persisted at `mirror_path`!
+    pub fn enqueue_pending_export_rollback_if_absent_or_same(
+        &self,
+        export_path: &str,
+        expected_parent: &str,
+        expected_size: i64,
+        expected_sha256: Option<&str>,
+        expected_file_id: Option<&str>,
+        op_seq: Option<i64>,
+    ) -> Result<bool, String> {
+        if export_path.is_empty() || expected_parent.is_empty() {
+            return Ok(true);
+        }
+        let seq = op_seq.unwrap_or_else(next_op_seq);
+        let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let changed = conn
+            .execute(
+                "INSERT INTO pending_mirror_deletes
+                     (mirror_path, expected_size, expected_sha256, expected_file_id, op_seq, expected_parent)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(mirror_path) DO UPDATE SET
+                     op_seq = excluded.op_seq
+                 WHERE excluded.op_seq >= COALESCE(pending_mirror_deletes.op_seq, 0)
+                   AND COALESCE(pending_mirror_deletes.expected_file_id, '') = COALESCE(excluded.expected_file_id, '')
+                   AND COALESCE(pending_mirror_deletes.expected_sha256, '') = COALESCE(excluded.expected_sha256, '')
+                   AND COALESCE(pending_mirror_deletes.expected_size, -1) = COALESCE(excluded.expected_size, -1)
+                   AND COALESCE(pending_mirror_deletes.expected_parent, '') = COALESCE(excluded.expected_parent, '')",
+                params![
+                    export_path,
+                    expected_size,
+                    expected_sha256,
+                    expected_file_id,
+                    seq,
+                    expected_parent
+                ],
+            )
+            .map_err(|e| format!("条件写入待回滚导出记录失败：{e}"))?;
+        Ok(changed > 0)
     }
 
     /// Compare-and-swap inbound `exported_path` strictly bound to `(id, sha256, created_at, direction='inbound', archived_at IS NULL)`.
@@ -1669,15 +1756,38 @@ impl Database {
         expected_sha256: Option<&str>,
         expected_file_id: Option<&str>,
     ) {
+        self.queue_mirror_cleanup_seq(
+            mirror_path,
+            expected_size,
+            expected_sha256,
+            expected_file_id,
+            next_op_seq(),
+        );
+    }
+
+    pub fn queue_mirror_cleanup_seq(
+        &self,
+        mirror_path: &str,
+        expected_size: i64,
+        expected_sha256: Option<&str>,
+        expected_file_id: Option<&str>,
+        op_seq: i64,
+    ) {
         if mirror_path.is_empty() {
             return;
         }
-        let seq = next_op_seq();
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute(
-                "INSERT OR REPLACE INTO pending_mirror_deletes (mirror_path, expected_size, expected_sha256, expected_file_id, op_seq)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![mirror_path, expected_size, expected_sha256, expected_file_id, seq],
+                "INSERT INTO pending_mirror_deletes (mirror_path, expected_size, expected_sha256, expected_file_id, op_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(mirror_path) DO UPDATE SET
+                     expected_size = excluded.expected_size,
+                     expected_sha256 = excluded.expected_sha256,
+                     expected_file_id = excluded.expected_file_id,
+                     op_seq = excluded.op_seq,
+                     expected_parent = NULL
+                 WHERE excluded.op_seq >= COALESCE(pending_mirror_deletes.op_seq, 0)",
+                params![mirror_path, expected_size, expected_sha256, expected_file_id, op_seq],
             );
         }
         self.flush_pending_mirrors();
