@@ -67,8 +67,8 @@ impl MdnsHandle {
 }
 
 pub fn default_mdns_hostname() -> String {
-    let raw = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "windows".into());
-    let cleaned: String = raw
+    let raw = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "pc".into());
+    let mut cleaned: String = raw
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' {
@@ -81,11 +81,72 @@ pub fn default_mdns_hostname() -> String {
         .trim_matches('-')
         .to_string();
 
+    if cleaned.len() > 48 {
+        cleaned.truncate(48);
+        cleaned = cleaned.trim_end_matches('-').to_string();
+    }
+
     if cleaned.is_empty() {
-        "localhost.local".into()
-    } else {
-        // Use native Windows COMPUTERNAME.local so Windows Dnscache resolves IPv4/IPv6 natively!
+        "airbridge.local".into()
+    } else if cleaned.starts_with("airbridge-") || cleaned == "airbridge" {
         format!("{cleaned}.local")
+    } else {
+        // Dedicated `airbridge-<pc>.local` avoids collision with Windows/Bonjour's OS-wide `<pc>.local`
+        // (which advertises unreachable Hyper-V / WSL virtual switch IPs and IPv6 records alongside WLAN)!
+        format!("airbridge-{cleaned}.local")
+    }
+}
+
+/// Queries the OS kernel routing table (zero network packets sent!) to identify the physical
+/// LAN IPv4 interface that actually owns the default gateway to the router, bypassing gateway-less
+/// virtual switches such as `vEthernet (Default Switch)` (Hyper-V) and `vEthernet (WSL)`.
+pub fn detect_primary_lan_ipv4() -> Option<Ipv4Addr> {
+    const PROBE_TARGETS: &[&str] = &[
+        "223.5.5.5:53",
+        "114.114.114.114:53",
+        "1.1.1.1:53",
+        "192.168.1.1:80",
+        "192.168.0.1:80",
+        "10.0.0.1:80",
+    ];
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    for target in PROBE_TARGETS {
+        if sock.connect(target).is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                if let IpAddr::V4(v4) = local.ip() {
+                    if is_usable_lan_v4(v4) {
+                        return Some(v4);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns ONLY the clean physical LAN IPv4(s) suitable for `.local` mDNS advertisement,
+/// strictly excluding Hyper-V / WSL virtual adapter IPs whenever a real gateway route exists.
+pub fn detect_mdns_ipv4s() -> Vec<String> {
+    if let Some(primary) = detect_primary_lan_ipv4() {
+        return vec![primary.to_string()];
+    }
+    let all = detect_lan_ipv4s();
+    let non_172: Vec<String> = all
+        .iter()
+        .filter(|s| {
+            s.parse::<Ipv4Addr>()
+                .map(|ip| {
+                    let o = ip.octets();
+                    !(o[0] == 172 && (16..=31).contains(&o[1]))
+                })
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    if non_172.is_empty() {
+        all
+    } else {
+        non_172
     }
 }
 
@@ -99,22 +160,13 @@ pub fn detect_lan_ipv4s() -> Vec<String> {
         }
     }
 
+    let primary = detect_primary_lan_ipv4();
     let mut candidates: Vec<Ipv4Addr> = Vec::new();
-
-    // 1. Preferred outbound route IP via non-transmitting UDP connect
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("223.5.5.5:53").is_ok() {
-            if let Ok(local) = sock.local_addr() {
-                if let IpAddr::V4(v4) = local.ip() {
-                    if is_usable_lan_v4(v4) {
-                        candidates.push(v4);
-                    }
-                }
-            }
-        }
+    if let Some(p) = primary {
+        candidates.push(p);
     }
 
-    // 2. Enumerate host addresses via standard DNS lookup of local hostname
+    // Enumerate host addresses via standard DNS lookup of local hostname
     if let Ok(host) = std::env::var("COMPUTERNAME") {
         if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0)) {
             for sa in addrs {
@@ -127,15 +179,18 @@ pub fn detect_lan_ipv4s() -> Vec<String> {
         }
     }
 
-    // Sort physical private ranges (192.168.x.x, 10.x.x.x) ahead of virtual 172.16..31 ranges
+    // Keep the kernel default-gateway IP strictly at index 0, followed by physical private ranges
     candidates.sort_by_key(|ip| {
+        if Some(*ip) == primary {
+            return 0;
+        }
         let o = ip.octets();
         if o[0] == 192 && o[1] == 168 {
-            0
-        } else if o[0] == 10 {
             1
-        } else {
+        } else if o[0] == 10 {
             2
+        } else {
+            3
         }
     });
 

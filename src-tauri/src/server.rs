@@ -20,7 +20,7 @@ use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_AL
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -68,7 +68,10 @@ pub struct ServerController {
 
 struct RunningListener {
     shutdown: Option<oneshot::Sender<()>>,
+    shutdown_v6: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
+    task_v6: Option<tokio::task::JoinHandle<()>>,
+    mdns_watch_task: Option<tokio::task::JoinHandle<()>>,
     listening_lan: bool,
     port: u16,
 }
@@ -90,11 +93,20 @@ impl ServerController {
         }
         if let Ok(mut guard) = self.inner.lock() {
             if let Some(mut running) = guard.take() {
+                if let Some(w) = running.mdns_watch_task.take() {
+                    w.abort();
+                }
                 if let Some(tx) = running.shutdown.take() {
                     let _ = tx.send(());
                 }
+                if let Some(tx6) = running.shutdown_v6.take() {
+                    let _ = tx6.send(());
+                }
                 if let Some(task) = running.task.take() {
                     task.abort();
+                }
+                if let Some(task6) = running.task_v6.take() {
+                    task6.abort();
                 }
             }
         }
@@ -123,8 +135,14 @@ impl ServerController {
             .map_err(|_| "服务锁异常".to_string())?
             .take();
         if let Some(mut r) = old_running {
+            if let Some(w) = r.mdns_watch_task.take() {
+                w.abort();
+            }
             if let Some(tx) = r.shutdown.take() {
                 let _ = tx.send(());
+            }
+            if let Some(tx6) = r.shutdown_v6.take() {
+                let _ = tx6.send(());
             }
             if let Some(mut task) = r.task.take() {
                 if tokio::time::timeout(std::time::Duration::from_millis(120), &mut task)
@@ -132,6 +150,14 @@ impl ServerController {
                     .is_err()
                 {
                     task.abort();
+                }
+            }
+            if let Some(mut task6) = r.task_v6.take() {
+                if tokio::time::timeout(std::time::Duration::from_millis(60), &mut task6)
+                    .await
+                    .is_err()
+                {
+                    task6.abort();
                 }
             }
         }
@@ -163,17 +189,27 @@ impl ServerController {
                 .map_err(|e| format!("无法绑定本地传输端口：{e}"))?,
         };
         let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let bind_v6 = if listen_lan {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        };
+        let listener_v6 = tokio::net::TcpListener::bind(SocketAddr::new(bind_v6, actual_port))
+            .await
+            .ok();
+
         crate::mdns::invalidate_lan_ip_cache();
         let lan_ips = crate::mdns::detect_lan_ipv4s();
+        let mdns_ips = crate::mdns::detect_mdns_ipv4s();
 
-        // Manage mDNS advertisement
+        // Manage mDNS advertisement strictly on physical gateway IPv4(s) (never Hyper-V / WSL vEthernet!)
         {
             if let Ok(mut mdns_guard) = self.mdns.lock() {
                 if let Some(old_mdns) = mdns_guard.take() {
                     old_mdns.shutdown();
                 }
                 if listen_lan {
-                    if let Ok(handle) = MdnsHandle::register(&state.mdns_host, actual_port, &lan_ips) {
+                    if let Ok(handle) = MdnsHandle::register(&state.mdns_host, actual_port, &mdns_ips) {
                         *mdns_guard = Some(handle);
                     }
                 }
@@ -181,17 +217,57 @@ impl ServerController {
         }
 
         state.logger.log_line(&format!(
-            "[SERVER] Listening on {bind_ip}:{actual_port} (listen_lan={listen_lan}, lan_ips={lan_ips:?}, host={})",
+            "[SERVER] Listening on {bind_ip}:{actual_port} (v6={}, listen_lan={listen_lan}, lan_ips={lan_ips:?}, mdns_ips={mdns_ips:?}, host={})",
+            listener_v6.is_some(),
             state.mdns_host
         ));
+
+        // Watch physical gateway IP every 15s (zero packets sent) so router DHCP renewals or Wi-Fi/sleep switches
+        // automatically update mDNS without restarting AirBridge!
+        let mdns_watch_task = if listen_lan {
+            let ctrl_weak = Arc::downgrade(&state.controller);
+            let host_for_watch = state.mdns_host.clone();
+            let logger_for_watch = state.logger.clone();
+            let mut last_mdns_ips = mdns_ips;
+            Some(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let Some(ctrl) = ctrl_weak.upgrade() else {
+                        break;
+                    };
+                    let current = crate::mdns::detect_mdns_ipv4s();
+                    if !current.is_empty() && current != last_mdns_ips {
+                        crate::mdns::invalidate_lan_ip_cache();
+                        logger_for_watch.log_line(&format!(
+                            "[MDNS] Physical LAN IP changed {last_mdns_ips:?} -> {current:?}; refreshing {host_for_watch}:{actual_port}"
+                        ));
+                        if let Ok(mut mg) = ctrl.mdns.lock() {
+                            if let Some(old_m) = mg.take() {
+                                old_m.shutdown();
+                            }
+                            if let Ok(new_m) = MdnsHandle::register(&host_for_watch, actual_port, &current) {
+                                *mg = Some(new_m);
+                                last_mdns_ips = current;
+                            }
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
 
         let router = build_router(state);
         let (tx, rx) = oneshot::channel::<()>();
 
+        let router_v4 = router.clone();
         let srv_task = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
+                router_v4.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .tcp_nodelay(true)
             .with_graceful_shutdown(async {
@@ -200,10 +276,31 @@ impl ServerController {
             .await;
         });
 
+        let (shutdown_v6, task_v6) = if let Some(l6) = listener_v6 {
+            let (tx6, rx6) = oneshot::channel::<()>();
+            let t6 = tokio::spawn(async move {
+                let _ = axum::serve(
+                    l6,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .tcp_nodelay(true)
+                .with_graceful_shutdown(async {
+                    let _ = rx6.await;
+                })
+                .await;
+            });
+            (Some(tx6), Some(t6))
+        } else {
+            (None, None)
+        };
+
         let mut guard = self.inner.lock().map_err(|_| "服务锁异常".to_string())?;
         *guard = Some(RunningListener {
             shutdown: Some(tx),
+            shutdown_v6,
             task: Some(srv_task),
+            task_v6,
+            mdns_watch_task,
             listening_lan: listen_lan,
             port: actual_port,
         });
@@ -975,7 +1072,20 @@ type SendResult = Result<(StatusCode, Json<serde_json::Value>), ApiError>;
 
 fn shortcut_base(state: &AppState) -> Result<String, ApiError> {
     let settings = state.db.get_settings().map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    let (_, port) = state.controller.current_binding();
+    let (listening_lan, port) = state.controller.current_binding();
+    let ts = settings.tailscale_domain.trim().trim_end_matches('/');
+    if !listening_lan && !ts.is_empty() {
+        return Ok(if ts.starts_with("http://") || ts.starts_with("https://") {
+            ts.to_string()
+        } else {
+            format!("https://{ts}")
+        });
+    }
+    // Prefer dedicated pollution-free `.local` mDNS hostname for persistent iOS Shortcut URLs
+    // so router DHCP IP changes NEVER break saved iPhone Shortcuts!
+    if listening_lan && state.controller.mdns_active() && !state.mdns_host.trim().is_empty() {
+        return Ok(format!("http://{}:{port}", state.mdns_host));
+    }
     Ok(preferred_base_url(state, port, &crate::mdns::detect_lan_ipv4s(), &settings))
 }
 
