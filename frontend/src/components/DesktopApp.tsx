@@ -21,7 +21,6 @@ import {
   patchSettingsQueuedWithRev,
   rotateTransfer,
   updateTransfer,
-  uploadFilesWithProgress,
   type AppSettings,
   type DesktopBootstrapPrefetch,
   type RealtimeMessage,
@@ -34,14 +33,14 @@ import {
   copyTransferToClipboard,
   getRuntimeInfo,
   hideToTray,
-  importDroppedPaths,
+  inspectDroppedPaths,
   isMaximized,
   isTauriDesktop,
   minimizeWindow,
   onTauriEvent,
   openSaveDir,
   openTransferDefault,
-  pickOutboxFiles,
+  pickStagingFiles,
   revealTransferInExplorer,
   startWindowDrag,
   syncNativeLanguage,
@@ -49,10 +48,13 @@ import {
   updateCachedRuntimeLanguage,
 } from '../desktop'
 import { Icon } from '../icons'
-import { getActiveUiLang, getDict, normalizeLang, setActiveUiLang, type UiLang } from '../i18n'
+import {
+  batchDeleteToast, deleteToast, getActiveUiLang, getDict, hasLocalInbound,
+  normalizeLang, setActiveUiLang, type Dict, type UiLang,
+} from '../i18n'
 import { SlidingSegmented, useAnimatedPresence } from '../motion'
 import { QuickLook } from './QuickLook'
-import { QuickSendBar } from './QuickSendBar'
+import { QuickSendBar, type SendDraft } from './QuickSendBar'
 import { SettingsPane } from './SettingsPane'
 import { DEFAULT_GRID_PITCH, DEFAULT_LIST_PITCH, TransferViews } from './TransferViews'
 
@@ -62,6 +64,46 @@ type KindFilter = 'all' | 'image' | 'video' | 'pdf' | 'text' | 'other'
 const PAGE_SIZE = 350
 const EMPTY_ITEMS: TransferItem[] = []
 const EMPTY_ID_SET: Set<string> = new Set()
+
+function BatchDeleteButton({ t, split, disabled, onDelete }: {
+  t: Dict
+  split: boolean
+  disabled: boolean
+  onDelete: (recycle: boolean) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const toggle = useRef<HTMLButtonElement>(null)
+  const submit = (recycle: boolean) => {
+    setOpen(false)
+    onDelete(recycle)
+  }
+  return (
+    <div className="dock-delete" onBlur={e => {
+      if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false)
+    }} onKeyDown={e => {
+      if (open && e.key === 'Escape') {
+        e.stopPropagation()
+        setOpen(false)
+        toggle.current?.focus()
+      }
+    }}>
+      <button type="button" className="dock-btn danger" disabled={disabled} onClick={() => submit(split)}>
+        <Icon name="trash" size={13} />
+        {split ? t.ctxRecycle : t.dockDelete}
+      </button>
+      {split && (
+        <button type="button" ref={toggle} className="dock-btn danger dock-toggle"
+          aria-label={t.deleteOptions} aria-expanded={open} onClick={() => setOpen(v => !v)}>▾</button>
+      )}
+      {split && open && (
+        <div className="dock-options" role="group" aria-label={t.deleteOptions}>
+          <button type="button" className="ctx-item danger" onClick={() => submit(true)}>{t.ctxRecycle}</button>
+          <button type="button" className="ctx-item" onClick={() => submit(false)}>{t.ctxRemoveOnly}</button>
+        </div>
+      )}
+    </div>
+  )
+}
 
 const KIND_KEYS: ReadonlyArray<KindFilter> = ['all', 'image', 'video', 'pdf', 'text', 'other']
 
@@ -191,6 +233,7 @@ export function DesktopApp() {
   const [baseUrl, setBaseUrl] = useState('')
   const [maximized, setMaximized] = useState(false)
   const [dragHover, setDragHover] = useState(false)
+  const sendDraft = useRef<SendDraft>(null)
   const [toast, setToast] = useState('')
   const [toastText, setToastText] = useState('')
 
@@ -546,7 +589,7 @@ export function DesktopApp() {
 
   useEffect(() => {
     if (!toast) return
-    const timer = window.setTimeout(() => setToast(''), 2200)
+    const timer = window.setTimeout(() => setToast(''), toast.length > 35 ? 4200 : 2200)
     return () => window.clearTimeout(timer)
   }, [toast])
 
@@ -1521,33 +1564,21 @@ export function DesktopApp() {
     window.addEventListener('resize', syncMax, { passive: true })
 
     const unsubs: Array<() => void> = []
-    void onTauriEvent<boolean>('native-drag-hover', hovering =>
-      setDragHover(prev => (prev === hovering ? prev : hovering)),
-    ).then(u => unsubs.push(u))
+    const acceptsDrop = () => {
+      const { nav } = activeCriteriaRef.current
+      return nav !== 'settings' && nav !== 'archived' && !qlSessionRef.current
+    }
+    void onTauriEvent<boolean>('native-drag-hover', hovering => {
+      setDragHover(hovering && acceptsDrop())
+    }).then(u => unsubs.push(u))
     void onTauriEvent<string[]>('native-files-dropped', paths => {
-      if (!paths.length) return
-      const guard = beginDesktopCreate()
-      void importDroppedPaths<TransferItem>(paths)
-        .then(created => {
-          if (created.length) {
-            void refreshStatusOnly().catch(() => {})
-            const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
-            const selectedFirst = applyCreatedItems(created, guard, cNav, cKind, cQ)
-            if (selectedFirst) {
-              setSelectedSnaps(singleSnapMap(selectedFirst))
-              setAnchorSnap(toSnapRef(selectedFirst))
-            }
-            notify(
-              getActiveUiLang() === 'en'
-                ? `Queued ${created.length} file(s) for iPhone`
-                : `已加入发往手机队列（${created.length} 项）`,
-            )
-          }
+      setDragHover(false)
+      if (!paths.length || !acceptsDrop()) return
+      void inspectDroppedPaths(paths)
+        .then(files => {
+          if (files.length) sendDraft.current?.stage(files)
         })
         .catch(e => notify(formatError(e)))
-        .finally(() => {
-          inFlightCreatesRef.current.delete(guard)
-        })
     }).then(u => unsubs.push(u))
 
     void onTauriEvent<
@@ -1580,7 +1611,7 @@ export function DesktopApp() {
       if (maxRaf !== null) window.cancelAnimationFrame(maxRaf)
       unsubs.forEach(u => u())
     }
-  }, [applyCreatedItems, beginDesktopCreate, navigateTo, notify, openQuickLookTarget, refreshStatusOnly])
+  }, [navigateTo, notify, openQuickLookTarget])
 
   // Scope-verified client filter: O(1) zero-allocation pass-through when server scope is settled & search box is empty,
   // while still filtering immediately during tab transitions or live typing!
@@ -1657,6 +1688,7 @@ export function DesktopApp() {
     [filteredItems, selectedSnaps],
   )
 
+  const batchHasLocal = visibleSelectedItems.some(hasLocalInbound)
   const visibleSelectedSet = useMemo(
     () =>
       visibleSelectedItems.length === 0
@@ -1945,7 +1977,8 @@ export function DesktopApp() {
   )
 
   const handleDeleteItem = useCallback(
-    async (item: TransferItem) => {
+    async (item: TransferItem, recycle = hasLocalInbound(item)) => {
+      const effectiveRecycle = recycle && hasLocalInbound(item)
       const focusWasInRecords = Boolean(
         (document.activeElement as HTMLElement | null)?.closest('.transfer-views-root'),
       )
@@ -1955,7 +1988,7 @@ export function DesktopApp() {
           ? (filteredItems[prevIdx + 1] ?? filteredItems[prevIdx - 1] ?? null)
           : null
       try {
-        await deleteTransferSnapshot(item)
+        const { local } = await deleteTransferSnapshot(item, effectiveRecycle)
         closeQuickLook(item)
         commitFetchedQlItem(prev => (isSameTransferSnapshot(prev, item) ? null : prev))
         commitItems(prev => prev.filter(x => !isSameTransferSnapshot(x, item)))
@@ -1993,9 +2026,7 @@ export function DesktopApp() {
           }
         }
         void refreshStatusOnly().catch(() => {})
-        notify(
-          getActiveUiLang() === 'en' ? `Deleted "${item.name}"` : `已删除「${item.name}」`,
-        )
+        notify(deleteToast(item, effectiveRecycle, local))
       } catch (e) {
         notify(formatError(e))
       }
@@ -2093,7 +2124,8 @@ export function DesktopApp() {
         }
         void refreshStatusOnly().catch(() => {})
         const dt = getDict(getActiveUiLang())
-        notify(nextArchived ? dt.toastArchived : dt.toastUnarchived)
+        notify(!nextArchived ? dt.toastUnarchived
+          : updated.direction === 'outbound' && !updated.acknowledged_at ? dt.toastPaused : dt.toastArchived)
         return true
       } catch (e) {
         notify(formatError(e))
@@ -2121,6 +2153,10 @@ export function DesktopApp() {
         })
         setSelectionMode(false)
         const isEnNow = getActiveUiLang() === 'en'
+        if (archive && res.changed && visibleSelectedItems.some(i => i.direction === 'outbound' && !i.acknowledged_at)) {
+          notify(getDict(getActiveUiLang()).toastPaused)
+          return
+        }
         notify(
           isEnNow
             ? archive
@@ -2137,8 +2173,16 @@ export function DesktopApp() {
     [notify, visibleSelectedItems],
   )
 
-  const handleBatchDelete = useCallback(async () => {
-    const snaps = visibleSelectedItems.map(toSnapRef)
+  const handleBatchDelete = useCallback(async (recycle = batchHasLocal) => {
+    const effectiveRecycle = recycle && batchHasLocal
+    // Freeze eligibility before either request. An export may finish after the click.
+    const recycleSnaps: TransferSnapshotRef[] = []
+    const recordSnaps: TransferSnapshotRef[] = []
+    for (const item of visibleSelectedItems) {
+      const group = effectiveRecycle && hasLocalInbound(item) ? recycleSnaps : recordSnaps
+      group.push(toSnapRef(item))
+    }
+    const snaps = [...recycleSnaps, ...recordSnaps]
     if (!snaps.length) return
     const snapMap = new Map(snaps.map(s => [s.id, s]))
     const focusWasInRecords = Boolean(
@@ -2167,7 +2211,17 @@ export function DesktopApp() {
       }
     }
     try {
-      const res = await batchTransfers('delete', snaps)
+      // Keep the other records visible to the backend's shared-file check.
+      const res = await batchTransfers('delete', effectiveRecycle ? recycleSnaps : recordSnaps, effectiveRecycle)
+      let changed = res.changed
+      if (effectiveRecycle && recordSnaps.length) {
+        try {
+          changed += (await batchTransfers('delete', recordSnaps, false)).changed
+        } catch (e) {
+          notify(`${batchDeleteToast(changed, true, res.local)} · ${formatError(e)}`)
+          return
+        }
+      }
       const currSess = qlSessionRef.current
       if (currSess) {
         const matchingSnap = snaps.find(s => s.id === currSess.id)
@@ -2199,15 +2253,13 @@ export function DesktopApp() {
           })
         }
       }
-      notify(
-        getActiveUiLang() === 'en'
-          ? `Deleted ${res.changed} item(s)`
-          : `已删除 ${res.changed} 项`,
-      )
+      notify(changed === 1 && visibleSelectedItems.length === 1
+        ? deleteToast(visibleSelectedItems[0], effectiveRecycle, res.local)
+        : batchDeleteToast(changed, effectiveRecycle, res.local, batchHasLocal))
     } catch (e) {
       notify(formatError(e))
     }
-  }, [closeQuickLook, filteredItems, notify, visibleSelectedItems])
+  }, [batchHasLocal, closeQuickLook, filteredItems, notify, visibleSelectedItems])
 
   const handleArchiveVisibleProcessed = useCallback(async () => {
     const isEnNow = getActiveUiLang() === 'en'
@@ -2228,12 +2280,12 @@ export function DesktopApp() {
     }
   }, [archivableVisibleItems, notify])
 
-  const handleInlineTextSent = useCallback(
-    (created: TransferItem, rawToken?: unknown) => {
+  const handleDraftSent = useCallback(
+    (created: TransferItem[], rawToken?: unknown) => {
       const guard = rawToken as InFlightCreateGuard | undefined
       void refreshStatusOnly().catch(() => {})
       const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
-      const selectedFirst = applyCreatedItems([created], guard, cNav, cKind, cQ)
+      const selectedFirst = applyCreatedItems(created, guard, cNav, cKind, cQ)
       if (selectedFirst) {
         setSelectedSnaps(singleSnapMap(selectedFirst))
         setAnchorSnap(toSnapRef(selectedFirst))
@@ -2280,49 +2332,19 @@ export function DesktopApp() {
       webFileInputRef.current?.click()
       return
     }
-    const guard = beginDesktopCreate()
     try {
-      const created = await pickOutboxFiles<TransferItem>()
-      if (created.length) {
-        void refreshStatusOnly().catch(() => {})
-        const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
-        if (cNav === 'settings' || cNav === 'archived') {
-          navigateTo('outbound')
-          const firstAlive = !guard.batchChanged
-            ? created.find(c => {
-                if (guard.deletedEvents.some(d => matchesDeletedEvent(c, d))) return false
-                const rep = guard.replacedIds.get(c.id)
-                return !(rep && (rep.sha256 !== c.sha256 || rep.created_at !== c.created_at))
-              })
-            : undefined
-          if (firstAlive) {
-            setSelectedSnaps(singleSnapMap(firstAlive))
-            setAnchorSnap(toSnapRef(firstAlive))
-          }
-        } else {
-          const selectedFirst = applyCreatedItems(created, guard, cNav, cKind, cQ)
-          if (selectedFirst) {
-            setSelectedSnaps(singleSnapMap(selectedFirst))
-            setAnchorSnap(toSnapRef(selectedFirst))
-          }
-        }
-        notify(
-          getActiveUiLang() === 'en'
-            ? `Queued ${created.length} file(s) for iPhone`
-            : `已加入发往手机队列（${created.length} 项）`,
-        )
-      }
+      const files = await pickStagingFiles()
+      if (files.length) sendDraft.current?.stage(files)
     } catch (e) {
       notify(formatError(e))
-    } finally {
-      inFlightCreatesRef.current.delete(guard)
     }
-  }, [applyCreatedItems, beginDesktopCreate, navigateTo, notify, refreshStatusOnly, setSelectedSnaps])
+  }, [notify])
 
   // Global keyboard shortcuts
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (contextMenuOpenRef.current) return
+      if (e.target instanceof Element && e.target.closest('.dock-options, .draft-files, .quick-send-bar button')) return
 
       if (quickLookId) {
         if (e.code === 'Space') {
@@ -2454,7 +2476,8 @@ export function DesktopApp() {
         return
       }
 
-      if ((e.key === 'Delete' || e.key === 'Backspace') && nav !== 'settings') {
+      if ((e.key === 'Delete' || e.key === 'Backspace') && nav !== 'settings'
+        && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.repeat && !e.isComposing) {
         if (visibleSelectedItems.length > 1) {
           e.preventDefault()
           void handleBatchDelete()
@@ -2466,57 +2489,18 @@ export function DesktopApp() {
     }
 
     function onPaste(e: ClipboardEvent) {
-      const target = e.target as HTMLElement | null
+      if (quickLookId || nav === 'settings' || nav === 'archived') return
       const files = Array.from(e.clipboardData?.files || [])
-      if (files.length > 0) {
+      if (files.length) {
         e.preventDefault()
-        const guard = beginDesktopCreate()
-        void uploadFilesWithProgress(files, 'outbound')
-          .then(created => {
-            if (created.length) {
-              void refreshStatusOnly().catch(() => {})
-              const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
-              const selectedFirst = applyCreatedItems(created, guard, cNav, cKind, cQ)
-              if (selectedFirst) {
-                setSelectedSnaps(singleSnapMap(selectedFirst))
-                setAnchorSnap(toSnapRef(selectedFirst))
-              }
-              notify(
-                getActiveUiLang() === 'en'
-                  ? `Queued ${created.length} clipboard file(s) for iPhone`
-                  : `已将剪贴板文件加入发往手机（${created.length} 项）`,
-              )
-            }
-          })
-          .catch(err => notify(formatError(err)))
-          .finally(() => {
-            inFlightCreatesRef.current.delete(guard)
-          })
+        sendDraft.current?.stage(files)
         return
       }
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return
-      const text = e.clipboardData?.getData('text/plain')?.trim()
-      if (text) {
+      if (e.target instanceof Element && e.target.closest('input, textarea, [contenteditable]')) return
+      const text = e.clipboardData?.getData('text/plain')
+      if (text?.trim()) {
         e.preventDefault()
-        const guard = beginDesktopCreate()
-        void apiFetch<TransferItem>('/api/transfers/text', {
-          method: 'POST',
-          body: JSON.stringify({ text, direction: 'outbound', channel: 'desktop' }),
-        })
-          .then(created => {
-            void refreshStatusOnly().catch(() => {})
-            const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
-            const selectedFirst = applyCreatedItems([created], guard, cNav, cKind, cQ)
-            if (selectedFirst) {
-              setSelectedSnaps(singleSnapMap(selectedFirst))
-              setAnchorSnap(toSnapRef(selectedFirst))
-            }
-            notify(getDict(getActiveUiLang()).toastClipTextSent)
-          })
-          .catch(err => notify(formatError(err)))
-          .finally(() => {
-            inFlightCreatesRef.current.delete(guard)
-          })
+        sendDraft.current?.pasteText(text)
       }
     }
 
@@ -2527,8 +2511,6 @@ export function DesktopApp() {
       window.removeEventListener('paste', onPaste)
     }
   }, [
-    applyCreatedItems,
-    beginDesktopCreate,
     closeQuickLook,
     filteredItems,
     handleBatchArchive,
@@ -2540,58 +2522,19 @@ export function DesktopApp() {
     multiActive,
     nav,
     navigateTo,
-    notify,
     openQuickLookForItem,
     primarySelectedItem,
     quickLookId,
-    refreshStatusOnly,
     scrollItemIntoView,
     selectionMode,
     viewMode,
     visibleSelectedItems.length,
   ])
 
-  async function handleWebFilesChosen(e: React.ChangeEvent<HTMLInputElement>) {
+  function handleWebFilesChosen(e: React.ChangeEvent<HTMLInputElement>) {
     const files = Array.from(e.target.files || [])
     e.target.value = ''
-    if (!files.length) return
-    const guard = beginDesktopCreate()
-    try {
-      const created = await uploadFilesWithProgress(files, 'outbound')
-      if (created.length) {
-        void refreshStatusOnly().catch(() => {})
-        const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
-        if (cNav === 'settings' || cNav === 'archived') {
-          navigateTo('outbound')
-          const firstAlive = !guard.batchChanged
-            ? created.find(c => {
-                if (guard.deletedEvents.some(d => matchesDeletedEvent(c, d))) return false
-                const rep = guard.replacedIds.get(c.id)
-                return !(rep && (rep.sha256 !== c.sha256 || rep.created_at !== c.created_at))
-              })
-            : undefined
-          if (firstAlive) {
-            setSelectedSnaps(singleSnapMap(firstAlive))
-            setAnchorSnap(toSnapRef(firstAlive))
-          }
-        } else {
-          const selectedFirst = applyCreatedItems(created, guard, cNav, cKind, cQ)
-          if (selectedFirst) {
-            setSelectedSnaps(singleSnapMap(selectedFirst))
-            setAnchorSnap(toSnapRef(selectedFirst))
-          }
-        }
-        notify(
-          getActiveUiLang() === 'en'
-            ? `Queued ${created.length} file(s) for iPhone`
-            : `已加入发往手机队列（${created.length} 项）`,
-        )
-      }
-    } catch (err) {
-      notify(formatError(err))
-    } finally {
-      inFlightCreatesRef.current.delete(guard)
-    }
+    if (files.length) sendDraft.current?.stage(files)
   }
 
   function bindDragRegion() {
@@ -2670,44 +2613,22 @@ export function DesktopApp() {
     <div
       className={`window-frame${maximized ? ' maximized' : ''}`}
       onDragOver={e => {
-        if (!isTauriDesktop()) {
-          e.preventDefault()
-          setDragHover(true)
-        }
+        if (isTauriDesktop() || !e.dataTransfer.types.includes('Files')) return
+        e.preventDefault()
+        const allowed = showQuickSendBar && !quickLookId
+        e.dataTransfer.dropEffect = allowed ? 'copy' : 'none'
+        setDragHover(allowed)
       }}
       onDragLeave={e => {
-        if (!isTauriDesktop() && e.currentTarget === e.target) setDragHover(false)
+        if (!isTauriDesktop() && !(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) {
+          setDragHover(false)
+        }
       }}
       onDrop={e => {
-        if (!isTauriDesktop()) {
-          e.preventDefault()
-          setDragHover(false)
-          const files = Array.from(e.dataTransfer.files || [])
-          if (files.length) {
-            const guard = beginDesktopCreate()
-            void uploadFilesWithProgress(files, 'outbound')
-              .then(created => {
-                if (created.length) {
-                  void refreshStatusOnly().catch(() => {})
-                  const { nav: cNav, kindFilter: cKind, debouncedQuery: cQ } = activeCriteriaRef.current
-                  const selectedFirst = applyCreatedItems(created, guard, cNav, cKind, cQ)
-                  if (selectedFirst) {
-                    setSelectedSnaps(singleSnapMap(selectedFirst))
-                    setAnchorSnap(toSnapRef(selectedFirst))
-                  }
-                  notify(
-                    getActiveUiLang() === 'en'
-                      ? `Queued ${created.length} file(s) for iPhone`
-                      : `已加入发往手机队列（${created.length} 项）`,
-                  )
-                }
-              })
-              .catch(err => notify(formatError(err)))
-              .finally(() => {
-                inFlightCreatesRef.current.delete(guard)
-              })
-          }
-        }
+        if (isTauriDesktop()) return
+        e.preventDefault()
+        setDragHover(false)
+        if (showQuickSendBar && !quickLookId) sendDraft.current?.stage(Array.from(e.dataTransfer.files))
       }}
     >
       {/* Compact Native macOS Sidebar */}
@@ -2978,16 +2899,17 @@ export function DesktopApp() {
           </div>
         </header>
 
-        {showQuickSendBar && (
-          <QuickSendBar
-            lang={lang}
-            onBeforeSend={beginDesktopCreate}
-            onSent={handleInlineTextSent}
-            onSendSettled={releaseDesktopCreate}
-            onPickFiles={() => void handlePickSendFiles()}
-            notify={notify}
-          />
-        )}
+        <QuickSendBar
+          ref={sendDraft}
+          hidden={!showQuickSendBar}
+          hovering={dragHover}
+          lang={lang}
+          onBeforeSend={beginDesktopCreate}
+          onSent={handleDraftSent}
+          onSendSettled={releaseDesktopCreate}
+          onPickFiles={handlePickSendFiles}
+          notify={notify}
+        />
 
         <div className="workspace-body">
           <div ref={scrollPaneRef} className="content-scroll">
@@ -3116,7 +3038,8 @@ export function DesktopApp() {
                   onToggleArchive={item => void handleToggleArchive(item)}
                   onDelete={handleDeleteItem}
                   onBatchArchive={arch => void handleBatchArchive(arch)}
-                  onBatchDelete={() => void handleBatchDelete()}
+                  batchHasLocal={batchHasLocal}
+                  onBatchDelete={handleBatchDelete}
                 />
               )}
             </div>
@@ -3150,15 +3073,8 @@ export function DesktopApp() {
                 {nav === 'archived' ? t.ctxUnarchive : t.ctxArchive}
               </button>
 
-              <button
-                type="button"
-                className="dock-btn danger"
-                disabled={visibleSelectedItems.length === 0}
-                onClick={() => void handleBatchDelete()}
-              >
-                <Icon name="trash" size={13} />
-                {t.dockDelete}
-              </button>
+              <BatchDeleteButton t={t} split={batchHasLocal}
+                disabled={visibleSelectedItems.length === 0} onDelete={handleBatchDelete} />
 
               <button
                 type="button"
@@ -3173,15 +3089,6 @@ export function DesktopApp() {
             </div>
           )}
 
-          {dragHover && (
-            <div className="drop-frame-indicator">
-              <div className="drop-frame-pill">
-                <Icon name="send" size={16} />
-                <strong>{t.dropTitle}</strong>
-                {settings?.auto_save_files && <small>{t.dropMirrorSub}</small>}
-              </div>
-            </div>
-          )}
         </div>
       </main>
 

@@ -7,7 +7,7 @@ import {
   type TransferItem,
 } from '../api'
 import { isTauriDesktop, startNativeFileDrag } from '../desktop'
-import { CHANNEL_LABELS, getDict, type UiLang } from '../i18n'
+import { CHANNEL_LABELS, deleteLabel, getDict, hasLocalInbound, type UiLang } from '../i18n'
 import { Icon, kindIconName, type IconName } from '../icons'
 import { useAnimatedPresence } from '../motion'
 
@@ -394,9 +394,10 @@ interface TransferViewsProps {
   onOpenDefault: (item: TransferItem) => void
   onTogglePin: (item: TransferItem) => void
   onToggleArchive: (item: TransferItem) => void
-  onDelete: (item: TransferItem) => void
+  onDelete: (item: TransferItem, recycleInbound?: boolean) => void
   onBatchArchive: (archive: boolean) => void
-  onBatchDelete: () => void
+  batchHasLocal: boolean
+  onBatchDelete: (recycleInbound?: boolean) => void
 }
 
 export const TransferViews = memo(function TransferViews({
@@ -427,6 +428,7 @@ export const TransferViews = memo(function TransferViews({
   onToggleArchive,
   onDelete,
   onBatchArchive,
+  batchHasLocal,
   onBatchDelete,
 }: TransferViewsProps) {
   const t = getDict(lang)
@@ -1170,19 +1172,26 @@ export const TransferViews = memo(function TransferViews({
                     : `批量归档 (${visibleSelectedCount} 项)`}
               </button>
               <div className="ctx-sep" />
+              {batchHasLocal && (
+                <button type="button" role="menuitem" className="ctx-item" onClick={() => {
+                  setCtxOpen(false)
+                  onBatchDelete(false)
+                }}>
+                  <Icon name="close" size={14} />
+                  {t.ctxRemoveOnly} ({visibleSelectedCount})
+                </button>
+              )}
               <button
                 type="button"
                 role="menuitem"
                 className="ctx-item danger"
                 onClick={() => {
                   setCtxOpen(false)
-                  onBatchDelete()
+                  onBatchDelete(batchHasLocal)
                 }}
               >
                 <Icon name="trash" size={14} />
-                {lang === 'en'
-                  ? `Delete (${visibleSelectedCount})`
-                  : `批量删除 (${visibleSelectedCount} 项)`}
+                {batchHasLocal ? t.ctxRecycle : t.dockDelete} ({visibleSelectedCount})
                 <small>Del</small>
               </button>
             </>
@@ -1275,6 +1284,15 @@ export const TransferViews = memo(function TransferViews({
                 <small>E</small>
               </button>
               <div className="ctx-sep" />
+              {hasLocalInbound(ctxData.item) && (
+                <button type="button" role="menuitem" className="ctx-item" onClick={() => {
+                  setCtxOpen(false)
+                  onDelete(ctxData.item, false)
+                }}>
+                  <Icon name="close" size={14} />
+                  {t.ctxRemoveOnly}
+                </button>
+              )}
               <button
                 type="button"
                 role="menuitem"
@@ -1282,11 +1300,11 @@ export const TransferViews = memo(function TransferViews({
                 onClick={() => {
                   const target = ctxData.item
                   setCtxOpen(false)
-                  onDelete(target)
+                  onDelete(target, hasLocalInbound(target))
                 }}
               >
                 <Icon name="trash" size={14} />
-                {t.ctxDelete}
+                {deleteLabel(ctxData.item, t)}
                 <small>Del</small>
               </button>
             </>

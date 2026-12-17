@@ -3300,12 +3300,20 @@ async fn api_delete_transfer(
         q.get("created_at").map(String::as_str),
         "快照删除必须同时携带 sha256 与 created_at",
     )?;
-    if !state
+    let recycle_inbound = match q.get("recycle_inbound").map(String::as_str) {
+        None | Some("false" | "0") => false,
+        Some("true" | "1") => true,
+        _ => return Err(json_err(StatusCode::BAD_REQUEST, "recycle_inbound 应为 true 或 false")),
+    };
+    if recycle_inbound && (expected_snapshot.is_none() || id.trim().is_empty()) {
+        return Err(json_err(StatusCode::BAD_REQUEST, "回收本地来件必须携带完整记录快照"));
+    }
+    let Some(local) = state
         .engine
-        .delete_single_transfer(&id, expected_snapshot)
+        .delete_with_local_result(&id, expected_snapshot, recycle_inbound)
         .await
         .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
-    {
+    else {
         if expected_snapshot.is_some()
             && state
                 .db
@@ -3319,13 +3327,15 @@ async fn api_delete_transfer(
             ));
         }
         return Err(json_err(StatusCode::NOT_FOUND, "记录不存在"));
-    }
-    Ok(Json(serde_json::json!({ "ok": true })))
+    };
+    Ok(Json(serde_json::json!({ "ok": true, "local": local })))
 }
 
 #[derive(Deserialize)]
 struct BatchRequest {
     action: BatchAction,
+    #[serde(default)]
+    recycle_inbound: bool,
     #[serde(default)]
     ids: Vec<String>,
     #[serde(default)]
@@ -3334,13 +3344,17 @@ struct BatchRequest {
 
 async fn api_batch_transfers(
     State(state): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap, Json(req): Json<BatchRequest>,
+    headers: HeaderMap, payload: Result<Json<BatchRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_local_admin(&state, Some(peer), &headers)?;
+    let Json(req) = payload.map_err(|_| json_err(StatusCode::BAD_REQUEST, "批量操作参数或快照不完整"))?;
+    if req.recycle_inbound && (req.action != BatchAction::Delete || req.items.is_empty() || !req.ids.is_empty()) {
+        return Err(json_err(StatusCode::BAD_REQUEST, "回收本地来件仅支持完整快照删除"));
+    }
     if req.action != BatchAction::ArchiveCompleted && req.ids.is_empty() && req.items.is_empty() {
         return Err(json_err(StatusCode::BAD_REQUEST, "请选择至少一条记录"));
     }
-    let changed = if !req.items.is_empty() {
+    let (changed, local) = if !req.items.is_empty() {
         let mut clean_items = Vec::with_capacity(req.items.len());
         for s in req.items {
             let id = s.id.trim().to_string();
@@ -3360,17 +3374,22 @@ async fn api_batch_transfers(
         }
         state
             .engine
-            .batch_transfer_snapshots_emitting(req.action, &clean_items)
+            .batch_transfer_snapshots_emitting(req.action, &clean_items, req.recycle_inbound)
             .await
             .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
     } else {
-        state
+        let changed = state
             .engine
             .batch_transfers_emitting(req.action, &req.ids)
             .await
-            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+            .map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        (changed, Default::default())
     };
-    Ok(Json(serde_json::json!({ "changed": changed })))
+    let mut result = serde_json::json!({ "changed": changed });
+    if req.action == BatchAction::Delete {
+        result["local"] = serde_json::json!(local);
+    }
+    Ok(Json(result))
 }
 
 async fn api_transfer_raw(

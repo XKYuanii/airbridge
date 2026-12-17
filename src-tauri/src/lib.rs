@@ -14,7 +14,7 @@ use models::{CapsulePayload, RealtimeEvent, RuntimeInfo, TransferItem};
 use server::{AppState, AssetLookup, ServerController};
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use tauri::menu::MenuBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -67,7 +67,24 @@ struct DesktopState {
     capsule_seq: Arc<AtomicU64>,
     active_capsule_notice: ActiveCapsuleNotice,
     active_drags: Arc<std::sync::Mutex<std::collections::HashMap<String, WindowDragGate>>>,
+    self_drag_active: Arc<AtomicUsize>,
     _instance_mutex: SendHandle,
+}
+
+// SHDoDragDrop pumps a nested message loop. IPC completion is not the end of the gesture.
+struct SelfDragGuard(Arc<AtomicUsize>);
+
+impl SelfDragGuard {
+    fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for SelfDragGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct SendHandle(HANDLE);
@@ -587,6 +604,7 @@ async fn start_native_file_drag(
     }
 
     let active_drags = state.active_drags.clone();
+    let self_drag_active = state.self_drag_active.clone();
     let (decided_tx, decided_rx) = tokio::sync::oneshot::channel::<()>();
     app.run_on_main_thread(move || {
         let valid = active_drags
@@ -606,6 +624,7 @@ async fn start_native_file_drag(
         // so frontend `finally` never unhooks `pointerup` before this decision!
         let _ = decided_tx.send(());
         if should_enter_ole {
+            let _guard = SelfDragGuard::enter(self_drag_active);
             let _ = win_shell::perform_native_file_drag(hwnd, &drag_file);
         }
     })
@@ -762,11 +781,50 @@ async fn pick_save_dir(window: WebviewWindow, state: State<'_, DesktopState>) ->
     }
 }
 
+#[derive(serde::Serialize)]
+struct StagedLocalFile {
+    path: String,
+    name: String,
+    size_bytes: u64,
+}
+
+fn inspect_external_files(data: &Path, paths: Vec<PathBuf>) -> Result<Vec<StagedLocalFile>, String> {
+    let private = db::windows_path_key(&data.to_string_lossy());
+    let resolved = data.canonicalize().map_err(|e| e.to_string())?;
+    let resolved = db::windows_path_key(&resolved.to_string_lossy());
+    let is_private = |key: &str| {
+        [&private, &resolved].iter().any(|root| {
+            key == root.as_str() || key.strip_prefix(root.as_str()).is_some_and(|s| s.starts_with('\\'))
+        })
+    };
+    let mut seen = std::collections::HashSet::new();
+    Ok(paths.into_iter().filter_map(|path| {
+        if !path.is_absolute() || is_private(&db::windows_path_key(path.to_str()?)) {
+            return None;
+        }
+        // Resolve junctions and short names before checking the directory boundary.
+        let actual = path.canonicalize().ok()?;
+        let key = db::windows_path_key(actual.to_str()?);
+        if is_private(&key) || !seen.insert(key) {
+            return None;
+        }
+        let meta = actual.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(StagedLocalFile {
+            name: actual.file_name()?.to_str()?.to_owned(),
+            path: actual.to_str()?.to_owned(),
+            size_bytes: meta.len(),
+        })
+    }).collect())
+}
+
 #[tauri::command]
-async fn pick_outbox_files(
+async fn pick_staging_files(
     window: WebviewWindow,
     state: State<'_, DesktopState>,
-) -> Result<Vec<TransferItem>, String> {
+) -> Result<Vec<StagedLocalFile>, String> {
     let is_en = state
         .app_state
         .db
@@ -774,16 +832,27 @@ async fn pick_outbox_files(
         .map(|s| s.language == "en")
         .unwrap_or(false);
     let dialog_title = if is_en {
-        "Select Files to Send to iPhone"
+        "Add Files to Draft"
     } else {
-        "选择发往 iPhone 的文件"
+        "选择待发送文件"
     };
     let hwnd = window_hwnd_isize(&window);
-    let paths = tokio::task::spawn_blocking(move || win_shell::pick_multiple_files_dialog(hwnd, dialog_title))
-        .await
-        .map_err(|e| e.to_string())??;
+    let data = state.app_state.db.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let paths = win_shell::pick_multiple_files_dialog(hwnd, dialog_title)?;
+        inspect_external_files(&data, paths)
+    }).await.map_err(|e| e.to_string())?
+}
 
-    import_local_files_to_outbox(&state.app_state, paths).await
+#[tauri::command]
+async fn inspect_dropped_paths(
+    paths: Vec<String>,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<StagedLocalFile>, String> {
+    let data = state.app_state.db.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        inspect_external_files(&data, paths.into_iter().map(PathBuf::from).collect())
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -791,7 +860,9 @@ async fn import_dropped_paths(
     paths: Vec<String>,
     state: State<'_, DesktopState>,
 ) -> Result<Vec<TransferItem>, String> {
-    let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    // Validate again at send time. Staging does not grant permission to import a path later.
+    let checked = inspect_dropped_paths(paths, state.clone()).await?;
+    let path_bufs = checked.into_iter().map(|f| PathBuf::from(f.path)).collect();
     import_local_files_to_outbox(&state.app_state, path_bufs).await
 }
 
@@ -1154,6 +1225,7 @@ pub fn run() {
         capsule_seq: capsule_seq.clone(),
         active_capsule_notice: active_capsule_notice.clone(),
         active_drags: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        self_drag_active: Arc::new(AtomicUsize::new(0)),
         _instance_mutex: instance_mutex,
     };
 
@@ -1410,6 +1482,12 @@ pub fn run() {
                         let _ = window.hide();
                         let _ = window.emit("window-visibility", false);
                     }
+                    WindowEvent::DragDrop(drop_ev) if window.state::<DesktopState>()
+                        .self_drag_active.load(Ordering::SeqCst) > 0 => {
+                        if !matches!(drop_ev, DragDropEvent::Over { .. }) {
+                            let _ = window.emit("native-drag-hover", false);
+                        }
+                    }
                     WindowEvent::DragDrop(drop_ev) => match drop_ev {
                         DragDropEvent::Enter { .. } | DragDropEvent::Over { .. } => {
                             let _ = window.emit("native-drag-hover", true);
@@ -1450,7 +1528,8 @@ pub fn run() {
             open_transfer_default,
             open_save_dir,
             pick_save_dir,
-            pick_outbox_files,
+            pick_staging_files,
+            inspect_dropped_paths,
             import_dropped_paths,
             get_autostart,
             set_autostart,

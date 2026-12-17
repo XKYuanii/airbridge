@@ -1,12 +1,29 @@
-import React, { memo, useCallback, useRef, useState } from 'react'
-import { apiFetch, formatError, type TransferItem } from '../api'
+import React, { memo, useCallback, useImperativeHandle, useRef, useState } from 'react'
+import { apiFetch, formatBytes, formatError, uploadFilesWithProgress, type TransferItem } from '../api'
+import { importDroppedPaths, type StagedLocalFile } from '../desktop'
 import { getDict, type UiLang } from '../i18n'
 import { Icon } from '../icons'
 
+type Attachment = StagedLocalFile | File
+
+function fileKey(file: Attachment): string {
+  return 'path' in file
+    ? 'local:' + file.path.replaceAll('/', '\\').toUpperCase()
+    : JSON.stringify([file.name, file.size, file.lastModified])
+}
+
+export interface SendDraft {
+  stage: (files: Attachment[]) => void
+  pasteText: (text: string) => void
+}
+
 interface QuickSendBarProps {
+  ref: React.Ref<SendDraft>
+  hidden: boolean
+  hovering: boolean
   lang: UiLang
   onBeforeSend?: () => unknown
-  onSent: (created: TransferItem, token?: unknown) => void
+  onSent: (created: TransferItem[], token?: unknown) => void
   onSendSettled?: (token?: unknown) => void
   onPickFiles: () => void
   notify: (msg: string) => void
@@ -21,6 +38,9 @@ const SUPPORTS_FIELD_SIZING =
   typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content')
 
 export const QuickSendBar = memo(function QuickSendBar({
+  ref,
+  hidden,
+  hovering,
   lang,
   onBeforeSend,
   onSent,
@@ -30,6 +50,8 @@ export const QuickSendBar = memo(function QuickSendBar({
 }: QuickSendBarProps) {
   const t = getDict(lang)
   const [draft, setDraft] = useState('')
+  const [files, setFiles] = useState<Attachment[]>([])
+  const submitting = useRef(false)
   const [focused, setFocused] = useState(false)
   const [sending, setSending] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -53,37 +75,94 @@ export const QuickSendBar = memo(function QuickSendBar({
     })
   }, [])
 
-  const submit = useCallback(async () => {
+  useImperativeHandle(ref, () => ({
+    stage(incoming) {
+      if (!incoming.length || hidden) return
+      setFiles(prev => {
+        const unique = new Map(prev.map(file => [fileKey(file), file]))
+        for (const file of incoming) {
+          const key = fileKey(file)
+          if (!unique.has(key)) unique.set(key, file)
+        }
+        return Array.from(unique.values())
+      })
+      textareaRef.current?.focus({ preventScroll: true })
+    },
+    pasteText(text) {
+      if (hidden) return
+      editRevRef.current++
+      setDraft(prev => prev ? prev + '\n' + text : text)
+      textareaRef.current?.focus({ preventScroll: true })
+      requestAnimationFrame(() => syncHeight(textareaRef.current))
+    },
+  }), [hidden, syncHeight])
+
+  const submit = async () => {
     const clean = draft.trim()
-    if (!clean || sending) return
+    if (hidden || (!clean && !files.length) || submitting.current) return
+    submitting.current = true
     const submittedRev = editRevRef.current
     const token = onBeforeSend?.()
     setSending(true)
+    const created: TransferItem[] = []
+    const sent = new Set<Attachment>()
+    let failure = ''
     try {
-      const created = await apiFetch<TransferItem>('/api/transfers/text', {
-        method: 'POST',
-        body: JSON.stringify({ text: clean, direction: 'outbound', channel: 'desktop' }),
-      })
-      if (editRevRef.current === submittedRev) {
-        setDraft('')
-        if (textareaRef.current) {
-          textareaRef.current.style.height = SUPPORTS_FIELD_SIZING ? '' : '26px'
+      if (clean) {
+        try {
+          created.push(await apiFetch<TransferItem>('/api/transfers/text', {
+            method: 'POST',
+            body: JSON.stringify({ text: clean, direction: 'outbound', channel: 'desktop' }),
+          }))
+          if (editRevRef.current === submittedRev) {
+            setDraft('')
+            if (textareaRef.current) textareaRef.current.style.height = SUPPORTS_FIELD_SIZING ? '' : '26px'
+          }
+        } catch (e) {
+          failure = formatError(e)
         }
       }
-      onSent(created, token)
-      notify(t.quickSentToast)
-    } catch (err) {
-      notify(formatError(err))
+      // Acknowledge each import separately so a retry cannot resend earlier successes.
+      for (const file of files) {
+        try {
+          const items = 'path' in file
+            ? await importDroppedPaths<TransferItem>([file.path])
+            : await uploadFilesWithProgress([file], 'outbound')
+          if (!items.length) throw new Error(t.stageError)
+          created.push(...items)
+          sent.add(file)
+        } catch (e) {
+          failure ||= formatError(e)
+        }
+      }
+      if (sent.size) setFiles(current => current.filter(file => !sent.has(file)))
+      if (created.length) onSent(created, token)
+      notify(failure ? `${t.sendFailed} · ${failure}` : t.quickSentToast)
     } finally {
+      submitting.current = false
       onSendSettled?.(token)
       setSending(false)
     }
-  }, [draft, notify, onBeforeSend, onSendSettled, onSent, sending, t.quickSentToast])
+  }
 
   const hasText = draft.trim().length > 0
 
   return (
-    <div className="quick-send-bar">
+    <div className={`quick-send-bar${hovering ? ' is-staging' : ''}`} hidden={hidden}
+      onKeyDown={e => {
+        if (e.nativeEvent.isComposing) return
+        if (e.key === 'Escape' && files.length && !sending) {
+          e.preventDefault()
+          e.stopPropagation()
+          setFiles([])
+          textareaRef.current?.focus()
+        } else if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey
+          && !(e.target as HTMLElement).closest('button')) {
+          e.preventDefault()
+          if (!e.repeat) void submit()
+        }
+      }}>
+      {hovering && <div className="stage-hint" role="status">{t.dropTitle}</div>}
       <div className="quick-send-input-wrap">
         <textarea
           ref={textareaRef}
@@ -97,22 +176,16 @@ export const QuickSendBar = memo(function QuickSendBar({
             setDraft(e.target.value)
             syncHeight(e.target)
           }}
-          onKeyDown={e => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault()
-              void submit()
-            }
-          }}
           placeholder={t.quickSendPlaceholder}
         />
-        {hasText ? (
+        {hasText || files.length > 0 ? (
           <button
             type="button"
             className="btn btn-primary quick-send-submit"
             disabled={sending}
             onClick={() => void submit()}
           >
-            {sending ? t.quickSendingBtn : t.quickSendBtn}
+            {sending ? t.quickSendingBtn : files.length ? `${t.quickSendBtn} (${files.length})` : t.quickSendBtn}
           </button>
         ) : (
           focused && <kbd className="quick-send-hint">{t.quickSendHint}</kbd>
@@ -123,6 +196,23 @@ export const QuickSendBar = memo(function QuickSendBar({
         <Icon name="plus" size={14} />
         {t.quickSendFileBtn}
       </button>
+      {files.length > 0 && (
+        <div className="draft-files" tabIndex={0} role="group" aria-label={t.quickSendFileBtn}>
+          {files.map(file => (
+            <span className="draft-chip" key={fileKey(file)} title={'path' in file ? file.path : file.name}>
+              <span>{file.name}</span>
+              <small>{formatBytes('path' in file ? file.size_bytes : file.size)}</small>
+              <button type="button" aria-label={`${t.removeAttachment} ${file.name}`} disabled={sending}
+                onClick={() => {
+                  setFiles(prev => prev.filter(f => f !== file))
+                  textareaRef.current?.focus({ preventScroll: true })
+                }}>
+                <Icon name="close" size={12} />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
     </div>
   )
 })

@@ -392,14 +392,25 @@ export const rotateTransfer = (
     ),
   })
 
+export interface LocalCleanup {
+  recycled: number
+  modified: number
+  in_use: number
+  missing: number
+  shared: number
+  skipped: number
+}
+
 export const deleteTransferSnapshot = (
   item: Pick<TransferItem, 'id' | 'sha256' | 'created_at'>,
+  recycleInbound = true,
 ) => {
   const qs = new URLSearchParams({
     sha256: item.sha256,
     created_at: item.created_at,
+    recycle_inbound: String(recycleInbound),
   })
-  return apiFetch<{ ok: boolean }>(
+  return apiFetch<{ ok: boolean; local: LocalCleanup }>(
     `/api/transfers/${encodeURIComponent(item.id)}?${qs.toString()}`,
     { method: 'DELETE' },
   )
@@ -414,12 +425,18 @@ export interface TransferSnapshotRef {
 export type BatchAction = 'archive' | 'unarchive' | 'delete' | 'ack' | 'archive_completed'
 export function batchTransfers(action: 'archive_completed'): Promise<{ changed: number }>
 export function batchTransfers(
+  action: 'delete',
+  targets: TransferSnapshotRef[],
+  recycleInbound: boolean,
+): Promise<{ changed: number; local: LocalCleanup }>
+export function batchTransfers(
   action: Exclude<BatchAction, 'archive_completed'>,
   targets: string[] | TransferSnapshotRef[],
 ): Promise<{ changed: number }>
 export function batchTransfers(
   action: BatchAction,
   targets?: string[] | TransferSnapshotRef[],
+  recycleInbound = false,
 ) {
   if (targets && targets.length > 0 && typeof targets[0] === 'object') {
     const items = (targets as TransferSnapshotRef[]).map(t => ({
@@ -427,9 +444,9 @@ export function batchTransfers(
       sha256: t.sha256,
       created_at: t.created_at,
     }))
-    return apiFetch<{ changed: number }>('/api/transfers/batch', {
+    return apiFetch<{ changed: number; local?: LocalCleanup }>('/api/transfers/batch', {
       method: 'POST',
-      body: JSON.stringify({ action, items }),
+      body: JSON.stringify({ action, items, recycle_inbound: recycleInbound }),
     })
   }
   return apiFetch<{ changed: number }>('/api/transfers/batch', {

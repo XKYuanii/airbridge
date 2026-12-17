@@ -47,6 +47,95 @@ pub struct StagedBlobBatch {
     pub ready: Vec<(i64, PathBuf)>,
 }
 
+#[derive(Debug)]
+pub(crate) struct ExportCandidate {
+    pub path: String,
+    pub file_id: Option<String>,
+    pub size: i64,
+    pub sha256: String,
+}
+
+#[derive(Default)]
+pub(crate) struct RecyclePlan {
+    pub files: Vec<ExportCandidate>,
+    pub shared: usize,
+    pub skipped: usize,
+}
+
+// Lexical only: never resolve a link or touch a possibly offline volume under the DB lock.
+pub(crate) fn windows_path_key(path: &str) -> String {
+    let path = path.replace('/', "\\");
+    let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+    let mut parts = Vec::new();
+    for part in path.split('\\') {
+        match part {
+            "" | "." => continue,
+            ".." => { parts.pop(); }
+            _ => parts.push(part.trim_end_matches([' ', '.'])),
+        }
+    }
+    parts.join("\\").to_uppercase()
+}
+
+fn plan_recycle(tx: &rusqlite::Transaction<'_>, files: Vec<ExportCandidate>) -> Result<RecyclePlan, String> {
+    let mut plan = RecyclePlan::default();
+    if files.is_empty() {
+        return Ok(plan);
+    }
+    // Index both keys. Conflicting evidence (e.g. a path reused for another file)
+    // must not allow an arbitrary member of the batch to authorize recycling.
+    let mut paths = HashMap::new();
+    let mut ids = HashMap::new();
+    let mut groups: Vec<(ExportCandidate, bool, bool)> = Vec::new();
+    for file in files {
+        let key = windows_path_key(&file.path);
+        let id = file.file_id.as_deref().filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+        let by_path = paths.get(&key).copied();
+        let by_id = id.as_ref().and_then(|s| ids.get(s)).copied();
+        let idx = by_path.or(by_id).unwrap_or(groups.len());
+        if idx == groups.len() {
+            groups.push((file, false, false));
+        } else {
+            let (first, _, conflict) = &mut groups[idx];
+            *conflict |= first.file_id != file.file_id || first.sha256 != file.sha256
+                || first.size != file.size || windows_path_key(&first.path) != key;
+            if let Some(other) = by_id.filter(|&i| i != idx) {
+                groups[other].2 = true;
+            }
+        }
+        paths.insert(key, idx);
+        if let Some(id) = id {
+            ids.insert(id, idx);
+        }
+    }
+    // Includes archived records, both directions, and legacy rows with only one key.
+    let mut stmt = tx.prepare_cached(
+        "SELECT exported_path, exported_file_id FROM transfers
+         WHERE exported_path IS NOT NULL OR exported_file_id IS NOT NULL",
+    ).map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let path: Option<String> = row.get(0).map_err(|e| e.to_string())?;
+        let id: Option<String> = row.get(1).map_err(|e| e.to_string())?;
+        if let Some(&idx) = path.and_then(|p| paths.get(&windows_path_key(&p))) {
+            groups[idx].1 = true;
+        }
+        if let Some(&idx) = id.and_then(|s| ids.get(&s.to_ascii_lowercase())) {
+            groups[idx].1 = true;
+        }
+    }
+    for (file, shared, conflict) in groups {
+        if shared {
+            plan.shared += 1;
+        } else if conflict {
+            plan.skipped += 1;
+        } else {
+            plan.files.push(file);
+        }
+    }
+    Ok(plan)
+}
+
 static LAST_MIRROR_OP_SEQ: AtomicI64 = AtomicI64::new(0);
 
 pub(crate) fn next_op_seq() -> i64 {
@@ -2079,12 +2168,13 @@ impl Database {
 
     /// Atomically deletes a single transfer row (optionally bound to `(sha256, created_at)`) and enqueues
     /// `RealtimeEvent::TransferDeleted { id, sha256, created_at }` BEFORE releasing `self.conn`!
-    pub fn delete_single_transfer_db_only(
+    pub(crate) fn delete_single_transfer_db_only(
         &self,
         id: &str,
         expected_snapshot: Option<(&str, &str)>,
+        recycle_inbound: bool,
         events: Option<&tokio::sync::broadcast::Sender<RealtimeEvent>>,
-    ) -> Result<Option<(String, String)>, String> {
+    ) -> Result<Option<(String, String, RecyclePlan)>, String> {
         let mut conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         #[allow(clippy::type_complexity)]
@@ -2146,6 +2236,15 @@ impl Database {
         if deleted == 0 {
             return Ok(None);
         }
+        let mut files = Vec::new();
+        if recycle_inbound && expected_snapshot.is_some() && cur_dir == "inbound" {
+            if let Some(path) = cur_exp.filter(|s| !s.is_empty()) {
+                files.push(ExportCandidate {
+                    path, file_id: cur_fid, size: cur_size, sha256: cur_sha.clone(),
+                });
+            }
+        }
+        let plan = plan_recycle(&tx, files)?;
         tx.commit().map_err(|e| e.to_string())?;
         self.invalidate_status_counts();
         if let Some(ev_tx) = events {
@@ -2155,7 +2254,7 @@ impl Database {
                 created_at: cur_created.clone(),
             });
         }
-        Ok(Some((cur_sha, cur_created)))
+        Ok(Some((cur_sha, cur_created, plan)))
     }
 
     pub fn batch_transfers_db_only(&self, action: BatchAction, ids: &[String]) -> Result<usize, String> {
@@ -2244,15 +2343,18 @@ impl Database {
     /// Snapshot-bound batch mutation (`items: &[TransferSnapshotRef]`): mirror retirement, blob staging,
     /// and row UPDATE/DELETE all enforce `(id, sha256, created_at)` inside one SQLite transaction so a replacement
     /// record `B` reusing the same ID is NEVER deleted or mutated!
-    pub fn batch_transfer_snapshots_db_only_emitting(
+    pub(crate) fn batch_transfer_snapshots_db_only_emitting(
         &self,
         action: BatchAction,
         items: &[TransferSnapshotRef],
+        recycle_inbound: bool,
         events: Option<&tokio::sync::broadcast::Sender<RealtimeEvent>>,
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, RecyclePlan), String> {
         if action == BatchAction::ArchiveCompleted {
-            return self.batch_transfers_db_only_emitting(action, &[], events);
+            return self.batch_transfers_db_only_emitting(action, &[], events)
+                .map(|n| (n, RecyclePlan::default()));
         }
+        let mut files = Vec::new();
         let mut conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let now = now_iso();
@@ -2275,9 +2377,8 @@ impl Database {
                  SET acknowledged_at = ?4
                  WHERE id = ?1 AND sha256 = ?2 AND created_at = ?3 AND acknowledged_at IS NULL"
             }
-            BatchAction::Delete => {
-                "DELETE FROM transfers WHERE id = ?1 AND sha256 = ?2 AND created_at = ?3"
-            }
+            BatchAction::Delete => "DELETE FROM transfers WHERE id = ?1 AND sha256 = ?2 AND created_at = ?3
+                RETURNING direction, exported_path, exported_file_id, size_bytes, sha256",
             BatchAction::ArchiveCompleted => unreachable!(),
         };
         let mut stmt = tx.prepare_cached(sql).map_err(|e| e.to_string())?;
@@ -2303,6 +2404,26 @@ impl Database {
                 .map_err(|e| e.to_string())?
                 .execute(params![&snap.id, &snap.sha256, &snap.created_at])
                 .map_err(|e| e.to_string())?;
+                let mut rows = stmt.query(params![&snap.id, &snap.sha256, &snap.created_at])
+                    .map_err(|e| e.to_string())?;
+                if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                    count += 1;
+                    if recycle_inbound && row.get::<_, String>(0).map_err(|e| e.to_string())? == "inbound" {
+                        if let Some(path) = row.get::<_, Option<String>>(1)
+                            .map_err(|e| e.to_string())?.filter(|s| !s.is_empty())
+                        {
+                            files.push(ExportCandidate {
+                                path,
+                                file_id: row.get(2).map_err(|e| e.to_string())?,
+                                size: row.get(3).map_err(|e| e.to_string())?,
+                                sha256: row.get(4).map_err(|e| e.to_string())?,
+                            });
+                        }
+                    }
+                }
+                // Finish the RETURNING statement before committing or checking references.
+                rows.next().map_err(|e| e.to_string())?;
+                continue;
             }
             count += if stmt.parameter_count() == 4 {
                 stmt.execute(params![&snap.id, &snap.sha256, &snap.created_at, &now])
@@ -2312,6 +2433,7 @@ impl Database {
             .map_err(|e| e.to_string())?;
         }
         drop(stmt);
+        let plan = plan_recycle(&tx, files)?;
         tx.commit().map_err(|e| e.to_string())?;
         if count > 0 {
             self.invalidate_status_counts();
@@ -2319,7 +2441,7 @@ impl Database {
         if let Some(ev_tx) = events {
             let _ = ev_tx.send(RealtimeEvent::TransfersBatchChanged);
         }
-        Ok(count)
+        Ok((count, plan))
     }
 
     pub fn mark_transfer_preview_ready(

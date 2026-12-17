@@ -5,6 +5,7 @@ use crate::db::{
 use crate::models::{
     BatchAction, DeviceRecord, RealtimeEvent, TransferItem, TransferSnapshotRef, INLINE_TEXT_LIMIT,
 };
+use crate::win_shell::{recycle_exports, LocalCleanup};
 use image::ImageReader;
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
@@ -564,12 +565,21 @@ impl TransferEngine {
         id: &str,
         expected_snapshot: Option<(&str, &str)>,
     ) -> Result<bool, String> {
+        self.delete_with_local_result(id, expected_snapshot, false).await.map(|r| r.is_some())
+    }
+
+    pub(crate) async fn delete_with_local_result(
+        &self,
+        id: &str,
+        expected_snapshot: Option<(&str, &str)>,
+        recycle_inbound: bool,
+    ) -> Result<Option<LocalCleanup>, String> {
         let commit_guard = self.blob_commit.lock().await;
         let deleted =
             self.db
-                .delete_single_transfer_db_only(id, expected_snapshot, Some(&self.events))?;
-        let Some((del_sha, del_created)) = deleted else {
-            return Ok(false);
+                .delete_single_transfer_db_only(id, expected_snapshot, recycle_inbound, Some(&self.events))?;
+        let Some((del_sha, del_created, plan)) = deleted else {
+            return Ok(None);
         };
         {
             let mut recent = self.recent_texts.lock().unwrap_or_else(|e| e.into_inner());
@@ -586,7 +596,7 @@ impl TransferEngine {
             db_for_flush.flush_pending_mirrors();
         })
         .await;
-        Ok(true)
+        Ok(Some(recycle_exports(plan).await))
     }
 
     pub async fn batch_transfers(&self, action: BatchAction, ids: &[String]) -> Result<usize, String> {
@@ -662,19 +672,21 @@ impl TransferEngine {
         Ok(changed)
     }
 
-    pub async fn batch_transfer_snapshots_emitting(
+    pub(crate) async fn batch_transfer_snapshots_emitting(
         &self,
         action: BatchAction,
         items: &[TransferSnapshotRef],
-    ) -> Result<usize, String> {
+        recycle_inbound: bool,
+    ) -> Result<(usize, LocalCleanup), String> {
         let commit_guard = if action == BatchAction::Delete {
             Some(self.blob_commit.lock().await)
         } else {
             None
         };
-        let changed = self.db.batch_transfer_snapshots_db_only_emitting(
+        let (changed, plan) = self.db.batch_transfer_snapshots_db_only_emitting(
             action,
             items,
+            recycle_inbound,
             Some(&self.events),
         )?;
         let initial_staged = if action == BatchAction::Delete {
@@ -726,7 +738,7 @@ impl TransferEngine {
                 }
             }
         }
-        Ok(changed)
+        Ok((changed, recycle_exports(plan).await))
     }
 
     pub async fn update_transfer_meta(

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pick-staging-files"
+description = "Enables the pick_staging_files command without any pre-configured scope."
+commands.allow = ["pick_staging_files"]
+
+[[permission]]
+identifier = "deny-pick-staging-files"
+description = "Denies the pick_staging_files command without any pre-configured scope."
+commands.deny = ["pick_staging_files"]

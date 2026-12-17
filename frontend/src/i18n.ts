@@ -1,3 +1,5 @@
+import type { LocalCleanup, TransferItem } from './api'
+
 export type UiLang = 'zh' | 'en'
 
 const UI_LANG_STORAGE_KEY = 'airbridge_ui_lang'
@@ -176,7 +178,10 @@ const ZH_DICT = {
   quickSendBtn: '发送',
   quickSendingBtn: '发送中',
   quickSendHint: 'Enter 发送 · Shift+Enter 换行',
-  quickSendFileBtn: '发文件',
+  quickSendFileBtn: '添加文件',
+  removeAttachment: '移除附件',
+  stageError: '文件不存在或无法添加',
+  sendFailed: '未发送的内容已保留',
   quickSentToast: '已发往手机队列',
 
   loadingRecords: '正在读取本地记录…',
@@ -187,7 +192,7 @@ const ZH_DICT = {
   emptyNoTransfersTitle: '暂无传输记录',
   emptySwitchAllHint: '可切换回全部类型查看其他文件与文本。',
   emptyArchiveHint: '归档后的文件与文本会整齐保存在此处。',
-  emptySendHint: '可在上方直接发文字、点击「发文件」或将文件拖入窗口。',
+  emptySendHint: '在上方输入文字、添加或拖入文件，确认后点击「发送」。',
   emptyFirstPairHint: '首次使用请前往设置扫码连接你的 iPhone。',
   clearSearchBtn: '清空搜索词',
   viewAllTypesBtn: '查看全部类型',
@@ -220,6 +225,23 @@ const ZH_DICT = {
   ctxArchive: '归档',
   ctxUnarchive: '移出归档',
   ctxDelete: '删除记录',
+  ctxRemoveOnly: '仅移除记录',
+  ctxRecycle: '删除并移入回收站',
+  ctxWithdraw: '撤回发送并删除记录',
+  ctxDeleteSent: '删除发送记录',
+  deleteOptions: '删除选项',
+  toastPaused: '已暂停投送，移出归档后可继续领取',
+  toastWithdrawn: '已停止投送，电脑原文件已保留',
+  toastTextWithdrawn: '已停止投送并删除记录',
+  toastSentDeleted: '已删除记录，手机已保存的文件不受影响',
+  toastRemovedOnly: '已移除记录，本地文件已保留',
+  toastDeleted: '已删除记录',
+  toastRecycled: '已删除记录，本地文件已移入回收站',
+  toastModified: '已删除记录，本地文件已被修改，已保留',
+  toastInUse: '已删除记录，本地文件正被占用，已保留',
+  toastMissing: '已删除记录（本地文件已不存在）',
+  toastShared: '已删除记录，本地文件仍被其他记录引用，已保留',
+  toastSkipped: '已删除记录，本地文件未通过回收检查，已保留',
 
   dockAria: '批量操作栏',
   dockEmptyHint: '点击或按空格勾选项目',
@@ -228,8 +250,7 @@ const ZH_DICT = {
   dockDelete: '删除',
   dockCancel: '取消',
 
-  dropTitle: '松手发往手机',
-  dropMirrorSub: '· 自动同步至「发往手机」目录',
+  dropTitle: '松手添加到待发送',
 
   toastCopied: '已复制到剪贴板',
   toastCopyFailed: '复制失败',
@@ -323,7 +344,10 @@ const EN_DICT: Dict = {
   quickSendBtn: 'Send',
   quickSendingBtn: 'Sending',
   quickSendHint: 'Enter to send · Shift+Enter newline',
-  quickSendFileBtn: 'Send Files',
+  quickSendFileBtn: 'Add Files',
+  removeAttachment: 'Remove attachment',
+  stageError: 'File missing or unavailable',
+  sendFailed: 'Unsent items are still in your draft',
   quickSentToast: 'Queued for iPhone',
 
   loadingRecords: 'Loading local transfers…',
@@ -334,7 +358,7 @@ const EN_DICT: Dict = {
   emptyNoTransfersTitle: 'No Transfers Yet',
   emptySwitchAllHint: 'Switch back to All Types to view other files and notes.',
   emptyArchiveHint: 'Archived files and text snippets are kept neatly here.',
-  emptySendHint: 'Type text above, click "Send Files", or drop files anywhere into this window.',
+  emptySendHint: 'Type or add files above, or drop them here. Choose Send when ready.',
   emptyFirstPairHint: 'Open Settings and scan the QR code with your iPhone to pair.',
   clearSearchBtn: 'Clear Search',
   viewAllTypesBtn: 'Show All Types',
@@ -366,7 +390,24 @@ const EN_DICT: Dict = {
   ctxUnpin: 'Unpin',
   ctxArchive: 'Archive',
   ctxUnarchive: 'Unarchive',
-  ctxDelete: 'Delete',
+  ctxDelete: 'Delete Record',
+  ctxRemoveOnly: 'Remove Record Only',
+  ctxRecycle: 'Delete & Move to Recycle Bin',
+  ctxWithdraw: 'Withdraw & Delete',
+  ctxDeleteSent: 'Delete Sent Record',
+  deleteOptions: 'Delete options',
+  toastPaused: 'Delivery paused. Unarchive to resume.',
+  toastWithdrawn: 'Delivery stopped. Original file on PC kept.',
+  toastTextWithdrawn: 'Delivery stopped and record deleted.',
+  toastSentDeleted: 'Record deleted. Files saved on your phone are unaffected.',
+  toastRemovedOnly: 'Record removed. Local file kept.',
+  toastDeleted: 'Record deleted.',
+  toastRecycled: 'Record deleted. Local file moved to the Recycle Bin.',
+  toastModified: 'Record deleted. Modified local file kept.',
+  toastInUse: 'Record deleted. Local file kept because it is in use.',
+  toastMissing: 'Record deleted. Local file was already missing.',
+  toastShared: 'Record deleted. Local file kept for other records.',
+  toastSkipped: 'Record deleted. Local file kept because recycling was unavailable.',
 
   dockAria: 'Batch actions',
   dockEmptyHint: 'Click or press Space to select items',
@@ -375,8 +416,7 @@ const EN_DICT: Dict = {
   dockDelete: 'Delete',
   dockCancel: 'Cancel',
 
-  dropTitle: 'Drop to Send to iPhone',
-  dropMirrorSub: '· Auto-mirrored to "发往手机" folder',
+  dropTitle: 'Drop to stage for sending',
 
   toastCopied: 'Copied to clipboard',
   toastCopyFailed: 'Copy failed',
@@ -423,4 +463,41 @@ const EN_DICT: Dict = {
 
 export function getDict(lang: UiLang): Dict {
   return lang === 'en' ? EN_DICT : ZH_DICT
+}
+
+export function hasLocalInbound(item: TransferItem): boolean {
+  return item.direction === 'inbound' && Boolean(item.exported_path)
+}
+
+export function deleteLabel(item: TransferItem, t: Dict): string {
+  if (item.direction === 'outbound') return item.acknowledged_at ? t.ctxDeleteSent : t.ctxWithdraw
+  return hasLocalInbound(item) ? t.ctxRecycle : t.ctxDelete
+}
+
+export function deleteToast(item: TransferItem, recycle: boolean, local: LocalCleanup): string {
+  const t = getDict(getActiveUiLang())
+  if (item.direction === 'outbound') {
+    if (item.acknowledged_at) return t.toastSentDeleted
+    return item.kind === 'text' ? t.toastTextWithdrawn : t.toastWithdrawn
+  }
+  if (!recycle && hasLocalInbound(item)) return t.toastRemovedOnly
+  if (local?.recycled) return t.toastRecycled
+  if (local?.modified) return t.toastModified
+  if (local?.in_use) return t.toastInUse
+  if (local?.missing) return t.toastMissing
+  if (local?.shared) return t.toastShared
+  return local?.skipped || hasLocalInbound(item) ? t.toastSkipped : t.toastDeleted
+}
+
+export function batchDeleteToast(n: number, recycle: boolean, local: LocalCleanup, hasLocal = true): string {
+  const en = getActiveUiLang() === 'en'
+  if (!recycle && hasLocal) return en ? `Removed ${n} records. Local inbound files kept.` : `已移除 ${n} 条记录，本地来件已保留`
+  const parts = [en ? `Deleted ${n} records` : `已删除 ${n} 条记录`]
+  if (local?.recycled) parts.push(en ? `${local.recycled} moved to Recycle Bin` : `${local.recycled} 个本地来件已移入回收站`)
+  if (local?.modified) parts.push(en ? `${local.modified} modified files kept` : `${local.modified} 个因已修改保留`)
+  if (local?.in_use) parts.push(en ? `${local.in_use} in use and kept` : `${local.in_use} 个因占用保留`)
+  if (local?.shared) parts.push(en ? `${local.shared} shared files kept` : `${local.shared} 个因其他记录引用保留`)
+  if (local?.skipped) parts.push(en ? `${local.skipped} skipped` : `${local.skipped} 个未回收`)
+  if (local?.missing) parts.push(en ? `${local.missing} already missing` : `${local.missing} 个已不存在`)
+  return parts.join(en ? ', ' : '，')
 }

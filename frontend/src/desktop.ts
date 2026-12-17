@@ -206,7 +206,14 @@ export const openTransferDefault = (
   })
 export const openSaveDir = () => invoke<void>('open_save_dir')
 export const pickSaveDir = () => invoke<string | null>('pick_save_dir')
-export const pickOutboxFiles = <T = unknown>() => invoke<T[]>('pick_outbox_files')
+export interface StagedLocalFile {
+  path: string
+  name: string
+  size_bytes: number
+}
+export const pickStagingFiles = () => invoke<StagedLocalFile[]>('pick_staging_files')
+export const inspectDroppedPaths = (paths: string[]) =>
+  invoke<StagedLocalFile[]>('inspect_dropped_paths', { paths })
 export const importDroppedPaths = <T = unknown>(paths: string[]) =>
   invoke<T[]>('import_dropped_paths', { paths })
 export const getAutostart = () => invoke<boolean>('get_autostart')

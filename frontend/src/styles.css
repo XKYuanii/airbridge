@@ -871,6 +871,8 @@ button:disabled {
 /* ==================== INLINE INSTANT QUICK-SEND BAR (Zero Popup Lag) ==================== */
 .quick-send-bar {
   display: flex;
+  flex-wrap: wrap;
+  position: relative;
   align-items: flex-start;
   gap: 8px;
   padding: 2px 14px 9px;
@@ -878,6 +880,75 @@ button:disabled {
   border-bottom: 1px solid var(--hairline);
   flex: none;
   contain: layout style;
+}
+
+.quick-send-bar[hidden] {
+  display: none;
+}
+
+.stage-hint {
+  position: absolute;
+  inset: 2px 14px 8px;
+  z-index: 1;
+  pointer-events: none;
+  display: grid;
+  place-items: center;
+  background: var(--bg-elevated);
+  box-shadow: inset 0 0 0 100px var(--accent-soft);
+  border: 1.5px dashed var(--accent);
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.draft-files {
+  flex: 0 0 100%;
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.draft-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: min(275px, 90%);
+  padding: 3px 4px 3px 9px;
+  border-radius: 7px;
+  background: var(--accent-soft);
+  font-size: 12px;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.draft-chip > span, .batch-dock-count {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.draft-chip small {
+  color: var(--ink-secondary);
+  font-size: 11px;
+}
+
+.draft-chip button {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  color: var(--ink-secondary);
+  background: transparent;
+}
+
+.draft-chip button:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
 }
 
 .quick-send-input-wrap {
@@ -1360,6 +1431,10 @@ button:disabled {
 /* ==================== FLOATING MULTI-SELECT BAR ==================== */
 .batch-dock {
   position: absolute;
+  width: max-content;
+  max-width: calc(100% - 16px);
+  flex-wrap: wrap;
+  justify-content: center;
   left: 50%;
   bottom: 14px;
   background: var(--bg-dock);
@@ -1436,6 +1511,34 @@ button:disabled {
   color: #FFFFFF;
 }
 
+.dock-delete {
+  display: flex;
+  position: relative;
+}
+
+.dock-delete .dock-btn:not(:only-child):first-child {
+  border-radius: 5px 0 0 5px;
+}
+
+.dock-delete .dock-toggle {
+  border-radius: 0 5px 5px 0;
+  padding: 0 7px;
+  border-left: 1px solid rgba(255,255,255,.18);
+}
+
+.dock-options {
+  position: absolute;
+  bottom: calc(100% + 9px);
+  right: 0;
+  min-width: 100%;
+  width: max-content;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--shadow-float);
+}
+
 /* Empty State */
 .empty-state {
   min-height: 250px;
@@ -1472,40 +1575,6 @@ button:disabled {
   max-width: 340px;
   font-size: 12.5px;
   line-height: 1.55;
-}
-
-.drop-frame-indicator {
-  position: absolute;
-  inset: 8px;
-  border-radius: 9px;
-  border: 2px dashed var(--accent);
-  background: rgba(0, 102, 204, 0.045);
-  display: grid;
-  place-items: center;
-  z-index: 40;
-  pointer-events: none;
-}
-
-.drop-frame-pill {
-  background: var(--bg-elevated);
-  border: 1px solid var(--accent);
-  border-radius: 99px;
-  padding: 8px 16px;
-  box-shadow: var(--shadow-float);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--accent);
-}
-
-.drop-frame-pill strong {
-  font-size: 13px;
-  color: var(--ink-primary);
-}
-
-.drop-frame-pill small {
-  font-size: 12px;
-  color: var(--ink-secondary);
 }
 
 /* ==================== QUICK LOOK (144Hz+ Sibling Backdrop + 100% Solid Sheet, ZERO Blur/Bleed) ==================== */
@@ -1796,6 +1865,7 @@ button:disabled {
 /* Context Menu */
 .ctx-menu {
   position: fixed;
+  width: max-content;
   min-width: 196px;
   padding: 4px;
   border-radius: 8px;
@@ -2302,6 +2372,10 @@ button:disabled {
 /* Toast */
 .toast-pill {
   position: fixed;
+  width: max-content;
+  max-width: calc(100% - 32px);
+  overflow-wrap: anywhere;
+  text-align: center;
   bottom: 16px;
   left: 50%;
   padding: 6px 14px;

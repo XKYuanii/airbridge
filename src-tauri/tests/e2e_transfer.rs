@@ -4264,6 +4264,187 @@ async fn e2e_r7_snapshot_raw_ack_first_sidecar_orig_dims_and_commit_finalizer() 
     sub_eng.abort_background_tasks();
 }
 
+async fn inbound_fixture(h: &TestHarness, name: &str) -> (airbridge::models::TransferItem, PathBuf) {
+    let (item, _) = h.engine.ingest_stream(
+        &b"file"[..],
+        airbridge::transfer::IngestMeta {
+            requested_id: None,
+            direction: "inbound".into(),
+            original_name: Some(name.to_string()),
+            content_type_hint: Some("application/octet-stream".into()),
+            expected_sha256: None,
+            expected_size: Some(4),
+            device: None,
+            channel: "shortcut".into(),
+            preview_bytes: None,
+        },
+    ).await.unwrap();
+    let path = PathBuf::from(item.exported_path.as_ref().unwrap());
+    assert_eq!(path.parent(), Some(h.save_dir.as_path()));
+    assert_eq!(std::fs::read(&path).unwrap(), b"file");
+    (item, path)
+}
+
+fn snapshot(item: &airbridge::models::TransferItem) -> serde_json::Value {
+    serde_json::json!({"id": item.id, "sha256": item.sha256, "created_at": item.created_at})
+}
+
+async fn delete_fixture(
+    h: &TestHarness,
+    item: &airbridge::models::TransferItem,
+    recycle: bool,
+) -> serde_json::Value {
+    let response = h.client
+        .delete(format!("{}/api/transfers/{}", h.base_url, item.id))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .query(&[("sha256", item.sha256.as_str()), ("created_at", item.created_at.as_str()),
+                 ("recycle_inbound", if recycle { "true" } else { "false" })])
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let json: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(json["ok"], true);
+    assert!(h.db.get_transfer_row_only(&item.id).unwrap().is_none());
+    json["local"].clone()
+}
+
+#[tokio::test]
+async fn e2e_inbound_recycle_requires_snapshot_and_explicit_consent() {
+    let h = TestHarness::start().await;
+    let (item, path) = inbound_fixture(&h, "record-only.bin").await;
+    let url = format!("{}/api/transfers/{}", h.base_url, item.id);
+    let denied = h.client.delete(format!("{url}?recycle_inbound=true"))
+        .header("X-AirBridge-Instance", &h.instance_token).send().await.unwrap();
+    assert_eq!(denied.status(), 400);
+    let denied = h.client.post(format!("{}/api/transfers/batch", h.base_url))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .json(&serde_json::json!({"action":"delete","ids":[item.id],"recycle_inbound":true}))
+        .send().await.unwrap();
+    assert_eq!(denied.status(), 400);
+    let stale = h.client.delete(format!("{url}?recycle_inbound=true&sha256=wrong&created_at=wrong"))
+        .header("X-AirBridge-Instance", &h.instance_token).send().await.unwrap();
+    assert_eq!(stale.status(), 409);
+    assert!(h.db.get_transfer_row_only(&item.id).unwrap().is_some());
+    assert_eq!(delete_fixture(&h, &item, false).await, serde_json::json!({
+        "recycled":0, "modified":0, "in_use":0, "missing":0, "shared":0, "skipped":0
+    }));
+    assert_eq!(std::fs::read(&path).unwrap(), b"file");
+
+    let (legacy, legacy_path) = inbound_fixture(&h, "legacy.bin").await;
+    let res = h.client.delete(format!("{}/api/transfers/{}", h.base_url, legacy.id))
+        .header("X-AirBridge-Instance", &h.instance_token).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(std::fs::read(legacy_path).unwrap(), b"file");
+
+    let (dav, dav_path) = inbound_fixture(&h, "dav-retained.bin").await;
+    let res = h.client.delete(format!("{}/dav/{}/{}", h.base_url, urlencoding_simple("发往电脑"), dav.name))
+        .header("X-AirBridge-Instance", &h.instance_token).send().await.unwrap();
+    assert_eq!(res.status(), 204);
+    assert!(h.db.get_transfer_row_only(&dav.id).unwrap().is_none());
+    assert_eq!(std::fs::read(dav_path).unwrap(), b"file");
+
+    let source = h.temp_root.join("original.bin");
+    std::fs::write(&source, b"outbound").unwrap();
+    let outgoing = h.engine.ingest_local_path(&source, "desktop").await.unwrap();
+    let mirror = PathBuf::from(outgoing.exported_path.as_ref().unwrap());
+    assert_ne!(mirror, source);
+    assert!(mirror.is_file() && outgoing.acknowledged_at.is_none());
+    assert_eq!(delete_fixture(&h, &outgoing, true).await["recycled"], 0);
+    assert_eq!(std::fs::read(source).unwrap(), b"outbound");
+    assert!(!mirror.exists());
+}
+
+#[tokio::test]
+async fn e2e_inbound_recycle_preserves_edits_replacements_and_locked_files() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let h = TestHarness::start().await;
+    for (name, edit) in [("same-size.bin", &b"edit"[..]), ("resized.bin", &b"long edit"[..])] {
+        let (item, path) = inbound_fixture(&h, name).await;
+        std::fs::write(&path, edit).unwrap();
+        assert_eq!(delete_fixture(&h, &item, true).await["modified"], 1);
+        assert_eq!(std::fs::read(path).unwrap(), edit);
+    }
+    let (item, path) = inbound_fixture(&h, "replaced.bin").await;
+    std::fs::rename(&path, h.save_dir.join("moved-original.bin")).unwrap();
+    std::fs::write(&path, b"file").unwrap();
+    assert_eq!(delete_fixture(&h, &item, true).await["modified"], 1);
+    assert_eq!(std::fs::read(path).unwrap(), b"file");
+
+    let (item, path) = inbound_fixture(&h, "locked.bin").await;
+    let handle = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    let local = tokio::time::timeout(std::time::Duration::from_secs(5), delete_fixture(&h, &item, true))
+        .await.expect("must not wait for the user to close the file");
+    assert_eq!(local["in_use"], 1);
+    drop(handle);
+    h.db.flush_pending_mirrors();
+    assert_eq!(std::fs::read(path).unwrap(), b"file");
+
+    let (item, path) = inbound_fixture(&h, "hardlink.bin").await;
+    std::fs::hard_link(&path, h.save_dir.join("second-link.bin")).unwrap();
+    assert_eq!(delete_fixture(&h, &item, true).await["skipped"], 1);
+    assert_eq!(std::fs::read(path).unwrap(), b"file");
+
+    let (item, path) = inbound_fixture(&h, "no-identity.bin").await;
+    let conn = rusqlite::Connection::open(h.temp_root.join("data").join("airbridge.sqlite3")).unwrap();
+    conn.execute("UPDATE transfers SET exported_file_id = NULL WHERE id = ?1", [&item.id]).unwrap();
+    drop(conn);
+    assert_eq!(delete_fixture(&h, &item, true).await["skipped"], 1);
+    assert_eq!(std::fs::read(path).unwrap(), b"file");
+}
+
+#[tokio::test]
+async fn e2e_inbound_recycle_counts_archived_references_and_unique_batch_files() {
+    let h = TestHarness::start().await;
+    // A path-only archived reference with no file ID, plus an ID-only reference
+    // whose old name no longer exists. Either must protect the surviving export.
+    for by_id in [false, true] {
+        let (item, path) = inbound_fixture(&h, if by_id { "by-id.bin" } else { "by-path.bin" }).await;
+        let mut archived = item.clone();
+        archived.id = Uuid::new_v4().to_string();
+        archived.archived_at = Some(item.created_at.clone());
+        let other = h.save_dir.join("temporary-alias.bin");
+        std::fs::rename(&path, &other).unwrap();
+        archived.exported_path = Some(if by_id {
+            other.to_string_lossy().into_owned()
+        } else {
+            path.to_string_lossy().to_uppercase().replace('\\', "/")
+        });
+        h.db.insert_transfer(&archived).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert_eq!(delete_fixture(&h, &item, true).await["shared"], 1);
+        assert_eq!(std::fs::read(path).unwrap(), b"file");
+    }
+
+    let (item, path) = inbound_fixture(&h, "shared-batch.bin").await;
+    let mut second = item.clone();
+    second.id = Uuid::new_v4().to_string();
+    h.db.insert_transfer(&second).unwrap();
+    std::fs::write(&path, b"edit").unwrap();
+    let (missing, absent) = inbound_fixture(&h, "absent.bin").await;
+    std::fs::rename(&absent, h.save_dir.join("renamed.bin")).unwrap();
+    let res = h.client.post(format!("{}/api/transfers/batch", h.base_url))
+        .header("X-AirBridge-Instance", &h.instance_token)
+        .json(&serde_json::json!({
+            "action":"delete", "recycle_inbound":true,
+            "items":[snapshot(&item),snapshot(&second),snapshot(&missing),snapshot(&item)]
+        })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["changed"], 3);
+    assert_eq!(body["local"], serde_json::json!({
+        "recycled":0, "modified":1, "in_use":0, "missing":1, "shared":0, "skipped":0
+    }));
+    assert_eq!(std::fs::read(path).unwrap(), b"edit");
+
+    // Opt in for one real Shell operation only. Ordinary runs leave the bin untouched.
+    if std::env::var("AIRBRIDGE_TEST_RECYCLE_ONCE").as_deref() == Ok("1") {
+        let name = format!("airbridge-smoke-{}.bin", Uuid::new_v4());
+        let (item, path) = inbound_fixture(&h, &name).await;
+        let local = delete_fixture(&h, &item, true).await;
+        assert_eq!(local["recycled"], 1, "unexpected Shell result: {local}");
+        assert!(!path.exists());
+    }
+}
+
 fn urlencoding_simple(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for b in s.bytes() {
