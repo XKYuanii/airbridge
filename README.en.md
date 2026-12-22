@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/XKYuanii/airbridge/releases/latest"><img src="https://img.shields.io/badge/Release-v1.4.0-0066CC?style=flat-square" alt="Release v1.4.0" /></a>
+    <a href="https://github.com/XKYuanii/airbridge/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.0-0066CC?style=flat-square" alt="Release v1.5.0" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-16181C?style=flat-square" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/UI-English%20%7C%20Chinese-0A7D5A?style=flat-square" alt="Bilingual UI" />
     <img src="https://img.shields.io/badge/Core-Tauri%202%20%2B%20Rust-DEA584?style=flat-square" alt="Rust & Tauri 2" />
