@@ -1822,6 +1822,7 @@ impl TransferEngine {
 
                     {
                         let mut recent = recent_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        recent.retain(|e| e.created.elapsed() < std::time::Duration::from_secs(5));
                         recent.push(RecentTextEntry {
                             direction: direction_s,
                             sha256: sha_c,
