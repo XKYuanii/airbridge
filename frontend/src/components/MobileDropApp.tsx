@@ -25,6 +25,7 @@ import {
 import { Icon, kindIconName } from '../icons'
 import { getInitialMobileLang, setMobileUiLang, type UiLang } from '../i18n'
 import { SlidingSegmented, useAnimatedPresence } from '../motion'
+import { ClipboardShortcutSteps } from './ClipboardShortcutSteps'
 
 const OUTBOUND_PAGE_SIZE = 30
 
@@ -216,6 +217,12 @@ export function MobileDropApp() {
       setShortcutFailed(true)
     }
   }, [])
+
+  async function copyShortcutUrl(url: string, label: string) {
+    const ok = await copyTextCrossContext(url)
+    if (!ok) return notify(isEn ? 'Copy failed' : '复制失败')
+    notify(isEn ? `Copied ${label} URL` : `已复制${label}链接`)
+  }
 
   const pruneSseJournalIfIdle = useCallback(() => {
     if (activeRefreshIdRef.current === 0 && activePageReqIdRef.current === 0) {
@@ -1028,6 +1035,11 @@ export function MobileDropApp() {
                   {isEn ? 'Send' : '发送'}
                 </button>
               </form>
+              <button className="clipboard-setup-link" type="button" onClick={() => setTab('shortcut')}>
+                <Icon name="copy" size={15} />
+                {isEn ? 'Set up Copy to PC in Control Center' : '设置控制中心「复制到电脑」'}
+                <Icon name="chevronRight" size={15} />
+              </button>
             </section>
 
             {recentSent.length > 0 && (
@@ -1156,114 +1168,103 @@ export function MobileDropApp() {
         )}
 
         {tab === 'shortcut' && (
-          <section className="mobile-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div>
-              <h3 style={{ margin: '0 0 6px', fontSize: 15 }}>
-                {isEn ? 'Zero-Header iOS Shortcut URLs' : '免请求头快捷指令链接'}
-              </h3>
-              {isEn ? (
-                <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.55 }}>
-                  Your token is embedded in the URL path—paste into <em>Get Contents of URL</em> with <strong>Headers left empty</strong>. Ensure iPhone Settings → Apps → Shortcuts → Local Network is enabled.
+          <>
+            <section className="mobile-card shortcut-card">
+              <div>
+                <h3>{isEn ? 'Copy to PC' : '复制到电脑'}</h3>
+                <p>
+                  {isEn
+                    ? 'Copy text or a link on iPhone, run the shortcut, then press Ctrl+V on Windows. Nothing is saved to your inbox.'
+                    : '在 iPhone 复制文字或链接，运行一次指令，电脑上按 Ctrl+V 粘贴。内容不存入收件箱。'}
                 </p>
-              ) : (
-                <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)', lineHeight: 1.55 }}>
-                  凭据已内嵌在下方路径中，粘贴到「获取 URL 内容」后<strong>无需填写任何请求头</strong>。首次使用请确认 iPhone「设置 → App → 快捷指令 → 本地网络」已开启。
-                </p>
-              )}
-            </div>
+              </div>
 
-            {shortcutUrls ? (
-              <div style={{ display: 'grid', gap: 10 }}>
+              {shortcutUrls ? (
                 <button
                   type="button"
                   className="btn btn-primary"
-                  style={{ height: 44, borderRadius: 10, width: '100%', fontSize: 14 }}
-                  onClick={() =>
-                    void copyTextCrossContext(shortcutUrls.send_url).then(ok =>
-                      notify(
-                        isEn
-                          ? ok
-                            ? 'Copied "Send to PC" URL'
-                            : 'Copy failed'
-                          : ok
-                            ? '已复制「发往电脑」链接'
-                            : '复制失败',
-                      ),
-                    )
-                  }
+                  onClick={() => void copyShortcutUrl(shortcutUrls.clipboard_url, isEn ? 'clipboard' : '剪贴板专属')}
                 >
                   <Icon name="copy" size={15} />
-                  {isEn ? 'Copy "Send to PC" URL' : '复制「发往电脑」链接'}
+                  {isEn ? 'Copy Clipboard URL' : '复制剪贴板专属链接'}
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  style={{ height: 44, borderRadius: 10, width: '100%', fontSize: 14 }}
-                  onClick={() =>
-                    void copyTextCrossContext(shortcutUrls.pull_url).then(ok =>
-                      notify(
-                        isEn
-                          ? ok
-                            ? 'Copied "Pull from PC" URL'
-                            : 'Copy failed'
-                          : ok
-                            ? '已复制「获取电脑文件」链接'
-                            : '复制失败',
-                      ),
-                    )
-                  }
-                >
-                  <Icon name="copy" size={15} />
-                  {isEn ? 'Copy "Pull from PC" URL' : '复制「获取电脑文件」链接'}
-                </button>
-              </div>
-            ) : shortcutFailed ? (
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                <span style={{ fontSize: 13, color: 'var(--danger)' }}>
-                  {isEn ? 'Failed to fetch shortcut URLs' : '获取专属链接失败，请检查网络连接'}
-                </span>
-                <button type="button" className="btn btn-secondary" onClick={() => void loadShortcutUrls()}>
-                  {isEn ? 'Retry' : '重试'}
-                </button>
-              </div>
-            ) : (
-              <p style={{ fontSize: 13, color: 'var(--ink-secondary)', margin: 0 }}>
-                {isEn ? 'Generating device shortcut URLs…' : '正在生成当前设备专属链接…'}
-              </p>
-            )}
-
-            <details className="apple-disclosure">
-              <summary className="apple-disclosure-summary" style={{ padding: '10px 12px' }}>
-                <div>
-                  <strong style={{ fontSize: 13 }}>
-                    {isEn ? 'Shortcut Setup Steps' : '查看快捷指令配置步骤'}
-                  </strong>
+              ) : shortcutFailed ? (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                  <span style={{ fontSize: 13, color: 'var(--danger)' }}>
+                    {isEn ? 'Failed to fetch shortcut URLs' : '获取专属链接失败，请检查网络连接'}
+                  </span>
+                  <button type="button" className="btn btn-secondary" onClick={() => void loadShortcutUrls()}>
+                    {isEn ? 'Retry' : '重试'}
+                  </button>
                 </div>
-                <Icon name="chevronRight" size={14} className="disclosure-chevron" />
-              </summary>
-              <div className="apple-disclosure-body" style={{ fontSize: 12.5, lineHeight: 1.6 }}>
-                {isEn ? (
-                  <ol style={{ margin: 0, paddingLeft: 18 }}>
-                    <li>
-                      <strong>Send to PC:</strong> Wrap Share Sheet input in <strong>Repeat with Each</strong>, add <em>Get Contents of URL</em> inside (method <code>POST</code>, Headers empty, Form file field <code>file</code> = <strong>Repeat Item</strong>).
-                    </li>
-                    <li>
-                      <strong>Pull from PC:</strong> <em>Get Contents of URL</em> (method <code>GET</code>, Headers empty) → If File Size &gt; 0 → <em>Save File</em>.
-                    </li>
-                  </ol>
-                ) : (
-                  <ol style={{ margin: 0, paddingLeft: 18 }}>
-                    <li>
-                      <strong>发往电脑：</strong>共享表单输入外层加<strong>「重复每一项」</strong>，内部放「获取 URL 内容」（方法 <code>POST</code>，头部留空，表单文件字段绑定<strong>「重复项目」</strong>）。
-                    </li>
-                    <li>
-                      <strong>获取电脑文件：</strong>「获取 URL 内容」粘贴拉取链接（方法 <code>GET</code>，头部留空）→ 如果「文件大小 大于 0」→「存储文件」。
-                    </li>
-                  </ol>
-                )}
-              </div>
-            </details>
-          </section>
+              ) : (
+                <p>
+                  {isEn ? 'Generating device shortcut URLs…' : '正在生成当前设备专属链接…'}
+                </p>
+              )}
+              <ClipboardShortcutSteps isEn={isEn} />
+              <p className="shortcut-note">
+                {isEn
+                  ? 'Keep these URLs private. Allow local network access when prompted. On your PC, enable “Auto-Copy Inbound to Clipboard” under Receive & Sync.'
+                  : '专属链接请勿分享。首次运行时请允许访问本地网络，并在电脑「接收与同步」中开启「手机来件自动写入剪贴板」。'}
+              </p>
+            </section>
+
+            <section className="mobile-card shortcut-card">
+              <h3>{isEn ? 'File transfers' : '文件收发'}</h3>
+              {shortcutUrls && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => void copyShortcutUrl(shortcutUrls.send_url, isEn ? '“Send to PC”' : '「发往电脑」')}
+                  >
+                    <Icon name="copy" size={15} />
+                    {isEn ? 'Copy “Send to PC” URL' : '复制「发往电脑」链接'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => void copyShortcutUrl(shortcutUrls.pull_url, isEn ? '“Pull from PC”' : '「获取电脑文件」')}
+                  >
+                    <Icon name="copy" size={15} />
+                    {isEn ? 'Copy “Pull from PC” URL' : '复制「获取电脑文件」链接'}
+                  </button>
+                </>
+              )}
+              <details className="apple-disclosure">
+                <summary className="apple-disclosure-summary" style={{ padding: '10px 12px' }}>
+                  <div>
+                    <strong style={{ fontSize: 13 }}>
+                      {isEn ? 'Set up file shortcuts' : '查看文件收发配置步骤'}
+                    </strong>
+                  </div>
+                  <Icon name="chevronRight" size={14} className="disclosure-chevron" />
+                </summary>
+                <div className="apple-disclosure-body" style={{ fontSize: 12.5, lineHeight: 1.6 }}>
+                  {isEn ? (
+                    <ol style={{ margin: 0, paddingLeft: 18 }}>
+                      <li>
+                        <strong>Send to PC:</strong> Wrap Share Sheet input in <strong>Repeat with Each</strong>, add <em>Get Contents of URL</em> inside (method <code>POST</code>, Headers empty, Form file field <code>file</code> = <strong>Repeat Item</strong>).
+                      </li>
+                      <li>
+                        <strong>Pull from PC:</strong> <em>Get Contents of URL</em> (method <code>GET</code>, Headers empty) → If File Size &gt; 0 → <em>Save File</em>.
+                      </li>
+                    </ol>
+                  ) : (
+                    <ol style={{ margin: 0, paddingLeft: 18 }}>
+                      <li>
+                        <strong>发往电脑：</strong>共享表单输入外层加<strong>「重复每一项」</strong>，内部放「获取 URL 内容」（方法 <code>POST</code>，头部留空，表单文件字段 <code>file</code> 绑定<strong>「重复项目」</strong>）。
+                      </li>
+                      <li>
+                        <strong>获取电脑文件：</strong>「获取 URL 内容」粘贴拉取链接（方法 <code>GET</code>，头部留空）→ 如果「文件大小 大于 0」→「存储文件」。
+                      </li>
+                    </ol>
+                  )}
+                </div>
+              </details>
+            </section>
+          </>
         )}
       </div>
 

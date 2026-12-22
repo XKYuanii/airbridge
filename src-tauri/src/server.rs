@@ -46,6 +46,7 @@ const ALLOWED_TAURI_ORIGINS: &[&str] = &[
 ];
 
 pub type AssetLookup = Arc<dyn Fn(&str) -> Option<(Vec<u8>, String)> + Send + Sync>;
+pub type ClipboardWriter = Arc<dyn Fn(&str, bool) -> Result<(), String> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -56,6 +57,7 @@ pub struct AppState {
     pub mdns_host: String,
     pub frontend_dist: Option<PathBuf>,
     pub asset_lookup: Option<AssetLookup>,
+    pub clipboard_writer: Option<ClipboardWriter>,
     pub controller: Arc<ServerController>,
     pub logger: Arc<RequestLogger>,
 }
@@ -325,6 +327,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/shortcuts/my-urls", get(api_my_shortcut_urls))
         .route("/api/s/:token/send", post(api_shortcut_send))
         .route("/api/s/:token/send/", post(api_shortcut_send))
+        .route("/api/s/:token/clipboard", post(api_shortcut_clipboard))
+        .route("/api/s/:token/clipboard/", post(api_shortcut_clipboard))
         .route("/api/s/:token/pull", get(api_shortcut_pull))
         .route("/api/s/:token/pull/", get(api_shortcut_pull))
         .route("/api/transfers/batch", post(api_batch_transfers))
@@ -1101,6 +1105,7 @@ async fn api_issue_shortcut_token(
     Ok(Json(serde_json::json!({
         "token": token,
         "send_url": format!("{base}/api/s/{token}/send"),
+        "clipboard_url": format!("{base}/api/s/{token}/clipboard"),
         "pull_url": format!("{base}/api/s/{token}/pull"),
         "send_mdns_url": format!("{mdns}/api/s/{token}/send"),
         "pull_mdns_url": format!("{mdns}/api/s/{token}/pull"),
@@ -1115,6 +1120,7 @@ async fn api_my_shortcut_urls(
     let base = shortcut_base(&state)?;
     Ok(Json(serde_json::json!({
         "send_url": format!("{base}/api/s/{token}/send"),
+        "clipboard_url": format!("{base}/api/s/{token}/clipboard"),
         "pull_url": format!("{base}/api/s/{token}/pull"),
     })))
 }
@@ -1270,6 +1276,47 @@ async fn api_shortcut_send(
 ) -> SendResult {
     let device = state.db.authenticate_token(&token).map_err(|e| json_err(StatusCode::UNAUTHORIZED, &e))?;
     receive_shortcut(state, Some(device), headers, req, true).await
+}
+
+#[derive(Deserialize)]
+struct ClipboardText {
+    text: String,
+}
+
+// This is a paste action, not an inbox transfer. Never log the body or deduplicate
+// a repeated copy: the user may have overwritten the Windows clipboard in between.
+async fn api_shortcut_clipboard(
+    State(state): State<AppState>,
+    AxumPath(token): AxumPath<String>,
+    req: Request<Body>,
+) -> SendResult {
+    state.db.authenticate_token(&token).map_err(|e| json_err(StatusCode::UNAUTHORIZED, &e))?;
+    let content_type = req.headers().get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .unwrap_or("").trim();
+    if !content_type.eq_ignore_ascii_case("application/json") {
+        return Err(json_err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "请将快捷指令的请求体设为 JSON"));
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024).await
+        .map_err(|_| json_err(StatusCode::PAYLOAD_TOO_LARGE, "剪贴板请求过大或不完整，最大 1 MiB"))?;
+    let ClipboardText { text } = serde_json::from_slice(&bytes)
+        .map_err(|_| json_err(StatusCode::BAD_REQUEST, "请将 JSON 的 text 字段设为剪贴板文本"))?;
+    if text.trim().is_empty() || text.contains('\0') {
+        return Err(json_err(StatusCode::UNPROCESSABLE_ENTITY, "剪贴板为空或含有无效字符"));
+    }
+    let settings = state.db.get_settings().map_err(|e| json_err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    if !settings.auto_clipboard {
+        return Err(json_err(StatusCode::FORBIDDEN, "请在电脑设置中开启「手机来件自动写入剪贴板」"));
+    }
+    let write = state.clipboard_writer.ok_or_else(|| {
+        json_err(StatusCode::SERVICE_UNAVAILABLE, "电脑剪贴板暂不可用")
+    })?;
+    tokio::task::spawn_blocking(move || write(&text, settings.language == "en"))
+        .await
+        .map_err(|_| json_err(StatusCode::INTERNAL_SERVER_ERROR, "剪贴板任务失败"))?
+        .map_err(|e| json_err(StatusCode::SERVICE_UNAVAILABLE, &e))?;
+    Ok((StatusCode::OK, Json(serde_json::json!({ "copied": true }))))
 }
 
 async fn receive_shortcut(
@@ -1488,11 +1535,7 @@ async fn receive_shortcut(
         let bytes = axum::body::to_bytes(req.into_body(), 8 * 1024 * 1024)
             .await
             .map_err(|e| json_err(StatusCode::BAD_REQUEST, &format!("读取请求失败：{e}")))?;
-        state.logger.log_line(&format!(
-            "[QUICK-SEND JSON] len={} preview=\"{}\"",
-            bytes.len(),
-            escape_wire_preview(&bytes[..bytes.len().min(512)])
-        ));
+        state.logger.log_line(&format!("[QUICK-SEND JSON] len={}", bytes.len()));
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
             if let Some(text) = val
                 .get("text")
@@ -1601,11 +1644,7 @@ async fn receive_shortcut(
         let bytes = axum::body::to_bytes(req.into_body(), 8 * 1024 * 1024)
             .await
             .map_err(|e| json_err(StatusCode::BAD_REQUEST, &format!("读取文本失败：{e}")))?;
-        state.logger.log_line(&format!(
-            "[QUICK-SEND TEXT] len={} preview=\"{}\"",
-            bytes.len(),
-            escape_wire_preview(&bytes[..bytes.len().min(512)])
-        ));
+        state.logger.log_line(&format!("[QUICK-SEND TEXT] len={}", bytes.len()));
         let text_cow = if has_raw_meta {
             std::borrow::Cow::Borrowed(std::str::from_utf8(&bytes).map_err(|_| {
                 json_err(StatusCode::UNPROCESSABLE_ENTITY, "文本内容不是合法的 UTF-8 编码")

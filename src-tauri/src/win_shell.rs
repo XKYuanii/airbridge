@@ -707,6 +707,15 @@ impl Drop for OwnedHGlobal {
     }
 }
 
+pub fn copy_text_to_system_clipboard(
+    owner_hwnd_raw: isize,
+    text: &str,
+    is_en: bool,
+) -> Result<(), String> {
+    let hmem = alloc_unicode_text_hglobal(text)?;
+    publish_prepared_clipboard(owner_hwnd_raw, Some(hmem), None, None, is_en)
+}
+
 pub fn copy_transfer_to_system_clipboard(
     owner_hwnd_raw: isize,
     item: &TransferItem,
@@ -719,19 +728,20 @@ pub fn copy_transfer_to_system_clipboard(
         || item.kind == "text"
         || (mode == "auto" && item.kind == "code" && item.text_content.is_some())
     {
-        let text_hmem = if let Some(t) = &item.text_content {
-            alloc_unicode_text_hglobal(t)?
+        let content;
+        let text = if let Some(t) = &item.text_content {
+            t
         } else {
-            let content = std::fs::read_to_string(&item.stored_path).map_err(|e| {
+            content = std::fs::read_to_string(&item.stored_path).map_err(|e| {
                 if is_en {
                     format!("Failed to read text: {e}")
                 } else {
                     format!("读取文本失败：{e}")
                 }
             })?;
-            alloc_unicode_text_hglobal(&content)?
+            &content
         };
-        publish_prepared_clipboard(owner_hwnd_raw, Some(text_hmem), None, None, is_en)?;
+        copy_text_to_system_clipboard(owner_hwnd_raw, text, is_en)?;
         return Ok(if is_en {
             "Copied text to clipboard".into()
         } else {

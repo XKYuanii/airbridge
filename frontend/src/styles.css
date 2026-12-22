@@ -2017,6 +2017,37 @@ button:disabled {
   flex-wrap: wrap;
 }
 
+.clipboard-shortcut-header {
+  justify-content: space-between;
+}
+
+.clipboard-shortcut-steps {
+  margin: 0;
+  padding-left: 1.45em;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  line-height: 1.6;
+  user-select: text;
+}
+
+.clipboard-shortcut-steps li::marker {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.clipboard-shortcut-steps strong,
+.clipboard-shortcut-steps code {
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
+.clipboard-shortcut-steps code {
+  font-family: var(--font-mono);
+  padding: 1px 4px;
+  background: var(--bg-subtle);
+  border-radius: 4px;
+}
+
 .pairing-drawer {
   flex-direction: row;
   align-items: center;
@@ -2533,6 +2564,66 @@ button:disabled {
   gap: 6px;
   color: var(--accent);
   padding: 18px;
+}
+
+.clipboard-setup-link {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  margin: 12px 0 -8px;
+  padding: 0;
+  min-height: 44px;
+  border-top: 1px solid var(--hairline);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 560;
+  text-align: left;
+}
+
+.clipboard-setup-link svg:last-child {
+  margin-left: auto;
+}
+
+.shortcut-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.shortcut-card h3 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.shortcut-card p {
+  margin: 0;
+  color: var(--ink-secondary);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.shortcut-card h3 + p {
+  margin-top: 5px;
+}
+
+.shortcut-card > .btn {
+  min-height: 44px;
+  border-radius: 10px;
+  font-size: 14px;
+}
+
+.shortcut-card .clipboard-shortcut-steps {
+  font-size: 14px;
+}
+
+.shortcut-card .clipboard-shortcut-steps li + li {
+  margin-top: 8px;
+}
+
+.shortcut-card .shortcut-note {
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
 }
 
 .mobile-item-row {

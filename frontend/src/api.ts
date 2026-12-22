@@ -315,6 +315,7 @@ export async function logoutMobileSession(): Promise<void> {
 }
 
 export interface ShortcutUrls {
+  clipboard_url: string
   send_url: string
   pull_url: string
 }

@@ -23,6 +23,16 @@
     }
   },
   "channels": {
+    "clipboard": {
+      "method": "POST",
+      "path": "/api/s/{device_token}/clipboard",
+      "content_type": "application/json",
+      "body": { "text": "iPhone clipboard text or URL" },
+      "max_request_bytes": 1048576,
+      "requires": "auto_clipboard",
+      "success": { "copied": true },
+      "inbox": false
+    },
     "quick_send": {
       "method": "POST",
       "path": "/api/quick-send",

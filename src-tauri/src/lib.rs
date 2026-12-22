@@ -266,8 +266,30 @@ fn acquire_single_instance(
     }
 }
 
+// Ask WebView2 to release idle renderer memory in the tray. Do not suspend JS:
+// the event stream and the notification window must keep receiving transfers.
+fn set_webview_idle(window: &WebviewWindow, idle: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows::core::Interface;
+
+    let _ = window.with_webview(move |view| unsafe {
+        // Older installed runtimes may lack ICoreWebView2_19.
+        if let Ok(core) = view.controller().CoreWebView2().and_then(|c| c.cast::<ICoreWebView2_19>()) {
+            let _ = core.SetMemoryUsageTargetLevel(if idle {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            });
+        }
+    });
+}
+
 fn focus_main_window(app: &AppHandle, open_target: Option<FocusTransferPayload>) {
     if let Some(w) = app.get_webview_window("main") {
+        set_webview_idle(&w, false);
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
@@ -321,6 +343,7 @@ fn is_maximized(window: WebviewWindow) -> tauri::Result<bool> {
 #[tauri::command]
 fn hide_to_tray(window: WebviewWindow) -> tauri::Result<()> {
     window.hide()?;
+    set_webview_idle(&window, true);
     window.emit("window-visibility", false)
 }
 
@@ -416,6 +439,7 @@ fn hide_capsule_for_seq(
                 }
             }
             let _ = cap.hide();
+            set_webview_idle(&cap, true);
             if let Ok(hwnd) = cap.hwnd() {
                 win_shell::hide_capsule_window(hwnd.0 as isize);
             }
@@ -466,6 +490,7 @@ fn present_capsule(notice_id: Option<u64>, app: AppHandle, state: State<DesktopS
             if !still_active {
                 return;
             }
+            set_webview_idle(&cap, false);
             if let Ok(hwnd) = cap.hwnd() {
                 win_shell::show_capsule_no_activate(hwnd.0 as isize, &pos);
             }
@@ -1179,6 +1204,7 @@ pub fn run() {
     }));
 
     let logger = Arc::new(reqlog::RequestLogger::new(&data_dir));
+    let clipboard_app = deferred_app.clone();
     let app_state = AppState {
         db: db.clone(),
         engine,
@@ -1187,6 +1213,13 @@ pub fn run() {
         mdns_host: mdns_host.clone(),
         frontend_dist,
         asset_lookup,
+        clipboard_writer: Some(Arc::new(move |text, is_en| {
+            let hwnd = clipboard_app.get()
+                .and_then(|(app, _)| app.get_webview_window("main"))
+                .and_then(|w| w.hwnd().ok())
+                .ok_or_else(|| "电脑剪贴板尚未就绪，请稍后重试".to_string())?;
+            win_shell::copy_text_to_system_clipboard(hwnd.0 as isize, text, is_en)
+        })),
         controller: controller.clone(),
         logger,
     };
@@ -1388,12 +1421,15 @@ pub fn run() {
                 if let Ok(hwnd) = main_win.hwnd() {
                     win_shell::apply_apple_like_window_style(hwnd.0 as isize, false);
                 }
-                if !start_minimized {
+                if start_minimized {
+                    set_webview_idle(&main_win, true);
+                } else {
                     let _ = main_win.show();
                     let _ = main_win.set_focus();
                 }
             }
             if let Some(cap_win) = app.get_webview_window("capsule") {
+                set_webview_idle(&cap_win, true);
                 if init_is_en {
                     let _ = cap_win.set_title("AirBridge Notification");
                 }
@@ -1479,8 +1515,9 @@ pub fn run() {
                 match event {
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
-                        let _ = window.hide();
-                        let _ = window.emit("window-visibility", false);
+                        if let Some(main) = window.app_handle().get_webview_window("main") {
+                            let _ = hide_to_tray(main);
+                        }
                     }
                     WindowEvent::DragDrop(drop_ev) if window.state::<DesktopState>()
                         .self_drag_active.load(Ordering::SeqCst) > 0 => {

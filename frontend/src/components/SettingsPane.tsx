@@ -26,6 +26,7 @@ import {
 import { PALETTE_LABELS, type UiLang } from '../i18n'
 import { Icon } from '../icons'
 import { SlidingSegmented, SmoothCollapse } from '../motion'
+import { ClipboardShortcutSteps } from './ClipboardShortcutSteps'
 
 interface SettingsPaneProps {
   settings: AppSettings
@@ -239,16 +240,6 @@ export function SettingsPane({
     try {
       const urls = await issueShortcutToken(dev.device_id)
       setIssuedShortcut({ deviceId: dev.device_id, deviceName: dev.name, urls })
-      const ok = await copyTextCrossContext(urls.send_url)
-      notify(
-        isEn
-          ? ok
-            ? 'Generated & copied "Send to PC" URL'
-            : 'Shortcut URLs generated'
-          : ok
-            ? '已生成并复制「发往电脑」链接'
-            : '已生成专属快捷指令链接',
-      )
     } catch (err) {
       notify(formatError(err))
     } finally {
@@ -377,6 +368,7 @@ export function SettingsPane({
                       type="button"
                       className={`btn btn-secondary${isShortcutOpen ? ' active-btn' : ''}`}
                       aria-expanded={isShortcutOpen}
+                      title={isEn ? 'Set up Copy to PC and file transfers' : '设置「复制到电脑」与文件收发快捷指令'}
                       disabled={busy}
                       onClick={() => void handleIssueShortcut(dev)}
                     >
@@ -405,15 +397,39 @@ export function SettingsPane({
                 <SmoothCollapse open={isShortcutOpen}>
                   {issuedShortcut && isShortcutOpen && (
                     <div className="inline-drawer">
-                      <span className="inline-drawer-hint">
-                        {isEn
-                          ? 'Zero-header URLs (paste into iPhone "Get Contents of URL", leave Headers empty):'
-                          : '免请求头专属链接（粘贴到 iPhone「获取 URL 内容」即可，无需填写头部）：'}
-                      </span>
-                      <div className="inline-drawer-actions">
+                      <div className="inline-drawer-actions clipboard-shortcut-header">
+                        <div>
+                          <strong>{isEn ? 'Copy to PC' : '复制到电脑'}</strong>
+                          <div className="inline-drawer-hint">
+                            {isEn ? 'Paste text and links with Ctrl+V. Nothing goes to your inbox.' : '文字或链接直接按 Ctrl+V 粘贴，不存入收件箱。'}
+                          </div>
+                        </div>
                         <button
                           type="button"
                           className="btn btn-primary"
+                          onClick={() =>
+                            void copyText(
+                              issuedShortcut.urls.clipboard_url,
+                              isEn ? 'clipboard URL' : '剪贴板专属链接',
+                            )
+                          }
+                        >
+                          <Icon name="copy" size={13} />
+                          {isEn ? 'Copy Clipboard URL' : '复制剪贴板专属链接'}
+                        </button>
+                      </div>
+                      <ClipboardShortcutSteps isEn={isEn} />
+                      {!settings.auto_clipboard && (
+                        <span className="inline-drawer-hint" style={{ color: 'var(--danger)' }}>
+                          {isEn
+                            ? 'Turn on “Auto-Copy Inbound to Clipboard” under Receive & Sync to use this shortcut.'
+                            : '请先在下方「接收与同步」中开启「手机来件自动写入剪贴板」。'}
+                        </span>
+                      )}
+                      <div className="inline-drawer-actions">
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
                           onClick={() =>
                             void copyText(
                               issuedShortcut.urls.send_url,
@@ -598,8 +614,8 @@ export function SettingsPane({
               <strong>{isEn ? 'Auto-Copy Inbound to Clipboard' : '手机来件自动写入剪贴板'}</strong>
               <small>
                 {isEn
-                  ? 'Press Ctrl+V immediately after receiving photos or text'
-                  : '收到图片或文字后直接按 Ctrl+V 即可粘贴'}
+                  ? 'Paste with Ctrl+V. Set up Copy to PC under My Devices → Shortcuts.'
+                  : '收到后按 Ctrl+V 粘贴。在「我的设备 → 快捷指令」设置「复制到电脑」。'}
               </small>
             </div>
             <button

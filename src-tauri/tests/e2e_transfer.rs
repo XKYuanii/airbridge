@@ -40,6 +40,14 @@ impl TestHarness {
         auto_save_files: bool,
         asset_lookup: Option<airbridge::server::AssetLookup>,
     ) -> Self {
+        Self::start_with_writer(auto_save_files, asset_lookup, None).await
+    }
+
+    async fn start_with_writer(
+        auto_save_files: bool,
+        asset_lookup: Option<airbridge::server::AssetLookup>,
+        clipboard_writer: Option<airbridge::server::ClipboardWriter>,
+    ) -> Self {
         let temp_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join(format!("airbridge-test-{}", Uuid::new_v4()));
@@ -70,6 +78,7 @@ impl TestHarness {
             mdns_host: "test-pc.local".into(),
             frontend_dist: None,
             asset_lookup,
+            clipboard_writer,
             controller: controller.clone(),
             logger,
         };
@@ -595,6 +604,52 @@ async fn e2e_ios_nsurlsession_multipart_quirks_and_requests_log() {
 }
 
 #[tokio::test]
+async fn e2e_clipboard_shortcut_requires_permission_and_skips_inbox() {
+    // Never touch the real desktop clipboard in a test.
+    let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = writes.clone();
+    let writer: airbridge::server::ClipboardWriter = Arc::new(move |text, _| {
+        if text == "simulate busy" {
+            return Err("busy".to_string());
+        }
+        observed.lock().unwrap().push(text.to_owned());
+        Ok(())
+    });
+    let h = TestHarness::start_with_writer(true, None, Some(writer)).await;
+    let (dev, _) = h.db.create_device("Test phone").unwrap();
+    let token = h.db.issue_shortcut_token(&dev.device_id).unwrap();
+    let url = format!("{}/api/s/{token}/clipboard", h.base_url);
+    let input = "   复制测试 🌉\nhttps://example.org/a?x=2&b=3\n  code\t ";
+    let send = |s: &str| h.client.post(&url).json(&serde_json::json!({ "text": s }));
+    assert_eq!(send(input).send().await.unwrap().status(), 403);
+    let mut settings = h.db.get_settings().unwrap();
+    settings.auto_clipboard = true;
+    h.db.save_settings(&settings).unwrap();
+
+    assert_eq!(h.client.get(&url).send().await.unwrap().status(), 405);
+    assert_eq!(h.client.post(&url).body("not JSON").send().await.unwrap().status(), 415);
+    assert_eq!(h.client.post(&url).json(&serde_json::json!({"text": 123})).send().await.unwrap().status(), 400);
+    for invalid in [" \n", "a\0b"] {
+        assert_eq!(send(invalid).send().await.unwrap().status(), 422);
+    }
+    assert_eq!(send(&"x".repeat(1024 * 1024)).send().await.unwrap().status(), 413);
+    assert_eq!(send("simulate busy").send().await.unwrap().status(), 503);
+    assert!(writes.lock().unwrap().is_empty());
+    for _ in 0..2 {
+        let response = send(input).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.json::<serde_json::Value>().await.unwrap(), serde_json::json!({"copied": true}));
+    }
+    h.db.revoke_device(&dev.device_id).unwrap();
+    assert_eq!(send(input).send().await.unwrap().status(), 401);
+    assert_eq!(*writes.lock().unwrap(), [input, input]);
+    assert!(h.db.list_transfers(None, None, None, 1, None).unwrap().is_empty());
+    let log = std::fs::read_to_string(h.temp_root.join("data/requests.log")).unwrap();
+    assert!(log.contains("/api/s/***/clipboard"));
+    assert!(!log.contains(&token) && !log.contains("example.org"));
+}
+
+#[tokio::test]
 async fn e2e_zero_header_shortcuts_pairing_grace_full_text_and_batch_archive() {
     let h = TestHarness::start().await;
 
@@ -645,6 +700,7 @@ async fn e2e_zero_header_shortcuts_pairing_grace_full_text_and_batch_archive() {
         .await
         .unwrap();
     assert!(my_urls["send_url"].as_str().unwrap().contains(&browser_token));
+    assert!(my_urls["clipboard_url"].as_str().unwrap().ends_with(&format!("/api/s/{browser_token}/clipboard")));
 
     let issued: serde_json::Value = h
         .client
@@ -658,6 +714,7 @@ async fn e2e_zero_header_shortcuts_pairing_grace_full_text_and_batch_archive() {
         .unwrap();
     let sc_token = issued["token"].as_str().unwrap().to_string();
     assert!(sc_token.starts_with("ab_sc_"));
+    assert!(issued["clipboard_url"].as_str().unwrap().ends_with(&format!("/api/s/{sc_token}/clipboard")));
 
     // 3. Zero-header POST /api/s/:token/send with raw file body AND raw clipboard text
     let send_raw_pdf = h

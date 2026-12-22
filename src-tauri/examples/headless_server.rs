@@ -42,6 +42,7 @@ async fn main() {
         mdns_host: "studio-pc.local".into(),
         frontend_dist: Some(frontend_dist),
         asset_lookup: None,
+        clipboard_writer: None,
         controller: controller.clone(),
         logger,
     };
