@@ -42,7 +42,7 @@ export function getRuntimeInfo(): Promise<RuntimeInfo> {
     return Promise.resolve({
       backend_url: window.location.origin,
       instance_token: '',
-      app_version: '1.5.0',
+      app_version: '1.5.1',
       data_dir: '',
       save_dir: '',
       mdns_host: window.location.hostname,
