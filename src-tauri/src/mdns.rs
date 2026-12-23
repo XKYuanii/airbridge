@@ -97,10 +97,79 @@ pub fn default_mdns_hostname() -> String {
     }
 }
 
-/// Queries the OS kernel routing table (zero network packets sent!) to identify the physical
-/// LAN IPv4 interface that actually owns the default gateway to the router, bypassing gateway-less
-/// virtual switches such as `vEthernet (Default Switch)` (Hyper-V) and `vEthernet (WSL)`.
+/// TUN adapters can own the best Internet route and have a private address themselves.
+/// Ask Windows for the source address *to the router on its own interface* instead.
+#[cfg(windows)]
+fn gateway_lan_ipv4() -> Option<Ipv4Addr> {
+    use windows::Win32::{
+        NetworkManagement::IpHelper::{
+            FreeMibTable, GetBestRoute2, GetIfEntry2Ex, GetIpForwardTable2, GetIpInterfaceEntry,
+            MibIfEntryNormalWithoutStatistics, MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
+        },
+        Networking::WinSock::{AF_INET, SOCKADDR_INET},
+    };
+
+    let mut table = std::ptr::null_mut();
+    // SAFETY: IP Helper owns the variable-length IPv4 table until FreeMibTable below.
+    // Only the selected IPv4 value is copied out; no table pointers are retained.
+    unsafe {
+        GetIpForwardTable2(AF_INET, &mut table).ok().ok()?;
+        let routes = std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
+            (*table).NumEntries as usize,
+        );
+        let mut best = None;
+        for route in routes {
+            if route.DestinationPrefix.PrefixLength != 0
+                || route.NextHop.si_family != AF_INET
+                || Ipv4Addr::from(route.NextHop.Ipv4.sin_addr).is_unspecified()
+            {
+                continue;
+            }
+            let mut iface = MIB_IPINTERFACE_ROW {
+                Family: AF_INET,
+                InterfaceLuid: route.InterfaceLuid,
+                ..Default::default()
+            };
+            if GetIpInterfaceEntry(&mut iface).is_err() || !iface.Connected {
+                continue;
+            }
+            let mut path = MIB_IPFORWARD_ROW2::default();
+            let mut source = SOCKADDR_INET::default();
+            if GetBestRoute2(Some(&route.InterfaceLuid), 0, None, &route.NextHop, 0,
+                &mut path, &mut source).is_err() || source.si_family != AF_INET
+            {
+                continue;
+            }
+            let ip = Ipv4Addr::from(source.Ipv4.sin_addr);
+            if !is_usable_lan_v4(ip) {
+                continue;
+            }
+            let mut adapter = MIB_IF_ROW2 {
+                InterfaceLuid: route.InterfaceLuid,
+                ..Default::default()
+            };
+            // Bit 0 is MIB_IF_ROW2::HardwareInterface. Keep gateway-backed virtual
+            // Ethernet as a fallback for hosts whose LAN is an external vSwitch.
+            let physical = GetIfEntry2Ex(MibIfEntryNormalWithoutStatistics, &mut adapter).is_ok()
+                && adapter.InterfaceAndOperStatusFlags._bitfield & 1 != 0;
+            let rank = (!physical, iface.Metric.saturating_add(route.Metric), route.InterfaceIndex);
+            if best.is_none_or(|(old, _)| rank < old) {
+                best = Some((rank, ip));
+            }
+        }
+        FreeMibTable(table.cast());
+        best.map(|(_, ip)| ip)
+    }
+}
+
 pub fn detect_primary_lan_ipv4() -> Option<Ipv4Addr> {
+    #[cfg(windows)]
+    if let Some(ip) = gateway_lan_ipv4() {
+        return Some(ip);
+    }
+
+    // Preserve discovery on networks without a default gateway or if IP Helper fails.
     const PROBE_TARGETS: &[&str] = &[
         "223.5.5.5:53",
         "114.114.114.114:53",
